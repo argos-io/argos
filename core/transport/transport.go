@@ -49,6 +49,26 @@ func (h StreamHead) Clone() StreamHead {
 	return cp
 }
 
+type streamHeadContextKey struct{}
+
+// WithStreamHead attaches an immutable clone of head to ctx so protocol codecs can inspect
+// request metadata during response encoding without widening EnvelopeCodec signatures.
+func WithStreamHead(ctx context.Context, head StreamHead) context.Context {
+	return context.WithValue(ctx, streamHeadContextKey{}, head.Clone())
+}
+
+// StreamHeadFromContext retrieves the transport.StreamHead attached via WithStreamHead.
+func StreamHeadFromContext(ctx context.Context) (StreamHead, bool) {
+	if ctx == nil {
+		return StreamHead{}, false
+	}
+	head, ok := ctx.Value(streamHeadContextKey{}).(StreamHead)
+	if !ok {
+		return StreamHead{}, false
+	}
+	return head.Clone(), true
+}
+
 // Packet represents a single framed message unit moving between Wire and Codec layers.
 type Packet struct {
 	Headers  message.Metadata
@@ -58,6 +78,7 @@ type Packet struct {
 	Flags    uint8
 	More     bool
 	Delivery message.Delivery
+	Extra    []*Packet
 }
 
 // ByteStream abstracts raw byte-oriented streams (TCP, TLS, UDS, Stdio, MemPipe, HTTP Body).

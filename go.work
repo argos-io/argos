@@ -5,7 +5,11 @@ toolchain go1.27.5
 use (
 	./cmd/argos
 	./core
+	./plugin/codec/proto
+	./plugin/config/yaml
 	./plugin/std
+	./plugin/telemetry/otel
 	./schema
+	./test/interop
 	./testing/argostest
 )

@@ -199,6 +199,7 @@ func main() {
 
 func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
 	checkOnly, cleaned := extractBoolFlag(args, "--check")
+	externalTypes, cleaned := extractBoolFlag(cleaned, "--external-types")
 	flags := parseFlags(cleaned)
 	input := flags["input"]
 	if input == "" {
@@ -233,9 +234,10 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 		base = strings.TrimSuffix(b, filepath.Ext(b))
 	}
 	out, err := codegen.Generate(s, codegen.Options{
-		PackageName: flags["pkg"],
-		BaseName:    base,
-		DocVersion:  firstNonEmpty(flags["version"], "1.0.0"),
+		PackageName:   flags["pkg"],
+		BaseName:      base,
+		DocVersion:    firstNonEmpty(flags["version"], "1.0.0"),
+		ExternalTypes: externalTypes,
 	})
 	if err != nil {
 		return emit(stdout, stderr, jsonOut, "gen", ExitValidation, nil, []Diag{{
@@ -501,6 +503,54 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 			})
 		} else {
 			depResults[mod] = "pass"
+		}
+	}
+
+	protoModPath := filepath.Join(root, "plugin/codec/proto/go.mod")
+	if raw, err := os.ReadFile(protoModPath); err == nil {
+		thirdParty := findThirdPartyRequires(string(raw))
+		var unexpected []string
+		for _, m := range thirdParty {
+			if m != "google.golang.org/protobuf" {
+				unexpected = append(unexpected, m)
+			}
+		}
+		if len(unexpected) > 0 {
+			failed = true
+			depResults["plugin/codec/proto"] = "fail"
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "EXTERNAL_DEP_FORBIDDEN",
+				Path:        protoModPath,
+				Message:     fmt.Sprintf("plugin/codec/proto may only require google.golang.org/protobuf externally, found: %v", unexpected),
+				Remediation: "Remove non-protobuf external dependencies from plugin/codec/proto/go.mod.",
+			})
+		} else {
+			depResults["plugin/codec/proto"] = "pass"
+		}
+	}
+
+	yamlModPath := filepath.Join(root, "plugin/config/yaml/go.mod")
+	if raw, err := os.ReadFile(yamlModPath); err == nil {
+		thirdParty := findThirdPartyRequires(string(raw))
+		var unexpected []string
+		for _, m := range thirdParty {
+			if m != "gopkg.in/yaml.v3" {
+				unexpected = append(unexpected, m)
+			}
+		}
+		if len(unexpected) > 0 {
+			failed = true
+			depResults["plugin/config/yaml"] = "fail"
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "EXTERNAL_DEP_FORBIDDEN",
+				Path:        yamlModPath,
+				Message:     fmt.Sprintf("plugin/config/yaml may only require gopkg.in/yaml.v3 externally, found: %v", unexpected),
+				Remediation: "Remove non-YAML external dependencies from plugin/config/yaml/go.mod.",
+			})
+		} else {
+			depResults["plugin/config/yaml"] = "pass"
 		}
 	}
 	checks["dependency_gates"] = depResults

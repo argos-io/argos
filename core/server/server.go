@@ -9,8 +9,10 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
@@ -348,7 +350,12 @@ func (s *Server) handleByteStream(ctx context.Context, bs transport.ByteStream) 
 		_ = bs.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{"status": "501"}})
 		return
 	}
-	framer := proto.NewFramer()
+	var framer transport.Framer
+	if hfp, ok := proto.(protocol.HeadFramerProvider); ok {
+		framer = hfp.NewFramerForHead(peekedBS.Head())
+	} else {
+		framer = proto.NewFramer()
+	}
 	if framer == nil {
 		return
 	}
@@ -373,6 +380,7 @@ func (s *Server) handlePacketStreamEntry(ctx context.Context, ps transport.Packe
 func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol, ps transport.PacketStream) {
 	headPeer, headLocal := headAddrs(ps.Head())
 	ps = s.packetFilters.WrapPacketStream(ps, proto.Name(), headPeer, headLocal)
+	ctx = transport.WithStreamHead(ctx, ps.Head())
 
 	var session message.SessionView
 	if hs := proto.Handshaker(); hs != nil {
@@ -423,6 +431,85 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			writeMu.Lock()
 			_ = writeResponsePacket(errCtx, ps, respPkt, &headWritten)
 			writeMu.Unlock()
+		}
+	}
+
+	finalizeStream := func(streamCtx context.Context, streamErr error, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, reg *codec.Registry) {
+		if sf, ok := proto.Codec().(codec.StreamFinalizer); ok {
+			writeMu.Lock()
+			hw := headWritten
+			writeMu.Unlock()
+			endPkt, encErr := sf.EncodeStreamEnd(streamCtx, ps, hw, streamErr, reqSpec, reg)
+			if encErr == nil && endPkt != nil {
+				writeMu.Lock()
+				_ = writeResponsePacket(streamCtx, ps, endPkt, &headWritten)
+				writeMu.Unlock()
+			}
+			return
+		}
+		if streamErr != nil {
+			respPkt, encErr := proto.Codec().EncodeResponse(streamCtx, reqEnv, streamErr, reqSpec, reg)
+			if encErr == nil {
+				writeMu.Lock()
+				_ = writeResponsePacket(streamCtx, ps, respPkt, &headWritten)
+				writeMu.Unlock()
+			}
+		}
+	}
+
+	// Head-driven protocols (gRPC, Connect) resolve streaming metadata from StreamHead before
+	// waiting for request body frames (allowing 0-message ClientStream and server-sends-first BidiStream).
+	if shr, ok := proto.Codec().(codec.StreamHeadResolver); ok {
+		reg := proto.CodecRegistry()
+		headEnv, headSpec, headErr := shr.ResolveStreamHead(ctx, ps, s.contracts, reg)
+		if headEnv == nil {
+			headEnv = &message.Envelope{Meta: ps.Head().Headers.Clone()}
+			if headSpec != nil && headSpec.Operation != nil {
+				headEnv.Service = headSpec.Operation.Service
+				headEnv.Method = headSpec.Operation.Name
+				headEnv.Pattern = pipeline.MessagePattern(headSpec.Operation.Pattern)
+			}
+		}
+		headEnv.Session = session
+		if headErr != nil {
+			callInfo := buildServerCallInfo(proto.Name(), headEnv, headSpec, session, ps)
+			callCtx := pipeline.WithCallInfo(ctx, callInfo)
+			dispatchError(callCtx, callInfo, headEnv, headSpec, headErr, "", reg)
+			return
+		}
+		if headSpec != nil && isStreamingPattern(headSpec.Operation.Pattern) {
+			callInfo := buildServerCallInfo(proto.Name(), headEnv, headSpec, session, ps)
+			callCtx, cancelDl := applyDeadlineMeta(pipeline.WithCallInfo(ctx, callInfo), headEnv.Meta)
+			defer cancelDl()
+
+			fullMethod := headSpec.Operation.FullMethod()
+			s.mu.RLock()
+			streamH, isStream := s.streamHandlers[fullMethod]
+			s.mu.RUnlock()
+			if !isStream {
+				unimpl := errors.Newf(errors.CodeUnimplemented, "stream handler %s not found", fullMethod)
+				dispatchError(callCtx, callInfo, headEnv, headSpec, unimpl, "", reg)
+				return
+			}
+
+			s.inFlight.Add(1)
+			st := &serverPipelineStream{
+				ctx:         callCtx,
+				ps:          ps,
+				codec:       proto.Codec(),
+				contracts:   s.contracts,
+				reg:         reg,
+				spec:        headSpec,
+				session:     session,
+				first:       nil,
+				writeMu:     &writeMu,
+				headWritten: &headWritten,
+			}
+			wrapped := s.filterChain.WrapStream(callInfo, streamH)
+			streamErr := wrapped(callCtx, st)
+			finalizeStream(callCtx, streamErr, headEnv, headSpec, reg)
+			s.inFlight.Done()
+			return
 		}
 	}
 
@@ -497,9 +584,10 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				dispatchError(callCtx, callInfo, env, spec, unimpl, corrID, reg)
 				return
 			}
+			streamCtx, cancelDl := applyDeadlineMeta(callCtx, env.Meta)
 			s.inFlight.Add(1)
 			st := &serverPipelineStream{
-				ctx:         callCtx,
+				ctx:         streamCtx,
 				ps:          ps,
 				codec:       proto.Codec(),
 				contracts:   s.contracts,
@@ -511,14 +599,9 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				headWritten: &headWritten,
 			}
 			wrapped := s.filterChain.WrapStream(callInfo, streamH)
-			if streamErr := wrapped(callCtx, st); streamErr != nil {
-				respPkt, encErr := proto.Codec().EncodeResponse(callCtx, env, streamErr, spec, reg)
-				if encErr == nil {
-					writeMu.Lock()
-					_ = writeResponsePacket(callCtx, ps, respPkt, &headWritten)
-					writeMu.Unlock()
-				}
-			}
+			streamErr := wrapped(streamCtx, st)
+			finalizeStream(streamCtx, streamErr, env, spec, reg)
+			cancelDl()
 			s.inFlight.Done()
 			return
 		}
@@ -535,8 +618,11 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			defer s.inFlight.Done()
 			defer connWg.Done()
 
+			dlCtx, cancelDl := applyDeadlineMeta(reqCtx, reqEnv.Meta)
+			defer cancelDl()
+
 			wrapped := s.filterChain.WrapUnary(info, h)
-			respEnv, respErr := wrapped(reqCtx, reqEnv)
+			respEnv, respErr := wrapped(dlCtx, reqEnv)
 			if reqEnv.Pattern == message.PatternOneWay {
 				return
 			}
@@ -550,7 +636,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
 				}
 			}
-			respPkt, encErr := proto.Codec().EncodeResponse(reqCtx, respEnv, respErr, reqSpec, reg)
+			respPkt, encErr := proto.Codec().EncodeResponse(dlCtx, respEnv, respErr, reqSpec, reg)
 			if encErr != nil {
 				return
 			}
@@ -562,10 +648,25 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				respPkt.Headers.Set(peer.HeaderFrameKind, peer.KindResponse)
 			}
 			writeMu.Lock()
-			_ = writeResponsePacket(reqCtx, ps, respPkt, &headWritten)
+			_ = writeResponsePacket(dlCtx, ps, respPkt, &headWritten)
 			writeMu.Unlock()
 		}(callCtx, callInfo, env, spec, unaryH, corrID)
 	}
+}
+
+func applyDeadlineMeta(ctx context.Context, meta message.Metadata) (context.Context, context.CancelFunc) {
+	if len(meta) == 0 {
+		return ctx, func() {}
+	}
+	raw := meta.Get(message.MetaDeadline)
+	if raw == "" {
+		return ctx, func() {}
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 }
 
 func headAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
@@ -633,6 +734,14 @@ func writeResponsePacket(ctx context.Context, ps transport.PacketStream, respPkt
 	}
 	if len(respPkt.Payload) > 0 || respPkt.Attrs["http.skip_empty_write"] != "true" {
 		if err := ps.WritePacket(ctx, respPkt); err != nil {
+			return err
+		}
+	}
+	for _, extra := range respPkt.Extra {
+		if extra == nil {
+			continue
+		}
+		if err := ps.WritePacket(ctx, extra); err != nil {
 			return err
 		}
 	}

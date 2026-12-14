@@ -20,9 +20,10 @@ import (
 
 // Options configures code generation.
 type Options struct {
-	PackageName string
-	BaseName    string
-	DocVersion  string
+	PackageName   string
+	BaseName      string
+	DocVersion    string
+	ExternalTypes bool
 }
 
 // Output holds the generated Go source and Agent Tool Manifest bytes.
@@ -64,7 +65,7 @@ func Generate(s *ir.Schema, opts Options) (*Output, error) {
 		return nil, err
 	}
 
-	goBytes, err := generateGoSource(s, doc, pkgName)
+	goBytes, err := generateGoSource(s, doc, pkgName, opts.ExternalTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +95,7 @@ func CheckUpToDate(outDir string, out *Output) error {
 	return nil
 }
 
-func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string) ([]byte, error) {
+func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, externalTypes bool) ([]byte, error) {
 	hasServices := len(s.Services) > 0
 	hasMessages := len(s.Messages) > 0
 	var hasPattern, hasIntBind, hasStream, hasUnaryOrOneWay bool
@@ -104,7 +105,7 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string) ([]b
 			if f.Validate != nil && f.Validate.Pattern != "" {
 				hasPattern = true
 			}
-			if isNumericOrBool(f.Type) {
+			if isNumericOrBool(f.Type) || (externalTypes && s.FindEnum(f.Type) != nil) {
 				hasIntBind = true
 			}
 		}
@@ -122,35 +123,39 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string) ([]b
 
 	var body bytes.Buffer
 
-	// Emit Enums
-	for _, en := range s.Enums {
-		enGo := goIdent(en.Name)
-		if en.Description != "" {
-			fmt.Fprintf(&body, "// %s %s\n", enGo, cleanComment(en.Description))
-		}
-		fmt.Fprintf(&body, "type %s string\n\n", enGo)
-		if len(en.Values) > 0 {
-			fmt.Fprintf(&body, "const (\n")
-			for _, v := range en.Values {
-				fmt.Fprintf(&body, "\t%s_%s %s = %q\n", enGo, goIdent(v.Name), enGo, v.Name)
+	// Emit Enums (skipped when external types from protoc-gen-go are used)
+	if !externalTypes {
+		for _, en := range s.Enums {
+			enGo := goIdent(en.Name)
+			if en.Description != "" {
+				fmt.Fprintf(&body, "// %s %s\n", enGo, cleanComment(en.Description))
 			}
-			fmt.Fprintf(&body, ")\n\n")
+			fmt.Fprintf(&body, "type %s string\n\n", enGo)
+			if len(en.Values) > 0 {
+				fmt.Fprintf(&body, "const (\n")
+				for _, v := range en.Values {
+					fmt.Fprintf(&body, "\t%s_%s %s = %q\n", enGo, goIdent(v.Name), enGo, v.Name)
+				}
+				fmt.Fprintf(&body, ")\n\n")
+			}
 		}
 	}
 
 	// Emit Messages, zero-reflection Validate(), and zero-reflection BindParam()
 	for _, m := range s.Messages {
 		mGo := goIdent(m.Name)
-		if m.Description != "" {
-			fmt.Fprintf(&body, "// %s %s\n", mGo, cleanComment(m.Description))
+		if !externalTypes {
+			if m.Description != "" {
+				fmt.Fprintf(&body, "// %s %s\n", mGo, cleanComment(m.Description))
+			}
+			fmt.Fprintf(&body, "type %s struct {\n", mGo)
+			for _, f := range m.Fields {
+				fGo := goIdent(f.Name)
+				tGo := goFieldType(s, f)
+				fmt.Fprintf(&body, "\t%s %s `json:\"%s,omitempty\"`\n", fGo, tGo, f.EffectiveJSONName())
+			}
+			fmt.Fprintf(&body, "}\n\n")
 		}
-		fmt.Fprintf(&body, "type %s struct {\n", mGo)
-		for _, f := range m.Fields {
-			fGo := goIdent(f.Name)
-			tGo := goFieldType(s, f)
-			fmt.Fprintf(&body, "\t%s %s `json:\"%s,omitempty\"`\n", fGo, tGo, f.EffectiveJSONName())
-		}
-		fmt.Fprintf(&body, "}\n\n")
 
 		// Precompiled regex variables
 		for _, f := range m.Fields {
@@ -177,7 +182,7 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string) ([]b
 		fmt.Fprintf(&body, "\tif m == nil || len(values) == 0 {\n\t\treturn nil\n\t}\n")
 		fmt.Fprintf(&body, "\tswitch strings.ToLower(name) {\n")
 		for _, f := range m.Fields {
-			emitFieldBinding(&body, s, f)
+			emitFieldBinding(&body, s, f, externalTypes)
 		}
 		fmt.Fprintf(&body, "\t}\n\treturn nil\n}\n\n")
 	}
@@ -295,7 +300,7 @@ func emitFieldValidation(b *bytes.Buffer, mGo string, f *ir.Field) {
 	}
 }
 
-func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field) {
+func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field, externalTypes bool) {
 	if f.Repeated && f.Type != "string" {
 		return
 	}
@@ -338,7 +343,13 @@ func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field) {
 		fmt.Fprintf(b, "\t\tv, err := strconv.ParseFloat(values[0], 64)\n\t\tif err != nil { return err }\n\t\tm.%s = v\n", fGo)
 	default:
 		if s.FindEnum(f.Type) != nil {
-			fmt.Fprintf(b, "\t\tm.%s = %s(values[0])\n", fGo, goIdent(f.Type))
+			enGo := goIdent(f.Type)
+			if externalTypes {
+				fmt.Fprintf(b, "\t\tif v, ok := %s_value[values[0]]; ok {\n\t\t\tm.%s = %s(v)\n\t\t} else {\n\t\t\tn, err := strconv.ParseInt(values[0], 10, 32)\n\t\t\tif err != nil { return err }\n\t\t\tm.%s = %s(n)\n\t\t}\n",
+					enGo, fGo, enGo, fGo, enGo)
+			} else {
+				fmt.Fprintf(b, "\t\tm.%s = %s(values[0])\n", fGo, enGo)
+			}
 		}
 	}
 }

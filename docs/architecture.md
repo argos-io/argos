@@ -279,7 +279,12 @@ type Packet struct {
 	Flags    uint8 // 保留给协议帧标志（如 envelope5 压缩/尾帧标志）
 	More     bool  // 为 true 表示大负载分片未结束，后续仍有同消息分片帧
 	Delivery message.Delivery
+	Extra    []*Packet // 可选附加控制/尾帧（如 gRPC-Web 0x80 尾帧或 Connect EndStreamResponse）
 }
+
+// WithStreamHead 与 StreamHeadFromContext 将入站 StreamHead 绑定至 context，使编码响应可感知请求头（如 h2c / Connect / gRPC 模式）。
+func WithStreamHead(ctx context.Context, head StreamHead) context.Context
+func StreamHeadFromContext(ctx context.Context) (StreamHead, bool)
 
 // ByteStream 抽象原生字节流传输（TCP/TLS/UDS/Stdio/MemPipe 及 HTTP1/H2/h2c/H3 Body 流）。
 type ByteStream interface {
@@ -393,6 +398,23 @@ type EnvelopeCodec interface {
 	EncodeRequest(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *Registry) (*transport.Packet, error)
 	DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *Registry) (*message.Envelope, error)
 }
+
+// 以下为可选流式扩展接口（如 gRPC Trailers-Only / Connect EndStreamResponse / 0-message 流）：
+type StreamHeadResolver interface {
+	ResolveStreamHead(ctx context.Context, ps transport.PacketStream, lookup contract.OperationLookup, reg *Registry) (*message.Envelope, *contract.OperationSpec, error)
+}
+
+type StreamFinalizer interface {
+	EncodeStreamEnd(ctx context.Context, ps transport.PacketStream, headWritten bool, streamErr error, spec *contract.OperationSpec, reg *Registry) (*transport.Packet, error)
+}
+
+type StreamEOFHandler interface {
+	HandleEOF(ctx context.Context, ps transport.PacketStream, spec *contract.OperationSpec, reg *Registry) (*message.Envelope, error)
+}
+
+type StreamHeadPreparer interface {
+	PrepareStreamHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *Registry, head *transport.StreamHead) error
+}
 ```
 
 ### 3.6 `core/protocol`：多协议协商、关联引擎、会话与握手
@@ -428,6 +450,11 @@ type Handshaker interface {
 // ControlHandler 在 L2 层拦截并处理控制帧；返回 handled=true 时帧不会流入 L3 业务中间件链。
 type ControlHandler interface {
 	HandleControl(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet) (handled bool, err error)
+}
+
+// HeadFramerProvider 允许 Protocol 基于 StreamHead 动态选择 Framer（如 Connect Unary 与 Streaming 分用不同 Framer）。
+type HeadFramerProvider interface {
+	NewFramerForHead(head transport.StreamHead) transport.Framer
 }
 ```
 

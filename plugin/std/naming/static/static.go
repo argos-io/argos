@@ -4,8 +4,10 @@ package static
 
 import (
 	"context"
+	"hash/fnv"
 	"math"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -166,3 +168,121 @@ func endpointKey(ep naming.Endpoint) string {
 	}
 	return ep.Address
 }
+
+// RouteRule filters endpoints by matching an incoming request header to an endpoint Metadata label.
+type RouteRule struct {
+	Header        string
+	MatchValue    string
+	EndpointLabel string
+	EndpointValue string
+	FallbackToAll bool
+}
+
+// MetadataRouter implements naming.Router for canary, tenant, or zone affinity routing.
+type MetadataRouter struct {
+	Rules []RouteRule
+}
+
+var _ naming.Router = (*MetadataRouter)(nil)
+
+// NewMetadataRouter creates a MetadataRouter from ordered RouteRules.
+func NewMetadataRouter(rules ...RouteRule) *MetadataRouter {
+	return &MetadataRouter{Rules: rules}
+}
+
+func (r *MetadataRouter) Route(_ context.Context, meta message.Metadata, endpoints []naming.Endpoint) ([]naming.Endpoint, error) {
+	if r == nil || len(r.Rules) == 0 || len(endpoints) == 0 {
+		return endpoints, nil
+	}
+	for _, rule := range r.Rules {
+		hv := meta.Get(rule.Header)
+		if hv == "" || (rule.MatchValue != "" && hv != rule.MatchValue) {
+			continue
+		}
+		targetVal := rule.EndpointValue
+		if targetVal == "" {
+			targetVal = hv
+		}
+		var matched []naming.Endpoint
+		for _, ep := range endpoints {
+			if ep.Metadata != nil && ep.Metadata[rule.EndpointLabel] == targetVal {
+				matched = append(matched, ep)
+			}
+		}
+		if len(matched) > 0 {
+			return matched, nil
+		}
+		if !rule.FallbackToAll {
+			return nil, errors.Newf(errors.CodeUnavailable,
+				"no endpoints satisfy route %s=%s (label %s=%s)",
+				rule.Header, hv, rule.EndpointLabel, targetVal).WithRetryable(true)
+		}
+		return endpoints, nil
+	}
+	return endpoints, nil
+}
+
+// ConsistentHash implements stateful request affinity LoadBalancer using FNV-1a virtual nodes.
+type ConsistentHash struct {
+	metaKey  string
+	replicas int
+	rr       RoundRobin
+}
+
+var _ naming.LoadBalancer = (*ConsistentHash)(nil)
+
+// NewConsistentHash builds a ConsistentHash LB hashing meta.Get(metaKey) across endpoints.
+func NewConsistentHash(metaKey string, replicas int) *ConsistentHash {
+	if replicas <= 0 {
+		replicas = 32
+	}
+	return &ConsistentHash{metaKey: metaKey, replicas: replicas}
+}
+
+func (c *ConsistentHash) Pick(ctx context.Context, meta message.Metadata, endpoints []naming.Endpoint) (naming.Endpoint, error) {
+	if len(endpoints) == 0 {
+		return naming.Endpoint{}, errors.New(errors.CodeUnavailable, "no endpoints available").WithRetryable(true)
+	}
+	key := meta.Get(c.metaKey)
+	if key == "" {
+		return c.rr.Pick(ctx, meta, endpoints)
+	}
+
+	targetHash := fnv1a64(key)
+	var (
+		bestGEIdx  = -1
+		bestGEHash = ^uint64(0)
+		minIdx     = 0
+		minHash    = ^uint64(0)
+	)
+	for idx, ep := range endpoints {
+		base := endpointKey(ep)
+		for rep := 0; rep < c.replicas; rep++ {
+			vHash := fnv1a64(base + "#" + strconv.Itoa(rep))
+			if vHash < minHash {
+				minHash = vHash
+				minIdx = idx
+			}
+			if vHash >= targetHash && vHash < bestGEHash {
+				bestGEHash = vHash
+				bestGEIdx = idx
+			}
+		}
+	}
+	if bestGEIdx >= 0 {
+		return endpoints[bestGEIdx], nil
+	}
+	return endpoints[minIdx], nil
+}
+
+func (c *ConsistentHash) Report(naming.Feedback) {}
+
+func fnv1a64(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	z := h.Sum64()
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+

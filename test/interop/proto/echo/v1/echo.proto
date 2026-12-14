@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package echo.v1;
+
+option go_package = "github.com/argos-io/argos/test/interop/gen/echov1;echov1";
+
+message EchoRequest {
+  string message = 1;
+  int64 count = 2;
+}
+
+message EchoResponse {
+  string message = 1;
+  int64 count = 2;
+}
+
+service EchoService {
+  rpc Echo(EchoRequest) returns (EchoResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc ServerStream(EchoRequest) returns (stream EchoResponse);
+  rpc ClientStream(stream EchoRequest) returns (EchoResponse);
+  rpc BidiStream(stream EchoRequest) returns (stream EchoResponse);
+}

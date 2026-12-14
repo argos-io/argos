@@ -41,12 +41,14 @@ type managedFilterInstance struct {
 	pluginRef   string
 	fingerprint string
 	interceptor pipeline.Interceptor
+	reused      bool
 }
 
 type managedPacketFilterInstance struct {
 	pluginRef   string
 	fingerprint string
 	filter      transport.PacketFilter
+	reused      bool
 }
 
 func registerDefaultFilterSchemas(s *config.Store) {
@@ -273,13 +275,13 @@ func (a *App) reconcileFilters(ctx context.Context, cfgStore *config.Store) erro
 	var retiredInterceptors []any
 	for k, prev := range prevFactoryFilters {
 		cur, kept := nextFactoryFilters[k]
-		if !kept || cur.interceptor != prev.interceptor {
+		if !kept || !cur.reused {
 			retiredInterceptors = append(retiredInterceptors, prev.interceptor)
 		}
 	}
 	for k, prev := range prevPacketFilters {
 		cur, kept := nextPacketFilters[k]
-		if !kept || cur.filter != prev.filter {
+		if !kept || !cur.reused {
 			retiredInterceptors = append(retiredInterceptors, prev.filter)
 		}
 	}
@@ -467,14 +469,17 @@ func (a *App) buildStageFilters(
 				if ff, isFactory := inst.(plugin.FilterFactory); isFactory {
 					fp := canonicalJSON(rule.Config)
 					var ic pipeline.Interceptor
+					var reused bool
 					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
 						if prev.fingerprint == fp {
 							ic = prev.interceptor
+							reused = true
 						} else if rl, canReload := prev.interceptor.(plugin.Reloader); canReload {
 							if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
 								return nil, true, err
 							}
 							ic = prev.interceptor
+							reused = true
 						} else {
 							var err error
 							ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
@@ -495,6 +500,7 @@ func (a *App) buildStageFilters(
 						pluginRef:   ref.String(),
 						fingerprint: fp,
 						interceptor: ic,
+						reused:      reused,
 					}
 					prio := pipeline.PriorityBusiness
 					if rule.Priority != nil {
@@ -684,14 +690,17 @@ func (a *App) buildPacketFilters(
 				if pff, isFactory := inst.(plugin.PacketFilterFactory); isFactory {
 					fp := canonicalJSON(rule.Config)
 					var pf transport.PacketFilter
+					var reused bool
 					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
 						if prev.fingerprint == fp {
 							pf = prev.filter
+							reused = true
 						} else if rl, canReload := prev.filter.(plugin.Reloader); canReload {
 							if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
 								return nil, true, err
 							}
 							pf = prev.filter
+							reused = true
 						} else {
 							var err error
 							pf, err = pff.NewPacketFilter(ctx, config.NewMapDecoder(rule.Config))
@@ -712,6 +721,7 @@ func (a *App) buildPacketFilters(
 						pluginRef:   ref.String(),
 						fingerprint: fp,
 						filter:      pf,
+						reused:      reused,
 					}
 					prio := pipeline.PriorityBusiness
 					if rule.Priority != nil {

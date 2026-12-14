@@ -162,6 +162,31 @@ type EnvelopeCodec interface {
 	DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *Registry) (*message.Envelope, error)
 }
 
+// StreamHeadResolver allows an EnvelopeCodec to resolve an incoming stream's OperationSpec
+// and headers from StreamHead before reading frame payloads (supporting 0-message streams
+// and protocol-level head validation).
+type StreamHeadResolver interface {
+	ResolveStreamHead(ctx context.Context, ps transport.PacketStream, lookup contract.OperationLookup, reg *Registry) (*message.Envelope, *contract.OperationSpec, error)
+}
+
+// StreamFinalizer allows an EnvelopeCodec to emit a terminal packet or trailing metadata
+// when a streaming handler finishes (e.g. gRPC trailers or Connect EndStreamResponse).
+type StreamFinalizer interface {
+	EncodeStreamEnd(ctx context.Context, ps transport.PacketStream, headWritten bool, streamErr error, spec *contract.OperationSpec, reg *Registry) (*transport.Packet, error)
+}
+
+// StreamEOFHandler allows a client-side EnvelopeCodec to translate io.EOF (such as empty
+// Trailers-Only error responses or clean gRPC stream EOF) into an envelope or error.
+type StreamEOFHandler interface {
+	HandleEOF(ctx context.Context, ps transport.PacketStream, spec *contract.OperationSpec, reg *Registry) (*message.Envelope, error)
+}
+
+// StreamHeadPreparer allows a client-side EnvelopeCodec to populate protocol headers and
+// transport attributes on outgoing StreamHead before opening a bidirectional stream.
+type StreamHeadPreparer interface {
+	PrepareStreamHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *Registry, head *transport.StreamHead) error
+}
+
 // IdentityCompressor performs no compression while enforcing maxDecompressedBytes bounds.
 type IdentityCompressor struct{}
 

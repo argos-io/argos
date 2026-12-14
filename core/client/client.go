@@ -470,6 +470,24 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 	for {
 		respPkt, err := ps.ReadPacket(ctx)
 		if err != nil {
+			if err == io.EOF {
+				if eofH, ok := c.protocol.Codec().(codec.StreamEOFHandler); ok {
+					respEnv, decErr := eofH.HandleEOF(ctx, ps, spec, reg)
+					c.selector.Report(naming.Feedback{
+						Endpoint:  ep,
+						Latency:   time.Since(start),
+						Err:       decErr,
+						Retryable: errors.IsRetryable(decErr),
+					})
+					if decErr != nil {
+						return nil, decErr
+					}
+					if respEnv != nil {
+						respEnv.Session = session
+					}
+					return respEnv, nil
+				}
+			}
 			c.selector.Report(naming.Feedback{
 				Endpoint:  ep,
 				Latency:   time.Since(start),
@@ -603,6 +621,11 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 		if head.Method == "" {
 			head.Method = "POST"
 		}
+		if shp, ok := c.protocol.Codec().(codec.StreamHeadPreparer); ok {
+			if err := shp.PrepareStreamHead(lCtx, env, spec, c.protocol.CodecRegistry(), &head); err != nil {
+				return err
+			}
+		}
 		ps, err := c.openAttemptStreamWithHead(lCtx, ep, head)
 		if err != nil {
 			c.selector.Report(naming.Feedback{
@@ -730,7 +753,12 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 		Network:  ep.Network,
 		Metadata: ep.Metadata,
 	}
-	framer := c.protocol.NewFramer()
+	var framer transport.Framer
+	if hfp, ok := c.protocol.(protocol.HeadFramerProvider); ok {
+		framer = hfp.NewFramerForHead(head)
+	} else {
+		framer = c.protocol.NewFramer()
+	}
 	var (
 		ps  transport.PacketStream
 		err error
@@ -819,6 +847,18 @@ func (s *lazyClientStream) Send(msg *message.Envelope) error {
 	if ps == nil {
 		return errors.New(errors.CodeFailedPrecondition, "stream is not connected")
 	}
+	if msg == nil {
+		msg = &message.Envelope{}
+	}
+	if msg.Service == "" && spec != nil && spec.Operation != nil {
+		cp := msg.Clone()
+		cp.Service = spec.Operation.Service
+		cp.Method = spec.Operation.Name
+		if cp.Pattern == 0 {
+			cp.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
+		}
+		msg = cp
+	}
 	pkt, err := cdc.EncodeRequest(ctx, msg, spec, reg)
 	if err != nil {
 		return err
@@ -841,6 +881,16 @@ func (s *lazyClientStream) Recv() (*message.Envelope, error) {
 	pkt, err := ps.ReadPacket(ctx)
 	if err != nil {
 		if err == io.EOF {
+			if eofH, ok := cdc.(codec.StreamEOFHandler); ok {
+				env, eofErr := eofH.HandleEOF(ctx, ps, spec, reg)
+				if eofErr != nil {
+					return nil, eofErr
+				}
+				if env != nil {
+					env.Session = sess
+					return env, nil
+				}
+			}
 			return nil, io.EOF
 		}
 		return nil, err

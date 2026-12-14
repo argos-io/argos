@@ -36,6 +36,12 @@ type Protocol interface {
 	ControlHandler() ControlHandler
 }
 
+// HeadFramerProvider allows a Protocol to select its transport.Framer dynamically from
+// request or response StreamHead headers (for instance Connect Unary vs Connect Streaming).
+type HeadFramerProvider interface {
+	NewFramerForHead(head transport.StreamHead) transport.Framer
+}
+
 // Stack bundles a Protocol with optional Server/Client transport endpoints.
 type Stack struct {
 	Name     string

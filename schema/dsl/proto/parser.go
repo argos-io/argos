@@ -634,6 +634,16 @@ func applyMethodOption(m *ir.MethodDef, name string, val any) {
 		if b, ok := val.(bool); ok {
 			m.Idempotent = b
 		}
+	case "idempotency_level":
+		if s, ok := val.(string); ok {
+			switch s {
+			case "NO_SIDE_EFFECTS":
+				m.Idempotent = true
+				m.SideEffect = contract.SideEffectReadOnly
+			case "IDEMPOTENT":
+				m.Idempotent = true
+			}
+		}
 	case "argos.side_effect", "side_effect":
 		if s, ok := val.(string); ok {
 			m.SideEffect = contract.SideEffect(s)

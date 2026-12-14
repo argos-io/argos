@@ -212,3 +212,125 @@ func TestValidateDiagnosticsAndJSONSchemaDSL(t *testing.T) {
 	}
 	_ = contract.PatternUnary
 }
+
+func TestExternalTypesCodegen(t *testing.T) {
+	t.Parallel()
+
+	s, err := protoparser.Parse(sampleOrderProto)
+	if err != nil {
+		t.Fatalf("protoparser.Parse failed: %v", err)
+	}
+	out, err := codegen.Generate(s, codegen.Options{
+		PackageName:   "orderv1",
+		BaseName:      "order",
+		DocVersion:    "1.2.3",
+		ExternalTypes: true,
+	})
+	if err != nil {
+		t.Fatalf("Generate(ExternalTypes: true) failed: %v", err)
+	}
+
+	codeStr := string(out.GoCode)
+	if strings.Contains(codeStr, "type CreateOrderReq struct") || strings.Contains(codeStr, "type OrderStatus string") {
+		t.Fatalf("ExternalTypes output must omit Go struct/enum type declarations, got:\n%s", codeStr)
+	}
+	for _, want := range []string{
+		"func (m *CreateOrderReq) Validate() error",
+		"func (m *CreateOrderReq) BindParam(",
+		"OrderStatus_value[values[0]]",
+		"type OrderServiceServer interface",
+		"type OrderServiceClient struct",
+		"func NewOrderServiceClient(",
+		"func ContractDocument() *contract.Document",
+	} {
+		if !strings.Contains(codeStr, want) {
+			t.Fatalf("expected %q in ExternalTypes generated code", want)
+		}
+	}
+
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	goMod := "module example.com/extgentest\n\ngo 1.27\n\nrequire github.com/argos-io/argos/core v0.0.0\n\nreplace github.com/argos-io/argos/core => " + filepath.Join(repoRoot, "core") + "\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, out.GoFilename), out.GoCode, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pbStub := `package orderv1
+
+type OrderStatus int32
+
+const (
+	OrderStatus_ORDER_STATUS_UNSPECIFIED OrderStatus = 0
+	OrderStatus_ORDER_STATUS_CREATED     OrderStatus = 1
+)
+
+var OrderStatus_value = map[string]int32{
+	"ORDER_STATUS_UNSPECIFIED": 0,
+	"ORDER_STATUS_CREATED":     1,
+}
+
+type CreateOrderReq struct {
+	OrgID     string
+	Currency  string
+	Quantity  int32
+	CardToken string
+	DryRun    bool
+}
+
+type GetOrderReq struct {
+	OrgID   string
+	OrderID string
+}
+
+type OrderResp struct {
+	OrderID string
+	Status  OrderStatus
+}
+
+type OrderEvent struct {
+	OrderID string
+	State   string
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "order_pb_stub.go"), []byte(pbStub), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	testSrc := `package orderv1
+import (
+	"testing"
+	"github.com/argos-io/argos/core/contract"
+)
+func TestExternalTypesRuntime(t *testing.T) {
+	req := &CreateOrderReq{OrgID: "acme", Currency: "USD", Quantity: 3}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	resp := &OrderResp{}
+	if err := resp.BindParam(contract.ParamQuery, "status", []string{"ORDER_STATUS_CREATED"}); err != nil || resp.Status != 1 {
+		t.Fatalf("enum name BindParam failed: status=%v err=%v", resp.Status, err)
+	}
+	if err := resp.BindParam(contract.ParamQuery, "status", []string{"0"}); err != nil || resp.Status != 0 {
+		t.Fatalf("enum numeric BindParam failed: status=%v err=%v", resp.Status, err)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "ext_test.go"), []byte(testSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "test", "-v", "./...")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	outCmd, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ExternalTypes generated code failed to compile/test: %v\n%s", err, string(outCmd))
+	}
+}
+

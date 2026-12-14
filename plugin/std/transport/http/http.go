@@ -324,7 +324,7 @@ func (c *ClientTransport) IsSingleSession() bool { return false }
 
 func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.ByteStream, error) {
 	scheme := "http"
-	useH2C := c.forceH2C || head.Scheme == "h2c" || target.Metadata["h2c"] == "true"
+	useH2C := c.forceH2C || head.Scheme == "h2c" || target.Metadata["h2c"] == "true" || head.Attrs["http.h2c"] == "true"
 	if c.tlsConfig != nil || head.Scheme == "https" {
 		scheme = "https"
 		useH2C = false
