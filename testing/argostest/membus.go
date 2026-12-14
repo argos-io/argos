@@ -1,0 +1,289 @@
+package argostest
+
+import (
+	"context"
+	"io"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/transport"
+)
+
+// DeadLetterRecord stores a packet routed to the dead-letter queue along with its reason.
+type DeadLetterRecord struct {
+	Topic  string
+	Packet *transport.Packet
+	Reason error
+}
+
+// MemBusBroker is an isolated in-memory PacketStream pub/sub broker implementing
+// transport.ServerTransport and transport.ClientTransport with Delivery Ack/Nack/Extend/DLQ.
+type MemBusBroker struct {
+	mu      sync.RWMutex
+	closed  bool
+	doneCh  chan struct{}
+	subs    map[string][]*memBusSub
+	dlq     []DeadLetterRecord
+	acked   atomic.Int64
+	nacked  atomic.Int64
+	extends atomic.Int64
+}
+
+type memBusSub struct {
+	topic string
+	group string
+	ch    chan *transport.Packet
+}
+
+// NewMemBusBroker creates an isolated in-memory message broker.
+func NewMemBusBroker() *MemBusBroker {
+	return &MemBusBroker{
+		doneCh: make(chan struct{}),
+		subs:   make(map[string][]*memBusSub),
+	}
+}
+
+func (b *MemBusBroker) Addr() string          { return "membus://local" }
+func (b *MemBusBroker) IsSingleSession() bool { return false }
+
+func (b *MemBusBroker) Serve(context.Context, func(context.Context, transport.ByteStream)) error {
+	return errors.New(errors.CodeUnimplemented, "MemBusBroker is a native PacketStream transport")
+}
+
+// ServePackets binds a Server PacketStream consumer stream to the broker.
+// Subscriptions are created via Subscribe or default topic "*" / ServePackets head path.
+func (b *MemBusBroker) ServePackets(ctx context.Context, onPacketStream func(context.Context, transport.PacketStream)) error {
+	ps := b.Subscribe(ctx, "*", "default")
+	onPacketStream(ctx, ps)
+	<-ctx.Done()
+	return nil
+}
+
+// Subscribe creates a PacketStream reading messages published to topic (or "*" for all topics).
+func (b *MemBusBroker) Subscribe(ctx context.Context, topic, group string) transport.PacketStream {
+	if topic == "" {
+		topic = "*"
+	}
+	sub := &memBusSub{
+		topic: topic,
+		group: group,
+		ch:    make(chan *transport.Packet, 64),
+	}
+	b.mu.Lock()
+	b.subs[topic] = append(b.subs[topic], sub)
+	b.mu.Unlock()
+
+	return &memBusStream{
+		ctx:    ctx,
+		broker: b,
+		sub:    sub,
+		head: transport.StreamHead{
+			Scheme: "membus",
+			Path:   topic,
+		},
+	}
+}
+
+// Publish publishes pkt onto topic and delivers a copy with an independent Delivery handle
+// to matching subscribers.
+func (b *MemBusBroker) Publish(ctx context.Context, topic string, pkt *transport.Packet) error {
+	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return errors.New(errors.CodeUnavailable, "membus broker closed")
+	}
+	var targets []*memBusSub
+	targets = append(targets, b.subs[topic]...)
+	if topic != "*" {
+		targets = append(targets, b.subs["*"]...)
+	}
+	b.mu.RUnlock()
+
+	// Deliver to one consumer per (topic, group).
+	seenGroups := make(map[string]struct{})
+	for _, sub := range targets {
+		groupKey := sub.topic + "|" + sub.group
+		if sub.group != "" {
+			if _, ok := seenGroups[groupKey]; ok {
+				continue
+			}
+			seenGroups[groupKey] = struct{}{}
+		}
+		cloned := clonePacket(pkt)
+		if cloned.Attrs == nil {
+			cloned.Attrs = make(map[string]string)
+		}
+		cloned.Attrs["mq.topic"] = topic
+		cloned.Delivery = &memDelivery{
+			broker: b,
+			topic:  topic,
+			pkt:    cloned,
+		}
+		select {
+		case sub.ch <- cloned:
+		case <-ctx.Done():
+			return errors.From(ctx.Err())
+		case <-b.doneCh:
+			return errors.New(errors.CodeUnavailable, "membus broker closed")
+		}
+	}
+	return nil
+}
+
+func (b *MemBusBroker) OpenByteStream(context.Context, transport.Target, transport.StreamHead) (transport.ByteStream, error) {
+	return nil, errors.New(errors.CodeUnimplemented, "MemBusBroker is a native PacketStream transport")
+}
+
+// OpenPacketStream opens a PacketStream publishing to target/head.Path (and optionally receiving replies).
+func (b *MemBusBroker) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
+	topic := head.Path
+	if topic == "" {
+		topic = target.Address
+	}
+	sub := &memBusSub{
+		topic: topic + ".reply",
+		group: "",
+		ch:    make(chan *transport.Packet, 16),
+	}
+	return &memBusStream{
+		ctx:    ctx,
+		broker: b,
+		topic:  topic,
+		sub:    sub,
+		head:   head,
+	}, nil
+}
+
+func (b *MemBusBroker) Close(context.Context) error {
+	b.mu.Lock()
+	if !b.closed {
+		b.closed = true
+		close(b.doneCh)
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *MemBusBroker) AckedCount() int64  { return b.acked.Load() }
+func (b *MemBusBroker) NackedCount() int64 { return b.nacked.Load() }
+func (b *MemBusBroker) ExtendCount() int64 { return b.extends.Load() }
+
+func (b *MemBusBroker) DeadLetters() []DeadLetterRecord {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Clone(b.dlq)
+}
+
+type memBusStream struct {
+	ctx      context.Context
+	broker   *MemBusBroker
+	topic    string
+	sub      *memBusSub
+	head     transport.StreamHead
+	trailers message.Metadata
+}
+
+func (s *memBusStream) Context() context.Context { return s.ctx }
+func (s *memBusStream) Head() transport.StreamHead { return s.head }
+func (s *memBusStream) WriteHead(_ context.Context, head transport.StreamHead) error {
+	s.head = head.Clone()
+	return nil
+}
+
+func (s *memBusStream) ReadPacket(ctx context.Context) (*transport.Packet, error) {
+	if s.sub == nil {
+		return nil, io.EOF
+	}
+	select {
+	case pkt := <-s.sub.ch:
+		return pkt, nil
+	case <-ctx.Done():
+		return nil, errors.From(ctx.Err())
+	case <-s.broker.doneCh:
+		return nil, io.EOF
+	}
+}
+
+func (s *memBusStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
+	topic := s.topic
+	if topic == "" && pkt != nil && pkt.Attrs != nil {
+		topic = pkt.Attrs["mq.topic"]
+	}
+	if topic == "" {
+		topic = s.head.Path
+	}
+	return s.broker.Publish(ctx, topic, pkt)
+}
+
+func (s *memBusStream) Trailers() message.Metadata { return s.trailers.Clone() }
+func (s *memBusStream) WriteTrailers(trailers message.Metadata) error {
+	s.trailers = trailers.Clone()
+	return nil
+}
+func (s *memBusStream) CloseWrite() error { return nil }
+func (s *memBusStream) Close() error      { return nil }
+
+type memDelivery struct {
+	broker *MemBusBroker
+	topic  string
+	pkt    *transport.Packet
+}
+
+func (d *memDelivery) Ack(context.Context) error {
+	d.broker.acked.Add(1)
+	return nil
+}
+
+func (d *memDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
+	d.broker.nacked.Add(1)
+	if !opts.Requeue {
+		return nil
+	}
+	if opts.DelayMS > 0 {
+		timer := time.NewTimer(time.Duration(opts.DelayMS) * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.From(ctx.Err())
+		}
+	}
+	return d.broker.Publish(ctx, d.topic, d.pkt)
+}
+
+func (d *memDelivery) Extend(context.Context, int64) error {
+	d.broker.extends.Add(1)
+	return nil
+}
+
+func (d *memDelivery) DeadLetter(_ context.Context, reason error) error {
+	d.broker.mu.Lock()
+	d.broker.dlq = append(d.broker.dlq, DeadLetterRecord{
+		Topic:  d.topic,
+		Packet: clonePacket(d.pkt),
+		Reason: reason,
+	})
+	d.broker.mu.Unlock()
+	return nil
+}
+
+func clonePacket(p *transport.Packet) *transport.Packet {
+	if p == nil {
+		return &transport.Packet{}
+	}
+	cp := *p
+	cp.Headers = p.Headers.Clone()
+	cp.Trailers = p.Trailers.Clone()
+	cp.Payload = slices.Clone(p.Payload)
+	if p.Attrs != nil {
+		cp.Attrs = make(map[string]string, len(p.Attrs))
+		for k, v := range p.Attrs {
+			cp.Attrs[k] = v
+		}
+	}
+	return &cp
+}

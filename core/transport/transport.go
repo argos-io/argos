@@ -1,0 +1,231 @@
+// Package transport defines the two-tier physical stream primitives
+// (ByteStream and PacketStream), protocol-owned Framer adaptation, and
+// Server/Client transport boundaries.
+package transport
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"maps"
+	"slices"
+	"sync"
+
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+)
+
+const (
+	DefaultMaxRecvMsgSize      = 4 << 20  // 4 MiB
+	DefaultMaxSendMsgSize      = 4 << 20  // 4 MiB
+	DefaultMaxDecompressedSize = 16 << 20 // 16 MiB
+)
+
+// StreamHead carries transport-level metadata observed when opening or accepting a stream.
+type StreamHead struct {
+	Scheme      string
+	Method      string
+	Path        string
+	Query       map[string][]string
+	Headers     message.Metadata
+	Attrs       map[string]string
+	PeekedBytes []byte
+}
+
+// Clone returns an independent copy of StreamHead.
+func (h StreamHead) Clone() StreamHead {
+	cp := h
+	if h.Query != nil {
+		cp.Query = make(map[string][]string, len(h.Query))
+		for k, v := range h.Query {
+			cp.Query[k] = slices.Clone(v)
+		}
+	}
+	cp.Headers = h.Headers.Clone()
+	if h.Attrs != nil {
+		cp.Attrs = maps.Clone(h.Attrs)
+	}
+	cp.PeekedBytes = slices.Clone(h.PeekedBytes)
+	return cp
+}
+
+// Packet represents a single framed message unit moving between Wire and Codec layers.
+type Packet struct {
+	Headers  message.Metadata
+	Attrs    map[string]string
+	Payload  []byte
+	Trailers message.Metadata
+	Flags    uint8
+	More     bool
+	Delivery message.Delivery
+}
+
+// ByteStream abstracts raw byte-oriented streams (TCP, TLS, UDS, Stdio, MemPipe, HTTP Body).
+type ByteStream interface {
+	Context() context.Context
+	Head() StreamHead
+	WriteHead(ctx context.Context, head StreamHead) error
+	Reader() io.Reader
+	Writer() io.Writer
+	Flush() error
+	Trailers() message.Metadata
+	WriteTrailers(trailers message.Metadata) error
+	CloseWrite() error
+	Close() error
+}
+
+// PacketStream abstracts frame-delimited streams (WS, UDP, MQ, MemBus) or framed ByteStreams.
+type PacketStream interface {
+	Context() context.Context
+	Head() StreamHead
+	WriteHead(ctx context.Context, head StreamHead) error
+	ReadPacket(ctx context.Context) (*Packet, error)
+	WritePacket(ctx context.Context, pkt *Packet) error
+	Trailers() message.Metadata
+	WriteTrailers(trailers message.Metadata) error
+	CloseWrite() error
+	Close() error
+}
+
+// Framer belongs to the protocol layer and splits/frames Packets over a ByteStream
+// while strictly enforcing maximum frame size limits.
+type Framer interface {
+	Name() string
+	ReadPacket(r io.Reader, maxBytes int) (*Packet, error)
+	WritePacket(w io.Writer, pkt *Packet, maxBytes int) error
+}
+
+// Frame adapts a ByteStream into a PacketStream using the protocol's Framer.
+func Frame(bs ByteStream, framer Framer, maxRecvBytes, maxSendBytes int) PacketStream {
+	if maxRecvBytes <= 0 {
+		maxRecvBytes = DefaultMaxRecvMsgSize
+	}
+	if maxSendBytes <= 0 {
+		maxSendBytes = DefaultMaxSendMsgSize
+	}
+	return &framedPacketStream{
+		bs:           bs,
+		framer:       framer,
+		maxRecvBytes: maxRecvBytes,
+		maxSendBytes: maxSendBytes,
+	}
+}
+
+type framedPacketStream struct {
+	bs           ByteStream
+	framer       Framer
+	maxRecvBytes int
+	maxSendBytes int
+	readMu       sync.Mutex
+	writeMu      sync.Mutex
+}
+
+func (f *framedPacketStream) Context() context.Context { return f.bs.Context() }
+func (f *framedPacketStream) Head() StreamHead         { return f.bs.Head() }
+func (f *framedPacketStream) WriteHead(ctx context.Context, head StreamHead) error {
+	return f.bs.WriteHead(ctx, head)
+}
+func (f *framedPacketStream) Trailers() message.Metadata { return f.bs.Trailers() }
+func (f *framedPacketStream) WriteTrailers(trailers message.Metadata) error {
+	return f.bs.WriteTrailers(trailers)
+}
+func (f *framedPacketStream) CloseWrite() error { return f.bs.CloseWrite() }
+func (f *framedPacketStream) Close() error      { return f.bs.Close() }
+
+func (f *framedPacketStream) ReadPacket(ctx context.Context) (*Packet, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.From(err)
+	}
+	if f.framer == nil {
+		return nil, errors.New(errors.CodeInternal, "framedPacketStream has nil framer")
+	}
+	f.readMu.Lock()
+	defer f.readMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, errors.From(err)
+	}
+	pkt, err := f.framer.ReadPacket(f.bs.Reader(), f.maxRecvBytes)
+	if err != nil {
+		return nil, err
+	}
+	return pkt, nil
+}
+
+func (f *framedPacketStream) WritePacket(ctx context.Context, pkt *Packet) error {
+	if err := ctx.Err(); err != nil {
+		return errors.From(err)
+	}
+	if f.framer == nil {
+		return errors.New(errors.CodeInternal, "framedPacketStream has nil framer")
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return errors.From(err)
+	}
+	if err := f.framer.WritePacket(f.bs.Writer(), pkt, f.maxSendBytes); err != nil {
+		return err
+	}
+	return f.bs.Flush()
+}
+
+// PeekByteStream performs a single bounded initial read on bs so a protocol Negotiator
+// can inspect wire magic bytes without consuming them from subsequent protocol readers.
+func PeekByteStream(bs ByteStream, maxPeek int) (ByteStream, []byte, error) {
+	if bs == nil {
+		return nil, nil, errors.New(errors.CodeInvalidArgument, "cannot peek nil ByteStream")
+	}
+	head := bs.Head()
+	if len(head.PeekedBytes) > 0 {
+		return bs, head.PeekedBytes, nil
+	}
+	if maxPeek <= 0 {
+		maxPeek = 64
+	}
+	buf := make([]byte, maxPeek)
+	n, err := bs.Reader().Read(buf)
+	if n == 0 && err != nil {
+		return bs, nil, err
+	}
+	peeked := slices.Clone(buf[:n])
+	head.PeekedBytes = peeked
+	wrapped := &peekedByteStream{
+		ByteStream: bs,
+		head:       head,
+		reader:     io.MultiReader(bytes.NewReader(peeked), bs.Reader()),
+	}
+	return wrapped, peeked, nil
+}
+
+type peekedByteStream struct {
+	ByteStream
+	head   StreamHead
+	reader io.Reader
+}
+
+func (p *peekedByteStream) Head() StreamHead  { return p.head }
+func (p *peekedByteStream) Reader() io.Reader { return p.reader }
+
+// Target identifies a dial destination for a ClientTransport.
+type Target struct {
+	Address  string
+	Network  string
+	Metadata map[string]string
+}
+
+// ServerTransport accepts inbound ByteStreams or PacketStreams.
+// Implementations only need to handle their native tier and may return CodeUnimplemented for the other.
+type ServerTransport interface {
+	Serve(ctx context.Context, onStream func(ctx context.Context, bs ByteStream)) error
+	ServePackets(ctx context.Context, onPacketStream func(ctx context.Context, ps PacketStream)) error
+	Addr() string
+	Close(ctx context.Context) error
+}
+
+// ClientTransport initiates outbound ByteStreams or PacketStreams.
+type ClientTransport interface {
+	OpenByteStream(ctx context.Context, target Target, head StreamHead) (ByteStream, error)
+	OpenPacketStream(ctx context.Context, target Target, head StreamHead) (PacketStream, error)
+	IsSingleSession() bool
+	Close(ctx context.Context) error
+}
