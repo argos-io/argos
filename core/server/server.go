@@ -302,6 +302,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 
 	var connWg sync.WaitGroup
 	var writeMu sync.Mutex
+	var headWritten bool
 	defer connWg.Wait()
 
 	for {
@@ -328,7 +329,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, decodeErr, spec, reg)
 			if encErr == nil {
 				writeMu.Lock()
-				_ = ps.WritePacket(ctx, respPkt)
+				_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
 				writeMu.Unlock()
 			}
 			continue
@@ -348,24 +349,33 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, unimpl, spec, reg)
 				if encErr == nil {
 					writeMu.Lock()
-					_ = ps.WritePacket(ctx, respPkt)
+					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
 					writeMu.Unlock()
 				}
 				return
 			}
 			s.inFlight.Add(1)
 			st := &serverPipelineStream{
-				ctx:     ctx,
-				ps:      ps,
-				codec:   proto.Codec(),
-				reg:     reg,
-				spec:    spec,
-				session: session,
-				first:   env,
-				writeMu: &writeMu,
+				ctx:         ctx,
+				ps:          ps,
+				codec:       proto.Codec(),
+				contracts:   s.contracts,
+				reg:         reg,
+				spec:        spec,
+				session:     session,
+				first:       env,
+				writeMu:     &writeMu,
+				headWritten: &headWritten,
 			}
 			wrapped := pipeline.ApplyStream(streamH, s.interceptors...)
-			_ = wrapped(ctx, st)
+			if streamErr := wrapped(ctx, st); streamErr != nil {
+				respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, streamErr, spec, reg)
+				if encErr == nil {
+					writeMu.Lock()
+					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
+					writeMu.Unlock()
+				}
+			}
 			s.inFlight.Done()
 			return
 		}
@@ -375,13 +385,16 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, unimpl, spec, reg)
 			if encErr == nil {
 				writeMu.Lock()
-				_ = ps.WritePacket(ctx, respPkt)
+				_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
 				writeMu.Unlock()
 			}
 			continue
 		}
 
 		corrID := pkt.Headers.Get(peer.HeaderCorrelationID)
+		if corrID == "" && env != nil {
+			corrID = env.Meta.Get(peer.HeaderCorrelationID)
+		}
 		s.inFlight.Add(1)
 		connWg.Add(1)
 		go func(reqEnv *message.Envelope, reqSpec *contract.OperationSpec, h pipeline.Handler, cid string) {
@@ -392,6 +405,16 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			respEnv, respErr := wrapped(ctx, reqEnv)
 			if reqEnv.Pattern == message.PatternOneWay {
 				return
+			}
+			if cid != "" {
+				if respEnv == nil {
+					respEnv = &message.Envelope{Meta: make(message.Metadata)}
+				} else if respEnv.Meta == nil {
+					respEnv.Meta = make(message.Metadata)
+				}
+				if respEnv.Meta.Get(peer.HeaderCorrelationID) == "" {
+					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
+				}
 			}
 			respPkt, encErr := proto.Codec().EncodeResponse(ctx, respEnv, respErr, reqSpec, reg)
 			if encErr != nil {
@@ -405,10 +428,40 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				respPkt.Headers.Set(peer.HeaderFrameKind, peer.KindResponse)
 			}
 			writeMu.Lock()
-			_ = ps.WritePacket(ctx, respPkt)
+			_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
 			writeMu.Unlock()
 		}(env, spec, unaryH, corrID)
 	}
+}
+
+func writeResponsePacket(ctx context.Context, ps transport.PacketStream, respPkt *transport.Packet, headWritten *bool) error {
+	if respPkt == nil {
+		return nil
+	}
+	if !*headWritten && (len(respPkt.Headers) > 0 || len(respPkt.Attrs) > 0) {
+		if err := ps.WriteHead(ctx, transport.StreamHead{
+			Headers: respPkt.Headers,
+			Attrs:   respPkt.Attrs,
+		}); err != nil {
+			return err
+		}
+		*headWritten = true
+	}
+	if respPkt.Attrs["http.trailers_only"] == "true" && len(respPkt.Payload) == 0 {
+		if len(respPkt.Trailers) > 0 {
+			return ps.WriteTrailers(respPkt.Trailers)
+		}
+		return nil
+	}
+	if len(respPkt.Payload) > 0 || respPkt.Attrs["http.skip_empty_write"] != "true" {
+		if err := ps.WritePacket(ctx, respPkt); err != nil {
+			return err
+		}
+	}
+	if len(respPkt.Trailers) > 0 {
+		return ps.WriteTrailers(respPkt.Trailers)
+	}
+	return nil
 }
 
 func isStreamingPattern(p contract.Pattern) bool {
@@ -416,14 +469,16 @@ func isStreamingPattern(p contract.Pattern) bool {
 }
 
 type serverPipelineStream struct {
-	ctx     context.Context
-	ps      transport.PacketStream
-	codec   codec.EnvelopeCodec
-	reg     *codec.Registry
-	spec    *contract.OperationSpec
-	session message.SessionView
-	first   *message.Envelope
-	writeMu *sync.Mutex
+	ctx         context.Context
+	ps          transport.PacketStream
+	codec       codec.EnvelopeCodec
+	contracts   contract.OperationLookup
+	reg         *codec.Registry
+	spec        *contract.OperationSpec
+	session     message.SessionView
+	first       *message.Envelope
+	writeMu     *sync.Mutex
+	headWritten *bool
 }
 
 func (s *serverPipelineStream) Context() context.Context     { return s.ctx }
@@ -444,7 +499,7 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 		}
 		return nil, err
 	}
-	env, _, err := s.codec.DecodeRequest(s.ctx, s.ps, pkt, nil, s.reg)
+	env, _, err := s.codec.DecodeRequest(s.ctx, s.ps, pkt, s.contracts, s.reg)
 	if err != nil {
 		return nil, err
 	}
@@ -459,5 +514,5 @@ func (s *serverPipelineStream) Send(msg *message.Envelope) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.ps.WritePacket(s.ctx, pkt)
+	return writeResponsePacket(s.ctx, s.ps, pkt, s.headWritten)
 }

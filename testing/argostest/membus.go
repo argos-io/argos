@@ -23,14 +23,15 @@ type DeadLetterRecord struct {
 // MemBusBroker is an isolated in-memory PacketStream pub/sub broker implementing
 // transport.ServerTransport and transport.ClientTransport with Delivery Ack/Nack/Extend/DLQ.
 type MemBusBroker struct {
-	mu      sync.RWMutex
-	closed  bool
-	doneCh  chan struct{}
-	subs    map[string][]*memBusSub
-	dlq     []DeadLetterRecord
-	acked   atomic.Int64
-	nacked  atomic.Int64
-	extends atomic.Int64
+	mu        sync.RWMutex
+	closed    bool
+	doneCh    chan struct{}
+	subNotify chan struct{}
+	subs      map[string][]*memBusSub
+	dlq       []DeadLetterRecord
+	acked     atomic.Int64
+	nacked    atomic.Int64
+	extends   atomic.Int64
 }
 
 type memBusSub struct {
@@ -42,8 +43,9 @@ type memBusSub struct {
 // NewMemBusBroker creates an isolated in-memory message broker.
 func NewMemBusBroker() *MemBusBroker {
 	return &MemBusBroker{
-		doneCh: make(chan struct{}),
-		subs:   make(map[string][]*memBusSub),
+		doneCh:    make(chan struct{}),
+		subNotify: make(chan struct{}),
+		subs:      make(map[string][]*memBusSub),
 	}
 }
 
@@ -63,6 +65,29 @@ func (b *MemBusBroker) ServePackets(ctx context.Context, onPacketStream func(con
 	return nil
 }
 
+// WaitSubscriber blocks until at least one subscriber exists for topic (or "*"), or ctx cancels.
+func (b *MemBusBroker) WaitSubscriber(ctx context.Context, topic string) error {
+	if topic == "" {
+		topic = "*"
+	}
+	for {
+		b.mu.RLock()
+		hasSub := len(b.subs[topic]) > 0 || (topic != "*" && len(b.subs["*"]) > 0)
+		ch := b.subNotify
+		b.mu.RUnlock()
+		if hasSub {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-b.doneCh:
+			return errors.New(errors.CodeUnavailable, "membus broker closed")
+		case <-ctx.Done():
+			return errors.From(ctx.Err())
+		}
+	}
+}
+
 // Subscribe creates a PacketStream reading messages published to topic (or "*" for all topics).
 func (b *MemBusBroker) Subscribe(ctx context.Context, topic, group string) transport.PacketStream {
 	if topic == "" {
@@ -75,6 +100,8 @@ func (b *MemBusBroker) Subscribe(ctx context.Context, topic, group string) trans
 	}
 	b.mu.Lock()
 	b.subs[topic] = append(b.subs[topic], sub)
+	close(b.subNotify)
+	b.subNotify = make(chan struct{})
 	b.mu.Unlock()
 
 	return &memBusStream{

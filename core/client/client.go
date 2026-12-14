@@ -5,6 +5,8 @@ package client
 import (
 	"context"
 	"io"
+	"maps"
+	"net/url"
 	"time"
 
 	"github.com/argos-io/argos/core/codec"
@@ -262,7 +264,15 @@ func (c *Client) doSingleAttempt(ctx context.Context, env *message.Envelope, spe
 	}
 
 	start := time.Now()
-	ps, err := c.openAttemptStream(ctx, ep, env)
+	reg := c.protocol.CodecRegistry()
+	reqPkt, err := c.protocol.Codec().EncodeRequest(ctx, env, spec, reg)
+	if err != nil {
+		c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: err})
+		return nil, err
+	}
+
+	head := streamHeadFromPacket(env, reqPkt)
+	ps, err := c.openAttemptStreamWithHead(ctx, ep, head)
 	if err != nil {
 		c.selector.Report(naming.Feedback{
 			Endpoint:  ep,
@@ -288,25 +298,24 @@ func (c *Client) doSingleAttempt(ctx context.Context, env *message.Envelope, spe
 		}
 	}
 
-	reg := c.protocol.CodecRegistry()
-	reqPkt, err := c.protocol.Codec().EncodeRequest(ctx, env, spec, reg)
-	if err != nil {
-		c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: err})
-		return nil, err
-	}
-	if err := ps.WritePacket(ctx, reqPkt); err != nil {
-		c.selector.Report(naming.Feedback{
-			Endpoint:  ep,
-			Latency:   time.Since(start),
-			Err:       err,
-			Retryable: true,
-		})
-		return nil, err
+	if reqPkt.Attrs["http.no_body"] != "true" {
+		if err := ps.WritePacket(ctx, reqPkt); err != nil {
+			c.selector.Report(naming.Feedback{
+				Endpoint:  ep,
+				Latency:   time.Since(start),
+				Err:       err,
+				Retryable: true,
+			})
+			return nil, err
+		}
 	}
 	if env.Pattern == message.PatternOneWay {
 		_ = ps.CloseWrite()
 		c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start)})
 		return nil, nil
+	}
+	if env.Pattern == message.PatternUnary && !c.transport.IsSingleSession() && reqPkt.Attrs["argos.keep_open"] != "true" {
+		_ = ps.CloseWrite()
 	}
 
 	for {
@@ -349,25 +358,59 @@ func (c *Client) doSingleAttempt(ctx context.Context, env *message.Envelope, spe
 }
 
 // OpenStream opens a streaming pipeline.Stream through the Per-Attempt Endpoint selection.
-func (c *Client) OpenStream(ctx context.Context, service, method string, meta message.Metadata) (pipeline.Stream, error) {
+func (c *Client) OpenStream(ctx context.Context, service, method string, meta message.Metadata, opts ...CallOption) (pipeline.Stream, error) {
 	if c == nil || c.transport == nil || c.protocol == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "client requires non-nil transport and protocol")
+	}
+	cc := &callConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cc)
+		}
 	}
 	var spec *contract.OperationSpec
 	if c.contracts != nil {
 		spec, _ = c.contracts.LookupOperation(service, method)
 	}
+	mergedMeta := meta.Clone()
+	if len(cc.meta) > 0 {
+		mergedMeta = message.EnsureMetadata(mergedMeta)
+		for k, vals := range cc.meta {
+			mergedMeta.Set(k, vals...)
+		}
+	}
+	pattern := message.PatternBidiStream
+	if cc.pattern != 0 {
+		pattern = cc.pattern
+	} else if spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternServerStream {
+		pattern = message.PatternServerStream
+	}
 	env := &message.Envelope{
 		Service: service,
 		Method:  method,
-		Pattern: message.PatternBidiStream,
-		Meta:    meta.Clone(),
+		Pattern: pattern,
+		Meta:    mergedMeta,
 	}
 	ep, err := c.selector.Select(ctx, c.target, env.Meta)
 	if err != nil {
 		return nil, err
 	}
-	ps, err := c.openAttemptStream(ctx, ep, env)
+	head := transport.StreamHead{
+		Path:    env.FullMethod(),
+		Headers: env.Meta.Clone(),
+	}
+	if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
+		if spec.Operation.HTTP.Method != "" {
+			head.Method = spec.Operation.HTTP.Method
+		}
+		if spec.Operation.HTTP.Path != "" {
+			head.Path = spec.Operation.HTTP.Path
+		}
+	}
+	if head.Method == "" {
+		head.Method = "POST"
+	}
+	ps, err := c.openAttemptStreamWithHead(ctx, ep, head)
 	if err != nil {
 		return nil, err
 	}
@@ -389,11 +432,38 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 	}, nil
 }
 
-func (c *Client) openAttemptStream(ctx context.Context, ep naming.Endpoint, env *message.Envelope) (transport.PacketStream, error) {
+func streamHeadFromPacket(env *message.Envelope, pkt *transport.Packet) transport.StreamHead {
 	head := transport.StreamHead{
 		Path:    env.FullMethod(),
 		Headers: env.Meta.Clone(),
 	}
+	if pkt == nil {
+		return head
+	}
+	if len(pkt.Headers) > 0 {
+		head.Headers = message.EnsureMetadata(head.Headers)
+		for k, vals := range pkt.Headers {
+			head.Headers.Set(k, vals...)
+		}
+	}
+	if len(pkt.Attrs) > 0 {
+		head.Attrs = maps.Clone(pkt.Attrs)
+		if m := pkt.Attrs["http.method"]; m != "" {
+			head.Method = m
+		}
+		if p := pkt.Attrs["http.path"]; p != "" {
+			head.Path = p
+		}
+		if q := pkt.Attrs["http.query"]; q != "" {
+			if parsed, err := url.ParseQuery(q); err == nil {
+				head.Query = parsed
+			}
+		}
+	}
+	return head
+}
+
+func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoint, head transport.StreamHead) (transport.PacketStream, error) {
 	target := transport.Target{
 		Address:  ep.Address,
 		Network:  ep.Network,

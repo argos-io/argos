@@ -72,18 +72,13 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 			"envelope5 frame size %d exceeds uint32 limit", n).
 			WithDomain(errors.DomainProtocol)
 	}
-	var hdr [5]byte
-	hdr[0] = pkt.Flags
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(n))
-	if err := writeAll(w, hdr[:]); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "failed writing envelope5 header", err).
+	frame := make([]byte, 5+n)
+	frame[0] = pkt.Flags
+	binary.BigEndian.PutUint32(frame[1:5], uint32(n))
+	copy(frame[5:], pkt.Payload)
+	if err := writeAll(w, frame); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "failed writing envelope5 frame", err).
 			WithDomain(errors.DomainProtocol)
-	}
-	if n > 0 {
-		if err := writeAll(w, pkt.Payload); err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "failed writing envelope5 payload", err).
-				WithDomain(errors.DomainProtocol)
-		}
 	}
 	return nil
 }

@@ -3,7 +3,9 @@ go 1.27
 toolchain go1.27.5
 
 use (
+	./cmd/argos
 	./core
 	./plugin/std
+	./schema
 	./testing/argostest
 )

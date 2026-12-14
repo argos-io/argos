@@ -55,15 +55,11 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 			"frame size %d exceeds uint32 limit", n).
 			WithDomain(errors.DomainProtocol)
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(n))
-	if err := writeAll(w, hdr[:]); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "failed writing frame header", err).WithDomain(errors.DomainProtocol)
-	}
-	if n > 0 {
-		if err := writeAll(w, pkt.Payload); err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "failed writing frame payload", err).WithDomain(errors.DomainProtocol)
-		}
+	frame := make([]byte, 4+n)
+	binary.BigEndian.PutUint32(frame[:4], uint32(n))
+	copy(frame[4:], pkt.Payload)
+	if err := writeAll(w, frame); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "failed writing frame", err).WithDomain(errors.DomainProtocol)
 	}
 	return nil
 }

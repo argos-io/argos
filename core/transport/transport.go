@@ -183,7 +183,8 @@ func PeekByteStream(bs ByteStream, maxPeek int) (ByteStream, []byte, error) {
 		maxPeek = 64
 	}
 	buf := make([]byte, maxPeek)
-	n, err := bs.Reader().Read(buf)
+	minPeek := min(8, maxPeek)
+	n, err := io.ReadAtLeast(bs.Reader(), buf, minPeek)
 	if n == 0 && err != nil {
 		return bs, nil, err
 	}

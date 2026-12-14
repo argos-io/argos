@@ -75,11 +75,14 @@ type Peer struct {
 	classifier   Classifier
 	correlator   *protocol.Correlator[string]
 
-	mu       sync.RWMutex
-	session  message.SessionView
-	nextSeq  atomic.Uint64
-	writeMu  sync.Mutex
-	inFlight sync.WaitGroup
+	mu        sync.RWMutex
+	session   message.SessionView
+	nextSeq   atomic.Uint64
+	writeMu   sync.Mutex
+	inFlight  sync.WaitGroup
+	readyOnce sync.Once
+	readyCh   chan struct{}
+	readyErr  error
 }
 
 // New creates a new symmetric Peer over ps using proto.
@@ -92,6 +95,7 @@ func New(ps transport.PacketStream, proto protocol.Protocol, opts ...Option) *Pe
 		handlers:   make(map[string]pipeline.Handler),
 		correlator: protocol.NewCorrelator[string](),
 		classifier: defaultClassifier,
+		readyCh:    make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -99,6 +103,13 @@ func New(ps transport.PacketStream, proto protocol.Protocol, opts ...Option) *Pe
 		}
 	}
 	return p
+}
+
+func (p *Peer) markReady(err error) {
+	p.readyOnce.Do(func() {
+		p.readyErr = err
+		close(p.readyCh)
+	})
 }
 
 // Handle registers an inbound Unary/OneWay handler on the Peer.
@@ -129,7 +140,9 @@ func (p *Peer) Session() message.SessionView {
 // until ctx cancels or ps closes/errors.
 func (p *Peer) Run(ctx context.Context) error {
 	if p.ps == nil || p.proto == nil {
-		return errors.New(errors.CodeInvalidArgument, "peer requires non-nil PacketStream and Protocol")
+		err := errors.New(errors.CodeInvalidArgument, "peer requires non-nil PacketStream and Protocol")
+		p.markReady(err)
+		return err
 	}
 
 	if hs := p.proto.Handshaker(); hs != nil {
@@ -143,6 +156,7 @@ func (p *Peer) Run(ctx context.Context) error {
 			sess, err = hs.ClientHandshake(ctx, p.ps)
 		}
 		if err != nil {
+			p.markReady(err)
 			p.correlator.Close(err)
 			return err
 		}
@@ -150,6 +164,7 @@ func (p *Peer) Run(ctx context.Context) error {
 		p.session = sess
 		p.mu.Unlock()
 	}
+	p.markReady(nil)
 
 	defer func() {
 		p.inFlight.Wait()
@@ -194,6 +209,14 @@ func (p *Peer) Run(ctx context.Context) error {
 func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec) (*message.Envelope, error) {
 	if env == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "peer: envelope cannot be nil")
+	}
+	select {
+	case <-p.readyCh:
+		if p.readyErr != nil {
+			return nil, p.readyErr
+		}
+	case <-ctx.Done():
+		return nil, errors.From(ctx.Err())
 	}
 	base := func(callCtx context.Context, reqEnv *message.Envelope) (*message.Envelope, error) {
 		if reqEnv.Meta == nil {
@@ -276,6 +299,16 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 }
 
 func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, respErr error, spec *contract.OperationSpec, corrID string) {
+	if corrID != "" {
+		if respEnv == nil {
+			respEnv = &message.Envelope{Meta: make(message.Metadata)}
+		} else if respEnv.Meta == nil {
+			respEnv.Meta = make(message.Metadata)
+		}
+		if respEnv.Meta.Get(HeaderCorrelationID) == "" {
+			respEnv.Meta.Set(HeaderCorrelationID, corrID)
+		}
+	}
 	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, respErr, spec, p.proto.CodecRegistry())
 	if err != nil {
 		return
