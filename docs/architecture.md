@@ -1,0 +1,577 @@
+# Argos 总体架构与核心接口设计
+
+本文档定义 Argos（v2.2）的总体分层架构、内核包依赖拓扑（`core/` 无环 DAG）、核心 Go 接口规范、请求/流全链路执行模型，以及按依赖边界划分的多模块 Monorepo 结构。
+
+---
+
+## 1. 总体四层架构
+
+Argos 将通用消息与协议处理拆解为 **4 个正交层** 与 **1 个运行时容器（`app.App`）**，通过标准接口把协议差异隔离在 L1–L2，使 L3–L4 的业务逻辑、治理策略、可观测性与 Agent 工具暴露完全复用：
+
+```mermaid
+flowchart TB
+    subgraph L4["L4 · Contract 契约层 (DSL -> Canonical IR)"]
+        IR["contract.Document (Operation / Pattern / Schema / Binding / ToolHints / Errors)"]
+    end
+
+    subgraph L3["L3 · 对称消息处理内核 (Client / Server / Peer 统一)"]
+        API["强类型泛型入口 [Req, Resp] + 动态调用 InvokeDynamic"]
+        PIPE["对称拦截器 (Logical Call / Per-Attempt / Server Stream)"]
+        ENV["Envelope + Delivery + 16 规范 Error & Detail"]
+        API --> PIPE --> ENV
+    end
+
+    subgraph L2["L2 · 可组合协议层 (按需挂载, 简单协议零开销)"]
+        NEG["protocol.Negotiator (单端口多协议识别)"]
+        CODEC["Codec Pipeline (EnvelopeCodec + ParamBinder + Serializer + Compressor)"]
+        SESS["Optional Session (Handshaker / ControlHandler / ID·FIFO Correlator / Peer)"]
+        NEG --> CODEC <--> SESS
+    end
+
+    subgraph L1["L1 · 两级显式传输原语 (ByteStream & PacketStream)"]
+        BS["ByteStream (TCP / TLS / UDS / Stdio / MemPipe / HTTP1·H2·h2c·H3)"]
+        FR["protocol.Framer + transport.Frame 适配器"]
+        PS["PacketStream (WebSocket / UDP / Kafka / NATS / RabbitMQ / MemBus)"]
+        BS --> FR --> PS
+    end
+
+    L4 -. "编译期生成 Stub·ParamBinder·Validator·ToolManifest" .-> L3
+    L4 -. "运行期 OperationLookup & Binding 规则" .-> L2
+    L3 <--> L2
+    L2 <--> PS
+    L2 <--> BS
+```
+
+---
+
+## 2. `core/` 内核无环包依赖（Acyclic Import DAG）
+
+`core/` 保持 **0 个第三方依赖（100% Go 标准库）**。为防止大型框架常见的循环依赖与接口污染，`core/` 内部严格划分 **Level 0 → Level 5** 六个单向层级，**仅允许高层包依赖低层包，严禁同层互导或反向依赖**：
+
+```mermaid
+flowchart TD
+    L0["Level 0 叶子包: errors / message / contract / security"]
+    L1["Level 1 基础支撑: config / telemetry / naming"]
+    L2["Level 2 载体与管道: transport / codec / pipeline"]
+    L3["Level 3 协议组装引擎: protocol (Negotiator · Correlator · Session · envelope5 · binmeta)"]
+    L4["Level 4 端点抽象: peer / server / client"]
+    L5["Level 5 容器与装配: plugin / app"]
+
+    L0 --> L1
+    L0 --> L2
+    L1 --> L2
+    L2 --> L3
+    L3 --> L4
+    L1 --> L4
+    L4 --> L5
+    L1 --> L5
+```
+
+| 层级 | 包路径 | 核心职责 | 允许依赖的包 |
+| :- | :--- | :--- | :--- |
+| **L0** | `core/errors` | 16 个规范错误码（对齐 gRPC/Connect）、`Domain`、`Detail{Type, Value, Debug}` | 仅 Go 标准库 |
+| **L0** | `core/message` | `Pattern`、`Metadata`、`Envelope`、`Delivery`、`SessionView`（只读视图） | 仅 Go 标准库 |
+| **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec` | 仅 Go 标准库 |
+| **L0** | `core/security` | `Identity`（`Human`/`Service`/`Agent`）与 `Context` 存取辅助、RBAC/Redact 接口 | 仅 Go 标准库 |
+| **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 与 `ARGOS_*` 环境变量覆盖、`Source` 溯源 | L0 |
+| **L1** | `core/telemetry` | 极简可观测钩子与 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
+| **L1** | `core/naming` | `Endpoint`、`Registry`、`Router`、`LoadBalancer`、`Selector` 接口 | L0 |
+| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`、`Frame()` 适配器、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
+| **L2** | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`EnvelopeCodec`、`Registry`（含大小上限保护） | L0 (`errors`, `message`, `contract`), L2 (`transport`) |
+| **L2** | `core/pipeline` | `Handler`、`Middleware`、`Stream`、`StreamHandler`、`StreamMiddleware`、`Interceptor` | L0 (`errors`, `message`) |
+| **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`envelope5`、`binmeta` | L0–L2 |
+| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke` 与注册 `Handle` 响应反向请求） | L0–L3 |
+| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定与 Graceful Drain | L0–L3, `core/peer` |
+| **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3, `core/peer` |
+| **L5** | `core/plugin` | `Kind`、`Ref`、`Descriptor`、`Factory`、`Catalog`、生命周期接口（`Starter`/`ReadyChecker`/`Reloader`/`Stopper`/`Inspector`） | L0–L4 |
+| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
+
+> **关键设计约束**：`security.Identity` 严格通过 `context.Context` 传递，**不写入 `message.Envelope`**；连接级只读状态通过 `core/message.SessionView` 接口挂接，避免 L0 `message` 与 L0 `security`/L3 `protocol` 产生循环依赖。
+
+---
+
+## 3. 核心 Go 接口规范
+
+以下接口构成 `core/` 的公共 API 契约。
+
+### 3.1 `core/errors`：16 规范错误码与无损详情
+
+```go
+package errors
+
+import "time"
+
+type Code uint8
+
+const (
+	CodeOK Code = iota
+	CodeCanceled
+	CodeUnknown
+	CodeInvalidArgument
+	CodeDeadlineExceeded
+	CodeNotFound
+	CodeAlreadyExists
+	CodePermissionDenied
+	CodeResourceExhausted
+	CodeFailedPrecondition
+	CodeAborted
+	CodeOutOfRange
+	CodeUnimplemented
+	CodeInternal
+	CodeUnavailable
+	CodeDataLoss
+	CodeUnauthenticated
+)
+
+type Domain uint8
+
+const (
+	DomainFramework Domain = iota + 1
+	DomainProtocol
+	DomainBusiness
+)
+
+// Detail 以标准库零依赖方式兼容 gRPC google.rpc.Status (protobuf Any) 与 Connect Error.details，
+// 同时提供可读的 Debug 视图供人类日志与 Agent 修复使用。
+type Detail struct {
+	Type  string         // 规范类型 URI 或 Protobuf FullName，如 "google.rpc.RetryInfo"
+	Value []byte         // 可选：原始序列化的结构字节（用于无损透传与 protobuf Any 互转）
+	Debug map[string]any // 可选：脱敏后的可读调试字段（JSON / Agent 消费）
+}
+
+type Error struct {
+	Code        Code
+	Domain      Domain
+	Message     string
+	Retryable   bool
+	RetryAfter  time.Duration
+	Remediation string // 面向人类开发者与 AI Agent 的可行动修复建议
+	Details     []Detail
+	Cause       error
+}
+
+func (e *Error) Error() string { /* ... */ }
+func (e *Error) Unwrap() error { return e.Cause }
+```
+
+### 3.2 `core/message`：统一消息载体、投递控制与只读会话视图
+
+```go
+package message
+
+import "context"
+
+type Pattern uint8
+
+const (
+	PatternUnary Pattern = iota + 1
+	PatternOneWay
+	PatternServerStream
+	PatternClientStream
+	PatternBidiStream
+)
+
+// Metadata 为协议无关的多值键值对（key 规范化为小写；二进制值遵循 "-bin" 约定）。
+type Metadata map[string][]string
+
+// SessionView 暴露经过握手协商的只读连接/会话上下文（位于 L0 避免循环依赖）。
+type SessionView interface {
+	ID() string
+	Protocol() string
+	RemoteAddr() string
+	LocalAddr() string
+	Capabilities() map[string]any
+	Attribute(key string) (any, bool)
+}
+
+type NackOptions struct {
+	Requeue bool
+	Delay   int64 // 毫秒级重投延迟（若底层 Broker 支持）
+	Reason  error
+}
+
+// Delivery 抽象 MQ / 事件总线的显式消息投递确认语义。
+type Delivery interface {
+	Ack(ctx context.Context) error
+	Nack(ctx context.Context, opts NackOptions) error
+	Extend(ctx context.Context, seconds int64) error
+	DeadLetter(ctx context.Context, reason error) error
+}
+
+// Envelope 是流经 Client / Server / Peer 管道的标准消息信封。
+type Envelope struct {
+	Service  string
+	Method   string
+	Pattern  Pattern
+	Meta     Metadata
+	Body     any         // 强类型对象、ParamBinder 实例或 DynamicValue
+	Raw      []byte      // 可选原始负载（签名校验、流量录制、零拷贝透传）
+	Delivery Delivery    // MQ / 可靠投递场景非 nil，普通 RPC 为 nil
+	Session  SessionView // 有状态连接或双向 Peer 场景非 nil
+}
+```
+
+### 3.3 `core/contract`：两阶段解码的运行时契约查询
+
+```go
+package contract
+
+type ParamSource uint8
+
+const (
+	ParamPath ParamSource = iota + 1
+	ParamQuery
+	ParamHeader
+	ParamCookie
+	ParamBody
+)
+
+type SideEffect string
+
+const (
+	SideEffectReadOnly    SideEffect = "read_only"
+	SideEffectMutating    SideEffect = "mutating"
+	SideEffectDestructive SideEffect = "destructive"
+)
+
+type OperationSpec struct {
+	Operation   *Operation
+	NewRequest  func() any // 返回强类型空请求实例（可实现 codec.ParamBinder），动态模式可为 nil
+	NewResponse func() any // 返回强类型空响应实例
+}
+
+// OperationLookup 允许协议编解码器在识别出路由后按契约实例化目标请求对象（两阶段解码）。
+type OperationLookup interface {
+	LookupOperation(service, method string) (*OperationSpec, bool)
+	MatchHTTPRoute(httpMethod, path string) (*OperationSpec, map[string]string, bool)
+}
+```
+
+### 3.4 `core/transport`：两级显式流模型与适配器
+
+```go
+package transport
+
+import (
+	"context"
+	"io"
+
+	"github.com/argos-io/argos/core/message"
+)
+
+// StreamHead 描述物理流/请求建立时的传输级首部信息（HTTP Method/Path/Content-Type、TCP Peek 等）。
+type StreamHead struct {
+	Scheme      string            // "http", "https", "h2c", "tcp", "uds", "stdio", "ws", "nats", "kafka", "mem"
+	Method      string            // HTTP Method 等传输动词
+	Path        string            // HTTP Path、MQ Topic/Subject 或服务路径
+	Query       map[string][]string
+	Headers     message.Metadata  // 传输头信息
+	Attrs       map[string]string // 传输原生属性，如 remote_addr, mq.partition, ws.subprotocol
+	PeekedBytes []byte            // TCP 等字节流协议嗅探预读前缀（仅用于 Negotiator 判定）
+}
+
+// Packet 是 PacketStream 之间传递的单个完整消息帧。
+type Packet struct {
+	Headers  message.Metadata
+	Attrs    map[string]string
+	Payload  []byte
+	Trailers message.Metadata
+	Flags    uint8 // 保留给协议帧标志（如 envelope5 压缩/尾帧标志）
+	More     bool  // 为 true 表示大负载分片未结束，后续仍有同消息分片帧
+	Delivery message.Delivery
+}
+
+// ByteStream 抽象原生字节流传输（TCP/TLS/UDS/Stdio/MemPipe 及 HTTP1/H2/h2c/H3 Body 流）。
+type ByteStream interface {
+	Context() context.Context
+	Head() StreamHead
+	WriteHead(ctx context.Context, head StreamHead) error
+	Reader() io.Reader
+	Writer() io.Writer
+	Flush() error
+	Trailers() message.Metadata
+	WriteTrailers(trailers message.Metadata) error
+	CloseWrite() error
+	Close() error
+}
+
+// PacketStream 抽象天然以消息帧为边界的传输（WS/UDP/MQ/MemBus）或 ByteStream+Framer 适配后的流。
+type PacketStream interface {
+	Context() context.Context
+	Head() StreamHead
+	WriteHead(ctx context.Context, head StreamHead) error
+	ReadPacket(ctx context.Context) (*Packet, error)
+	WritePacket(ctx context.Context, pkt *Packet) error
+	Trailers() message.Metadata
+	WriteTrailers(trailers message.Metadata) error
+	CloseWrite() error
+	Close() error
+}
+
+// Framer 归属协议层，负责在 ByteStream 上切分与封装 Packet（必须严格执行大小上限）。
+type Framer interface {
+	Name() string
+	ReadPacket(r io.Reader, maxBytes int) (*Packet, error)
+	WritePacket(w io.Writer, pkt *Packet, maxBytes int) error
+}
+
+// Frame 将 ByteStream 与协议指定的 Framer 组合为 PacketStream，避免 transport 层泄漏协议帧细节。
+func Frame(bs ByteStream, framer Framer, maxRecvBytes, maxSendBytes int) PacketStream { /* ... */ }
+```
+
+```go
+type Target struct {
+	Address  string
+	Network  string
+	Metadata map[string]string
+}
+
+type ServerTransport interface {
+	Serve(ctx context.Context, onStream func(ctx context.Context, bs ByteStream)) error
+	ServePackets(ctx context.Context, onPacketStream func(ctx context.Context, ps PacketStream)) error
+	Addr() string
+	Close(ctx context.Context) error
+}
+
+type ClientTransport interface {
+	OpenByteStream(ctx context.Context, target Target, head StreamHead) (ByteStream, error)
+	OpenPacketStream(ctx context.Context, target Target, head StreamHead) (PacketStream, error)
+	IsSingleSession() bool // 区分池化/无状态端点（HTTP/2, TCP Mux）与单会话端点（Stdio 子进程, 有状态 WS）
+	Close(ctx context.Context) error
+}
+```
+
+> **说明**：实际传输插件只需实现其原生能力组（例如 `http`、`tcp`、`stdio` 实现 `ByteStream` 侧方法；`kafka`、`nats`、`ws` 实现 `PacketStream` 侧方法），不支持的一侧返回明确的 `CodeUnimplemented`。
+
+### 3.5 `core/codec`：编解码管线、动态协商与零反射 `ParamBinder`
+
+```go
+package codec
+
+import (
+	"context"
+
+	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/transport"
+)
+
+type Serializer interface {
+	Name() string        // "proto", "protojson", "json", "raw"
+	ContentType() string // "application/proto", "application/json" 等
+	Marshal(v any) ([]byte, error)
+	Unmarshal(data []byte, v any) error
+}
+
+type Compressor interface {
+	Name() string // "identity", "gzip", "zstd"
+	Compress(src []byte) ([]byte, error)
+	Decompress(src []byte, maxDecompressedBytes int) ([]byte, error) // 强制解压炸弹上限
+}
+
+// ParamBinder 由代码生成器为包含 Path/Query/Header 绑定的强类型请求体生成（零反射）。
+type ParamBinder interface {
+	BindParam(source contract.ParamSource, name string, values []string) error
+}
+
+// Registry 保存某协议栈支持的编解码组合，支持逐请求按 Content-Type / Encoding 动态协商。
+type Registry struct {
+	DefaultSerializer   Serializer
+	Serializers         map[string]Serializer // key 为规范 Content-Type 或短名
+	DefaultCompressor   Compressor
+	Compressors         map[string]Compressor
+	MaxRecvMsgSize      int
+	MaxSendMsgSize      int
+	MaxDecompressedSize int
+}
+
+// EnvelopeCodec 负责外层信封解析、两阶段目标实例化（通过 OperationLookup）、错误码映射与多源绑定。
+type EnvelopeCodec interface {
+	Name() string
+	DecodeRequest(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *Registry) (*message.Envelope, *contract.OperationSpec, error)
+	EncodeResponse(ctx context.Context, env *message.Envelope, err error, spec *contract.OperationSpec, reg *Registry) (*transport.Packet, error)
+	EncodeRequest(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *Registry) (*transport.Packet, error)
+	DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *Registry) (*message.Envelope, error)
+}
+```
+
+### 3.6 `core/protocol`：多协议协商、关联引擎、会话与握手
+
+```go
+package protocol
+
+import (
+	"context"
+
+	"github.com/argos-io/argos/core/codec"
+	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/transport"
+)
+
+type Protocol interface {
+	Name() string
+	Match(head transport.StreamHead) bool
+	NewFramer() transport.Framer // 若使用 PacketStream 原生帧则返回 nil
+	Codec() codec.EnvelopeCodec
+	CodecRegistry() *codec.Registry
+	Handshaker() Handshaker         // 可选：如 MCP initialize / MQTT CONNECT
+	ControlHandler() ControlHandler // 可选：如心跳 PING/PONG，直接消费不进入业务管道
+}
+
+// Handshaker 在会话建立初期执行协议级能力协商，产出只读 SessionView。
+type Handshaker interface {
+	ServerHandshake(ctx context.Context, ps transport.PacketStream) (message.SessionView, error)
+	ClientHandshake(ctx context.Context, ps transport.PacketStream) (message.SessionView, error)
+}
+
+// ControlHandler 在 L2 层拦截并处理控制帧；返回 handled=true 时帧不会流入 L3 业务中间件链。
+type ControlHandler interface {
+	HandleControl(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet) (handled bool, err error)
+}
+```
+
+`core/protocol` 同时提供通用的 **`Negotiator`**（按优先级与 `Match(head)` 在单传输端口分流）与 **`Correlator`**（支持单连接 ID 乱序多路复用、FIFO 队列匹配、以及双通道非对称绑定）。
+
+### 3.7 `core/pipeline`：对称管道与 Client 两级分离
+
+```go
+package pipeline
+
+import (
+	"context"
+
+	"github.com/argos-io/argos/core/message"
+)
+
+type Handler func(ctx context.Context, req *message.Envelope) (*message.Envelope, error)
+type Middleware func(next Handler) Handler
+
+type Stream interface {
+	Context() context.Context
+	Meta() message.Metadata
+	Session() message.SessionView
+	Send(msg *message.Envelope) error
+	Recv() (*message.Envelope, error)
+	CloseSend() error
+}
+
+type StreamHandler func(ctx context.Context, s Stream) error
+type StreamMiddleware func(next StreamHandler) StreamHandler
+
+type Interceptor interface {
+	WrapUnary(next Handler) Handler
+	WrapStream(next StreamHandler) StreamHandler
+}
+```
+
+---
+
+## 4. 全链路执行模型
+
+### 4.1 Server 入站（含单端口多协议协商与控制帧隔离）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Net as "ServerTransport (HTTP / TCP / Stdio / MQ)"
+    participant Neg as "protocol.Negotiator"
+    participant Sess as "Handshaker & ControlHandler"
+    participant Codec as "EnvelopeCodec + Framer"
+    participant Pipe as "Server Interceptor Chain"
+    participant Biz as "Typed Handler"
+
+    Net->>Neg: "交付 ByteStream 或 PacketStream"
+    Neg->>Neg: "HTTP Head 匹配 或 TCP Peek 嗅探"
+    Neg->>Sess: "选中 Protocol 并绑定 Framer"
+    opt "有状态协议 (如 MCP / 二进制心跳)"
+        Sess->>Sess: "执行 Handshaker 产出 SessionView"
+        Sess->>Sess: "拦截 ControlFrame (PING/PONG)"
+    end
+    Sess->>Codec: "读取 Packet 并解析外层头/路由"
+    Codec->>Codec: "查 OperationLookup -> ParamBinder/Serializer 解码"
+    Codec->>Pipe: "构建 Envelope -> 执行 Recovery/OTel/Auth/RateLimit/Validate"
+    Pipe->>Biz: "触发强类型业务方法 (Unary/Stream/OneWay)"
+    Biz-->>Pipe: "返回结果或 *errors.Error"
+    Pipe-->>Codec: "脱敏 Redact + 记录 OTel"
+    Codec-->>Net: "EncodeResponse (含 Trailers / HTTP Status / EndStreamResponse)"
+```
+
+### 4.2 Client 出站（逻辑调用与单次尝试两级分离）
+
+将 Client 管道明确拆分为 **外层 Logical Call（逻辑调用）** 与 **内层 Per-Attempt（单次网络尝试）**，彻底解决重试与熔断/负载均衡叠加时的时序错乱问题：
+
+```mermaid
+flowchart LR
+    Call["Typed Call / InvokeDynamic"] --> Outer
+
+    subgraph Outer["外层 Logical Call 管道 (每次业务调用执行 1 次)"]
+        O1["OTel Client Root Span"] --> O2["DeadlinePropagate"] --> O3["Service RateLimit / Breaker"] --> O4["Retry / Hedging 控制器"]
+    end
+
+    O4 -->|"第 1..N 次 Attempt"| Inner
+
+    subgraph Inner["内层 Per-Attempt 管道 (每次重试均独立执行)"]
+        I1["Selector 选点 (Registry -> Router -> LB)"] --> I2["Instance Breaker"] --> I3["Validate & Outgoing Redact"] --> I4["OTel Attempt Span + TraceContext 注入"] --> I5["EnvelopeCodec + Transport.OpenStream"] --> I6["Selector 反馈延迟与成败"]
+    end
+```
+
+---
+
+## 5. 按依赖边界划分的多模块 Monorepo 结构
+
+为避免“每个小插件一个 `go.mod` 导致的版本维护爆炸”，采用 **高内聚、按依赖边界分仓** 的模块规划（统一受根目录 `go.work` 管理）：
+
+```text
+argos/
+├── go.work                         # Go 1.27+ 本地工作区
+├── go.mod                          # 可选根元模块或文档锚点
+├── AGENTS.md
+├── README.md
+├── docs/
+│   ├── architecture.md
+│   ├── protocol-composition.md
+│   ├── plugin-and-config.md
+│   ├── contract-and-agent-dx.md
+│   ├── governance-observability-security.md
+│   ├── testing-and-acceptance.md
+│   └── adr/                        # ADR-0001 ~ ADR-0007
+├── core/                           # [go.mod] 0 第三方依赖（仅标准库）
+│   ├── errors/
+│   ├── message/
+│   ├── contract/
+│   ├── security/
+│   ├── config/
+│   ├── telemetry/
+│   ├── naming/
+│   ├── transport/
+│   ├── codec/
+│   ├── pipeline/
+│   ├── protocol/                   # Negotiator, Correlator, Session, envelope5, binmeta
+│   ├── peer/
+│   ├── server/
+│   ├── client/
+│   ├── plugin/
+│   └── app/
+├── plugin/
+│   ├── std/                        # [go.mod] 0 第三方依赖（仅标准库）
+│   │   ├── transport/{tcp,tls,uds,stdio,http}/
+│   │   ├── codec/{json,gzip,httpjson,sse,binary,mcp,cloudevents,grpc,connect}/
+│   │   ├── governance/{recovery,timeout,retry,breaker,ratelimit,hedging}/
+│   │   ├── naming/{static,dns}/
+│   │   ├── security/{mtls,apikey,rbac,redact}/
+│   │   └── admin/
+│   ├── proto/                      # [go.mod] 仅依赖 google.golang.org/protobuf (proto + protojson + Detail)
+│   ├── config/yaml/                # [go.mod] 唯一可选配置文件格式 YAML 解析器
+│   ├── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
+│   ├── transport/ws/               # [go.mod] WebSocket 传输（用于 Connect WS 等）
+│   ├── transport/nats/             # [go.mod] NATS / JetStream 插件
+│   ├── transport/kafka/            # [go.mod] Kafka 插件
+│   ├── security/jwt/               # [go.mod] JWT / JWKS 校验插件
+│   └── naming/{k8s,etcd}/          # [go.mod] 动态服务发现插件
+├── schema/                         # [go.mod] Canonical IR 解析、校验与 Go / Tool Schema 生成
+├── cmd/argos/                      # [go.mod] 确定性 CLI（支持 --json）
+├── testing/argostest/              # [go.mod] 0 第三方依赖（In-Memory、Conformance Suite、Replay、Fault）
+├── test/interop/                   # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
+└── examples/                       # [go.mod] 一服务多协议暴露 & 参考栈演示
+```

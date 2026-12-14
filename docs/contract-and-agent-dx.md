@@ -1,0 +1,95 @@
+# Canonical IR、契约双向映射与 Agent DX 规范
+
+本文档定义 Argos 如何实现 **“一份 DSL 契约同时服务人类开发者与 AI Agent”** 的双向映射模型（Dual Contract Projection）、MCP 暴露边界，以及确定性 `argos` CLI 工具链规范。
+
+---
+
+## 1. Canonical IR：唯一事实来源（Single Source of Truth）
+
+为了避免“微服务手写一套 Proto/接口，再为 AI Agent 单独维护一套 Tool JSON Schema”导致的漂移与维护成本翻倍，Argos 引入标准库无第三方依赖的 **Canonical IR（`contract.Document`）**：
+
+```mermaid
+flowchart LR
+    DSL1[".proto + argos 扩展注解"] --> Parser["schema 前端解析器"]
+    DSL2["JSON Schema / AsyncAPI (可扩展)"] --> Parser
+    Parser --> IR["Canonical IR (contract.Document)"]
+
+    IR --> G1["人类/微服务产物: Go Server & Client Stub"]
+    IR --> G2["零反射产物: ParamBinder & Validator"]
+    IR --> G3["测试产物: Typed Mock & Fixture"]
+    IR --> A1["Agent 产物: JSON Schema Draft 2020-12"]
+    IR --> A2["MCP 产物: tools.manifest.json & Annotations"]
+    IR --> R1["运行时注入: OperationLookup & /introspect/manifest"]
+```
+
+### 1.1 IR 核心结构与语义注解
+
+无论输入来自 Protobuf 还是 JSON Schema，均统一归一化为 `contract.Document`：
+
+- **服务与操作（`Service` / `Operation`）**：
+  - `FullName`（如 `acme.order.v1.OrderService/CreateOrder`）
+  - `Pattern`（`Unary` / `OneWay` / `ServerStream` / `ClientStream` / `BidiStream`）
+  - `Bindings`（HTTP Method/Path 模板/Query/Header 映射、MQ Topic/Subject 映射）
+- **统一语义注解（一次标注，多端消费）**：
+
+| 注解字段 | 作用到人类与微服务侧 | 作用到 AI Agent 侧 |
+| :--- | :--- | :--- |
+| `description` / `examples` | 生成 Go Doc 注释与 OpenAPI 文档 | 直接投影为 Tool Description 与 Few-shot 示例，提升模型调用准确率 |
+| `side_effect` (`read_only` / `mutating` / `destructive`) | 驱动 AuthZ 审计策略与高危操作审批钩子 | 精确映射为 MCP Tool Annotations (`readOnlyHint`, `destructiveHint`) |
+| `idempotent` (`bool`) | 决定 Retry/Hedging 是否安全自动重试，以及是否允许 Connect HTTP GET | 映射为 MCP `idempotentHint`，告知 Agent 重试是否安全 |
+| `sensitive` (`bool`) | 触发 `plugin/std/security/redact` 在日志、OTel、流量录制中自动脱敏 | 阻止敏感凭证/PII 在 Agent 调试摘要与诊断返回中明文回显 |
+| `validate`（长度、正则、枚举、数值范围） | 生成**零反射**强类型 `Validator` 在入口直接拦截非法参数 | 同步导出为 JSON Schema 的 `minLength` / `pattern` / `enum` / `minimum` 约束 |
+| `tool.exposed` / `tool.hidden` / `tool.name` | 无影响 | 控制是否投影为 Agent Tool 及别名覆盖 |
+
+---
+
+## 2. 契约双向投影与 MCP 暴露默认规则
+
+由于微服务 RPC 范式（包含双向流、高吞吐事件流）与当前 LLM Tool Calling 模型存在天然差异，Argos 制定明确、零意外的默认投影规则：
+
+1. **`Unary` 操作**：
+   - **默认自动暴露为 Agent Tool**（`tool.exposed = true`），除非显式标注 `tool.hidden = true`（如内部健康检查、大文件直传接口或极高权限运维方法）。
+   - 同时生成标准的 `inputSchema`（JSON Schema Draft 2020-12）与可选 `outputSchema`。
+2. **`ServerStream` / `ClientStream` / `BidiStream` / `OneWay` 操作**：
+   - **默认不自动暴露为同步 Agent Tool（`tool.exposed = false`）**，避免模型调用流式/异步长连接接口时语义阻塞或结果截断；
+   - 若确实需要让 Agent 调用，必须显式声明投影适配器注解（例如：ServerStream 声明 `tool.stream_mode = "collect_last" | "collect_array"` 并配置上限，或 `OneWay` 声明为“提交即返回任务/消息 ID”的异步工具）。
+3. **Agent 友好的结构化错误（Remediation Hint）**：
+   - 当校验失败或业务拒绝时，`*errors.Error` 自动序列化为面向模型自愈的结构化错误输出：包含稳定 `code`、`retryable`、`retry_after` 与可行动的 `remediation` 提示（例如 `"字段 currency 必须为 ISO-4217 三位大写字母，如 USD"`），使 Agent 能在下一轮直接修正参数而无需猜测。
+
+---
+
+## 3. `argos` CLI 确定性工具链规范（`cmd/argos`）
+
+为了同时服务于人类终端操作与 Coding Agent / 运维 Agent 的自动化脚本集成，`argos` CLI 遵守以下硬规范：
+
+1. **全命令支持 `--json`**：输出统一的机器可读 JSON 信封：
+   ```json
+   {
+     "schema_version": "argos.cli/v1",
+     "command": "validate",
+     "ok": true,
+     "exit_code": 0,
+     "data": {},
+     "diagnostics": []
+   }
+   ```
+2. **确定性退出码（Exit Codes）**：
+   - `0`：成功；
+   - `2`：CLI 参数或配置文件语法/Schema 错误；
+   - `3`：DSL 契约、依赖 DAG 或代码生成一致性检查失败；
+   - `4`：远端调用返回业务或协议错误；
+   - `5`：工具链环境自检（`doctor`）失败。
+3. **无交互式挂起**：任何命令默认禁止弹交互式确认提示（需额外确认时显式通过参数指定，避免 Agent 执行进程卡死）。
+
+### 核心子命令清单
+
+| 命令 | 核心功能 | 人与 Agent 典型用法 |
+| :--- | :--- | :--- |
+| `argos init` | 初始化标准 Go 1.27 多模块或单服务脚手架（默认零配置文件，按需生成可选示例） | 快速创建符合 Argos 约束的新服务 |
+| `argos gen` | 从 `.proto` / JSON Schema 生成 Canonical IR、Go Stub、`ParamBinder`、`Validator`、Typed Mock 与 `tools.manifest.json` | 修改 `.proto` 后一键重生成全套双端产物并校验 `--check` 幂等性 |
+| `argos validate` | 校验 DSL 契约兼容性、HTTP 绑定冲突、GET 幂等性规范及可选 YAML 配置 Schema | CI 与 Agent 修改契约后的静态门禁 |
+| `argos inspect` | 离线检查 IR/二进制包，或在线拉取 `/introspect/manifest` 展示插件 DAG、协议栈、路由表与 Tool Schema | Agent 无需阅读全仓库源码即可获取系统全貌 |
+| `argos call` | 通过动态调用路径直接向目标服务发起任意组装协议请求（Binary TCP / HTTP / Connect / gRPC / MCP） | 人类调试与 Agent 端到端冒烟验证（无需预编译专用客户端） |
+| `argos config schema` | 导出当前框架与已注册插件的完整配置 JSON Schema | 辅助 IDE 自动补全与 Agent 生成合法配置或 `--set` 参数 |
+| `argos config explain` | 合并并解析默认值、可选 YAML、`ARGOS_*` 环境变量与 `--set` 参数，输出生效配置及逐字段来源（自动脱敏） | 排查“为什么某个参数没有生效” |
+| `argos doctor` | 检查 Go 版本（1.27+）、依赖边界门禁（`core/` 零外部依赖、禁止引入 grpc/connect 框架）、`protoc` 等本地工具链健康状态 | 环境诊断与 CI 前置检查 |
