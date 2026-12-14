@@ -130,7 +130,7 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **JSON Fidelity（`protojson`）与 RPC Preset**：
   - 对 Protobuf 服务，JSON 模式默认选用 `plugin/codec/proto/protojson`（严格遵守 Proto3 JSON 规范：`camelCase` 字段名、`int64` 字符串化、`google.protobuf.Timestamp`/`Duration`/`Any`/`oneof` 规范格式），确保与官方 `connect-go` 客户端/服务端 100% 字节级语义互通；同时 `plugin/codec/proto` 提供一行式的 RPC Preset/Bundle 辅助函数，一键装配 gRPC/Connect + `proto`/`protojson`/`gzip` 栈，与 `protoc-gen-go` 生成的 `.pb.go` 无缝衔接。
 - **可选 WebSocket Streaming（`plugin/transport/ws`）**：
-  - 针对浏览器环境或仅有 HTTP/1.1 基础设施的 ClientStream / BidiStream，协议子协议协商 `connectrpc.1+proto` / `connectrpc.1+json`，单连接承载单次 RPC，支持单字节帧前缀（`B` 业务帧、`M` 带内元数据、`E` `EndStreamResponse`）。
+  - 针对浏览器环境或仅有 HTTP/1.1 基础设施的 ClientStream / BidiStream，协议子协议协商 `connectrpc.1+proto` / `connectrpc.1+json`，单连接承载单次 RPC，支持单字节帧前缀（`M` Leading Metadata JSON 数组、`B` 业务帧［`+proto` 为 Binary 帧、`+json` 为 Text 帧］、`C` Client End-of-Stream、`S` Server `EndStreamResponse` JSON）。
 
 ### 3.6 栈 6：异步事件与消息队列（MQ / CloudEvents）
 

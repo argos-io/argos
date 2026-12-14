@@ -482,7 +482,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	}
 
 	// 2. Zero external dependency gate for stdlib modules
-	stdlibMods := []string{"core", "plugin/std", "testing/argostest", "schema", "cmd/argos"}
+	stdlibMods := []string{"core", "plugin/std", "testing/argostest", "schema", "cmd/argos", "plugin/naming/k8s", "plugin/naming/etcd"}
 	depResults := make(map[string]string)
 	for _, mod := range stdlibMods {
 		goModPath := filepath.Join(root, mod, "go.mod")
@@ -499,7 +499,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 				Code:        "EXTERNAL_DEP_FORBIDDEN",
 				Path:        goModPath,
 				Message:     fmt.Sprintf("third-party dependencies forbidden in %s: %v", mod, thirdParty),
-				Remediation: "Keep core, plugin/std, testing/argostest, schema, and cmd/argos free of third-party requires.",
+				Remediation: "Keep stdlib core, plugin/std, testing/argostest, schema, cmd/argos, and plugin/naming/{k8s,etcd} free of third-party requires.",
 			})
 		} else {
 			depResults[mod] = "pass"
@@ -551,6 +551,30 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 			})
 		} else {
 			depResults["plugin/config/yaml"] = "pass"
+		}
+	}
+
+	jwtModPath := filepath.Join(root, "plugin/security/jwt/go.mod")
+	if raw, err := os.ReadFile(jwtModPath); err == nil {
+		thirdParty := findThirdPartyRequires(string(raw))
+		var unexpected []string
+		for _, m := range thirdParty {
+			if m != "github.com/golang-jwt/jwt/v5" {
+				unexpected = append(unexpected, m)
+			}
+		}
+		if len(unexpected) > 0 {
+			failed = true
+			depResults["plugin/security/jwt"] = "fail"
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "EXTERNAL_DEP_FORBIDDEN",
+				Path:        jwtModPath,
+				Message:     fmt.Sprintf("plugin/security/jwt may only require github.com/golang-jwt/jwt/v5 externally, found: %v", unexpected),
+				Remediation: "Remove non-jwt/v5 external dependencies from plugin/security/jwt/go.mod.",
+			})
+		} else {
+			depResults["plugin/security/jwt"] = "pass"
 		}
 	}
 	checks["dependency_gates"] = depResults

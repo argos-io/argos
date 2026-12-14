@@ -1,0 +1,759 @@
+// Package ws implements RFC 6455 WebSocket ServerTransport and ClientTransport
+// plus native Connect WebSocket Streaming (RFC 008) over Argos PacketStream.
+package ws
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	stderrors "errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/argos-io/argos/core/config"
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/core/transport"
+	"github.com/coder/websocket"
+)
+
+const (
+	// AttrMessageType indicates "text" or "binary" RFC 6455 frame type on Packet.Attrs.
+	AttrMessageType = "ws.message_type"
+	// MessageTypeText marks an RFC 6455 UTF-8 text frame.
+	MessageTypeText = "text"
+	// MessageTypeBinary marks an RFC 6455 binary frame.
+	MessageTypeBinary = "binary"
+
+	// AttrSubprotocol holds the negotiated RFC 6455 subprotocol on StreamHead.Attrs.
+	AttrSubprotocol = "ws.subprotocol"
+	// AttrCloseWriteText tells CloseWrite() to emit a single text marker frame (e.g. "C") once.
+	AttrCloseWriteText = "ws.close_write_text"
+	// AttrCloseCode sets the custom WebSocket close code when closing the PacketStream.
+	AttrCloseCode = "ws.close_code"
+	// AttrHeaderFraming enables per-packet JSON header envelope framing when "true" or using SubprotocolArgosPacket.
+	AttrHeaderFraming = "ws.header_framing"
+
+	// SubprotocolArgosPacket enables multiplexed Packet.Headers propagation over WebSocket frames.
+	SubprotocolArgosPacket = "argos.packet.v1"
+)
+
+// ServerOption configures a WebSocket ServerTransport.
+type ServerOption func(*ServerTransport)
+
+// WithTLSConfig configures TLS for wss:// listener and dialer connections.
+func WithTLSConfig(cfg *tls.Config) ServerOption {
+	return func(s *ServerTransport) { s.tlsCfg = cfg }
+}
+
+// WithSubprotocols restricts accepted WebSocket subprotocols (negotiated case-sensitively in client preference order).
+func WithSubprotocols(protos ...string) ServerOption {
+	return func(s *ServerTransport) { s.subprotocols = append([]string(nil), protos...) }
+}
+
+// WithAllowedOrigins configures permitted cross-origin Origin values or host patterns.
+// Same-origin requests (matching Host header case-insensitively) and empty Origin headers are always permitted.
+func WithAllowedOrigins(origins ...string) ServerOption {
+	return func(s *ServerTransport) { s.allowedOrigins = append([]string(nil), origins...) }
+}
+
+// WithMaxRecvMsgSize bounds maximum WebSocket message payload bytes (defaults to transport.DefaultMaxRecvMsgSize).
+func WithMaxRecvMsgSize(n int64) ServerOption {
+	return func(s *ServerTransport) {
+		if n > 0 {
+			s.maxRecv = n
+		}
+	}
+}
+
+// ServerTransport accepts HTTP/1.1 WebSocket upgrades and emits transport.PacketStreams.
+type ServerTransport struct {
+	ln             net.Listener
+	listenAddr     string
+	tlsCfg         *tls.Config
+	subprotocols   []string
+	allowedOrigins []string
+	maxRecv        int64
+
+	mu      sync.Mutex
+	httpSrv *http.Server
+	closed  bool
+}
+
+var (
+	_ transport.ServerTransport = (*ServerTransport)(nil)
+	_ plugin.Starter            = (*ServerTransport)(nil)
+	_ plugin.ReadyChecker       = (*ServerTransport)(nil)
+)
+
+// Listen creates a WebSocket HTTP/1.1 ServerTransport immediately bound to addr.
+func Listen(addr string, opts ...ServerOption) (*ServerTransport, error) {
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	st := &ServerTransport{
+		listenAddr: addr,
+		maxRecv:    int64(transport.DefaultMaxRecvMsgSize),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(st)
+		}
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeUnavailable, "failed to bind WebSocket listener", err)
+	}
+	if st.tlsCfg != nil {
+		ln = tls.NewListener(ln, st.tlsCfg)
+	}
+	st.ln = ln
+	return st, nil
+}
+
+func (s *ServerTransport) Start(context.Context) error {
+	if s.ln != nil {
+		return nil
+	}
+	if s.listenAddr == "" {
+		s.listenAddr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", s.listenAddr)
+	if err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "failed to bind WebSocket listener", err)
+	}
+	if s.tlsCfg != nil {
+		ln = tls.NewListener(ln, s.tlsCfg)
+	}
+	s.ln = ln
+	return nil
+}
+
+func (s *ServerTransport) Ready(context.Context) error {
+	if s.ln == nil {
+		return errors.New(errors.CodeUnavailable, "WebSocket listener not bound").
+			WithRetryable(true)
+	}
+	return nil
+}
+
+func (s *ServerTransport) Addr() string {
+	if s.ln != nil {
+		return s.ln.Addr().String()
+	}
+	return s.listenAddr
+}
+
+func (s *ServerTransport) Serve(context.Context, func(context.Context, transport.ByteStream)) error {
+	return errors.New(errors.CodeUnimplemented, "ws transport is a native PacketStream transport")
+}
+
+// ServePackets accepts WebSocket upgrades over HTTP/1.1 and dispatches each upgraded connection as a PacketStream.
+func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(context.Context, transport.PacketStream)) error {
+	if err := s.Start(ctx); err != nil {
+		return err
+	}
+
+	var p http.Protocols
+	p.SetHTTP1(true)
+	// RFC 6455 upgrade requires HTTP/1.1; do not advertise h2 SETTINGS_ENABLE_CONNECT_PROTOCOL.
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isWebSocketUpgrade(r) {
+			http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
+			return
+		}
+		if !s.isOriginAllowed(r) {
+			http.Error(w, "cross-origin WebSocket rejected", http.StatusForbidden)
+			return
+		}
+		if len(s.subprotocols) > 0 && !s.hasMatchingSubprotocol(r) {
+			http.Error(w, "unsupported or missing Sec-WebSocket-Protocol", http.StatusBadRequest)
+			return
+		}
+
+		acceptOpts := &websocket.AcceptOptions{
+			Subprotocols:       slices.Clone(s.subprotocols),
+			InsecureSkipVerify: true, // Origin validated strictly above per Connect RFC 008 rules.
+		}
+		conn, err := websocket.Accept(w, r, acceptOpts)
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(s.maxRecv)
+
+		scheme := "ws"
+		if s.tlsCfg != nil || r.TLS != nil {
+			scheme = "wss"
+		}
+		hdrs := make(message.Metadata, len(r.Header))
+		for k, vals := range r.Header {
+			hdrs[strings.ToLower(k)] = slices.Clone(vals)
+		}
+		subproto := conn.Subprotocol()
+		attrs := map[string]string{
+			"remote_addr":   r.RemoteAddr,
+			"local_addr":    s.Addr(),
+			AttrSubprotocol: subproto,
+		}
+		head := transport.StreamHead{
+			Scheme:  scheme,
+			Method:  r.Method,
+			Path:    r.URL.Path,
+			Query:   r.URL.Query(),
+			Headers: hdrs,
+			Attrs:   attrs,
+		}
+
+		ps := newWSPacketStream(ctx, conn, head, subproto == SubprotocolArgosPacket, s.maxRecv)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer ps.Close()
+			onPacketStream(ctx, ps)
+		}()
+	})
+
+	srv := &http.Server{
+		Handler:   handler,
+		Protocols: &p,
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.httpSrv = srv
+	s.mu.Unlock()
+
+	stopWatcher := context.AfterFunc(ctx, func() {
+		_ = s.Close(context.Background())
+	})
+	defer stopWatcher()
+
+	err := srv.Serve(s.ln)
+	if err != nil && !stderrors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+		return errors.Wrap(errors.CodeUnavailable, "WebSocket server error", err)
+	}
+	return nil
+}
+
+func (s *ServerTransport) isOriginAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return slices.Contains(s.allowedOrigins, "null") || slices.Contains(s.allowedOrigins, "*")
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	for _, pat := range s.allowedOrigins {
+		if pat == "*" || strings.EqualFold(pat, origin) || strings.EqualFold(pat, u.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ServerTransport) hasMatchingSubprotocol(r *http.Request) bool {
+	var offered []string
+	for _, h := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, tok := range strings.Split(h, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				offered = append(offered, t)
+			}
+		}
+	}
+	for _, tok := range offered {
+		if slices.Contains(s.subprotocols, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ServerTransport) Close(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	srv := s.httpSrv
+	ln := s.ln
+	s.mu.Unlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
+	}
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+// ClientOption configures a WebSocket ClientTransport.
+type ClientOption func(*ClientTransport)
+
+// WithClientTLSConfig configures TLS for wss:// client connections.
+func WithClientTLSConfig(cfg *tls.Config) ClientOption {
+	return func(c *ClientTransport) { c.tlsCfg = cfg }
+}
+
+// WithClientMaxRecvMsgSize bounds maximum inbound WebSocket payload bytes on ClientTransport.
+func WithClientMaxRecvMsgSize(n int64) ClientOption {
+	return func(c *ClientTransport) {
+		if n > 0 {
+			c.maxRecv = n
+		}
+	}
+}
+
+// WithClientHTTPClient configures the HTTP client used by websocket.Dial.
+func WithClientHTTPClient(hc *http.Client) ClientOption {
+	return func(c *ClientTransport) { c.httpClient = hc }
+}
+
+// ClientTransport initiates outbound WebSocket RFC 6455 connections as PacketStreams.
+type ClientTransport struct {
+	tlsCfg     *tls.Config
+	maxRecv    int64
+	httpClient *http.Client
+}
+
+var _ transport.ClientTransport = (*ClientTransport)(nil)
+
+// NewClientTransport creates a WebSocket ClientTransport.
+func NewClientTransport(opts ...ClientOption) *ClientTransport {
+	c := &ClientTransport{
+		maxRecv: int64(transport.DefaultMaxRecvMsgSize),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *ClientTransport) IsSingleSession() bool { return false }
+
+func (c *ClientTransport) OpenByteStream(context.Context, transport.Target, transport.StreamHead) (transport.ByteStream, error) {
+	return nil, errors.New(errors.CodeUnimplemented, "ws transport is a native PacketStream transport")
+}
+
+// OpenPacketStream opens a WebSocket PacketStream connection to target + head.Path.
+func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
+	scheme := strings.ToLower(head.Scheme)
+	if scheme == "" {
+		if c.tlsCfg != nil || target.Metadata["tls"] == "true" {
+			scheme = "wss"
+		} else {
+			scheme = "ws"
+		}
+	} else if scheme == "http" {
+		scheme = "ws"
+	} else if scheme == "https" {
+		scheme = "wss"
+	}
+
+	path := head.Path
+	if path == "" {
+		path = "/"
+	} else if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	u := &url.URL{
+		Scheme: scheme,
+		Host:   target.Address,
+		Path:   path,
+	}
+	if len(head.Query) > 0 {
+		u.RawQuery = url.Values(head.Query).Encode()
+	}
+
+	var subprotos []string
+	if head.Attrs != nil && head.Attrs[AttrSubprotocol] != "" {
+		for _, tok := range strings.Split(head.Attrs[AttrSubprotocol], ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				subprotos = append(subprotos, t)
+			}
+		}
+	} else if sp := head.Headers.Get("sec-websocket-protocol"); sp != "" {
+		for _, tok := range strings.Split(sp, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				subprotos = append(subprotos, t)
+			}
+		}
+	}
+
+	hdr := make(http.Header)
+	isConnect := slices.ContainsFunc(subprotos, func(s string) bool {
+		return strings.HasPrefix(s, SubprotocolPrefix)
+	})
+	for k, vals := range head.Headers {
+		lk := strings.ToLower(k)
+		if lk == "host" || lk == "upgrade" || lk == "connection" || strings.HasPrefix(lk, "sec-websocket-") {
+			continue
+		}
+		if isConnect && (strings.HasPrefix(lk, "connect-") || strings.HasPrefix(lk, "x-argos-")) {
+			continue
+		}
+		for _, v := range vals {
+			hdr.Add(k, v)
+		}
+	}
+
+	hc := c.httpClient
+	if hc == nil && c.tlsCfg != nil {
+		hc = &http.Client{
+			Transport: &http.Transport{TLSClientConfig: c.tlsCfg},
+		}
+	}
+
+	dialOpts := &websocket.DialOptions{
+		HTTPClient:   hc,
+		HTTPHeader:   hdr,
+		Subprotocols: subprotos,
+	}
+	conn, resp, err := websocket.Dial(ctx, u.String(), dialOpts)
+	if err != nil {
+		return nil, mapDialError(err, resp)
+	}
+
+	negotiated := conn.Subprotocol()
+	if len(subprotos) > 0 && !slices.Contains(subprotos, negotiated) {
+		_ = conn.CloseNow()
+		return nil, errors.Newf(errors.CodeInternal, "server echoed unoffered WebSocket subprotocol %q", negotiated).
+			WithDomain(errors.DomainProtocol)
+	}
+	conn.SetReadLimit(c.maxRecv)
+
+	resHead := head.Clone()
+	resHead.Scheme = scheme
+	if resHead.Attrs == nil {
+		resHead.Attrs = make(map[string]string)
+	}
+	resHead.Attrs[AttrSubprotocol] = negotiated
+
+	headerFraming := negotiated == SubprotocolArgosPacket || resHead.Attrs[AttrHeaderFraming] == "true"
+	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxRecv), nil
+}
+
+func (c *ClientTransport) Close(context.Context) error { return nil }
+
+// Descriptor exposes WebSocket transport registration metadata for plugin.Catalog.
+func Descriptor() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Ref:         plugin.Ref{Kind: plugin.KindTransport, Name: "ws"},
+		Version:     "0.1.0",
+		Description: "RFC 6455 WebSocket PacketStream transport with optional Connect RFC 008 subprotocol support",
+		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
+			addr := "127.0.0.1:0"
+			var opts []ServerOption
+			if cfg != nil {
+				if a := cfg.String("listen", ""); a != "" {
+					addr = a
+				}
+				if m := cfg.Int("max_recv_msg_size", 0); m > 0 {
+					opts = append(opts, WithMaxRecvMsgSize(int64(m)))
+				}
+				var dec struct {
+					Subprotocols   []string `json:"subprotocols"`
+					AllowedOrigins []string `json:"allowed_origins"`
+				}
+				if err := cfg.Decode(&dec); err == nil {
+					if len(dec.Subprotocols) > 0 {
+						opts = append(opts, WithSubprotocols(dec.Subprotocols...))
+					}
+					if len(dec.AllowedOrigins) > 0 {
+						opts = append(opts, WithAllowedOrigins(dec.AllowedOrigins...))
+					}
+				}
+			}
+			return &ServerTransport{
+				listenAddr: addr,
+				maxRecv:    int64(transport.DefaultMaxRecvMsgSize),
+			}, nil
+		},
+	}
+}
+
+type wsEnvelopePacket struct {
+	Headers message.Metadata `json:"headers,omitempty"`
+	Attrs   map[string]string `json:"attrs,omitempty"`
+	Payload string           `json:"payload,omitempty"`
+}
+
+type wsPacketStream struct {
+	ctx            context.Context
+	conn           *websocket.Conn
+	headerFraming  bool
+	maxSend        int64
+	closeWriteText string
+
+	headMu sync.RWMutex
+	head   transport.StreamHead
+
+	trailersMu sync.Mutex
+	trailers   message.Metadata
+
+	writeMu        sync.Mutex
+	closeWriteOnce sync.Once
+	closeOnce      sync.Once
+}
+
+func newWSPacketStream(ctx context.Context, conn *websocket.Conn, head transport.StreamHead, headerFraming bool, maxSend int64) *wsPacketStream {
+	var closeWriteText string
+	if head.Attrs != nil {
+		closeWriteText = head.Attrs[AttrCloseWriteText]
+	}
+	return &wsPacketStream{
+		ctx:            ctx,
+		conn:           conn,
+		headerFraming:  headerFraming,
+		maxSend:        maxSend,
+		closeWriteText: closeWriteText,
+		head:           head.Clone(),
+	}
+}
+
+func (s *wsPacketStream) Context() context.Context { return s.ctx }
+
+func (s *wsPacketStream) Head() transport.StreamHead {
+	s.headMu.RLock()
+	defer s.headMu.RUnlock()
+	return s.head.Clone()
+}
+
+func (s *wsPacketStream) WriteHead(_ context.Context, head transport.StreamHead) error {
+	s.headMu.Lock()
+	cp := s.head.Clone()
+	if len(head.Headers) > 0 {
+		cp.Headers = message.EnsureMetadata(cp.Headers)
+		for k, vals := range head.Headers {
+			cp.Headers.Set(k, vals...)
+		}
+	}
+	if len(head.Attrs) > 0 {
+		if cp.Attrs == nil {
+			cp.Attrs = make(map[string]string, len(head.Attrs))
+		}
+		for k, v := range head.Attrs {
+			cp.Attrs[k] = v
+		}
+		if cw := cp.Attrs[AttrCloseWriteText]; cw != "" {
+			s.closeWriteText = cw
+		}
+	}
+	if head.Scheme != "" {
+		cp.Scheme = head.Scheme
+	}
+	if head.Method != "" {
+		cp.Method = head.Method
+	}
+	if head.Path != "" {
+		cp.Path = head.Path
+	}
+	s.head = cp
+	s.headMu.Unlock()
+	return nil
+}
+
+func (s *wsPacketStream) Trailers() message.Metadata {
+	s.trailersMu.Lock()
+	defer s.trailersMu.Unlock()
+	return s.trailers.Clone()
+}
+
+func (s *wsPacketStream) WriteTrailers(trailers message.Metadata) error {
+	s.trailersMu.Lock()
+	s.trailers = trailers.Clone()
+	s.trailersMu.Unlock()
+	return nil
+}
+
+func (s *wsPacketStream) ReadPacket(ctx context.Context) (*transport.Packet, error) {
+	msgType, raw, err := s.conn.Read(ctx)
+	if err != nil {
+		return nil, mapReadError(ctx, err)
+	}
+	if s.headerFraming && msgType == websocket.MessageText {
+		var env wsEnvelopePacket
+		if err := json.Unmarshal(raw, &env); err == nil {
+			payload, decErr := base64.StdEncoding.DecodeString(env.Payload)
+			if decErr == nil {
+				attrs := env.Attrs
+				if attrs == nil {
+					attrs = make(map[string]string)
+				}
+				attrs[AttrMessageType] = MessageTypeText
+				return &transport.Packet{
+					Headers: env.Headers,
+					Attrs:   attrs,
+					Payload: payload,
+				}, nil
+			}
+		}
+	}
+
+	wsType := MessageTypeBinary
+	if msgType == websocket.MessageText {
+		wsType = MessageTypeText
+	}
+	return &transport.Packet{
+		Attrs: map[string]string{
+			AttrMessageType: wsType,
+		},
+		Payload: raw,
+	}, nil
+}
+
+func (s *wsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
+	if pkt == nil {
+		return nil
+	}
+	payload := pkt.Payload
+	if s.maxSend > 0 && int64(len(payload)) > s.maxSend {
+		return errors.Newf(errors.CodeResourceExhausted, "WebSocket payload %d exceeds limit %d", len(payload), s.maxSend).
+			WithDomain(errors.DomainProtocol)
+	}
+
+	msgType := websocket.MessageBinary
+	if pkt.Attrs != nil && pkt.Attrs[AttrMessageType] == MessageTypeText {
+		msgType = websocket.MessageText
+	}
+	if s.headerFraming {
+		env := wsEnvelopePacket{
+			Headers: pkt.Headers,
+			Attrs:   pkt.Attrs,
+			Payload: base64.StdEncoding.EncodeToString(payload),
+		}
+		b, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		payload = b
+		msgType = websocket.MessageText
+	}
+
+	s.writeMu.Lock()
+	err := s.conn.Write(ctx, msgType, payload)
+	s.writeMu.Unlock()
+	if err != nil {
+		return mapWriteError(ctx, err)
+	}
+	return nil
+}
+
+func (s *wsPacketStream) CloseWrite() error {
+	var writeErr error
+	s.closeWriteOnce.Do(func() {
+		if s.closeWriteText == "" {
+			return
+		}
+		s.writeMu.Lock()
+		err := s.conn.Write(s.ctx, websocket.MessageText, []byte(s.closeWriteText))
+		s.writeMu.Unlock()
+		if err != nil {
+			status := websocket.CloseStatus(err)
+			if status != websocket.StatusNormalClosure && !stderrors.Is(err, net.ErrClosed) && !stderrors.Is(err, io.EOF) {
+				writeErr = mapWriteError(s.ctx, err)
+			}
+		}
+	})
+	return writeErr
+}
+
+func (s *wsPacketStream) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		code := websocket.StatusNormalClosure
+		s.headMu.RLock()
+		if s.head.Attrs != nil && s.head.Attrs[AttrCloseCode] != "" {
+			if c, err := strconv.Atoi(s.head.Attrs[AttrCloseCode]); err == nil {
+				code = websocket.StatusCode(c)
+			}
+		}
+		s.headMu.RUnlock()
+		closeErr = s.conn.Close(code, "")
+	})
+	return closeErr
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mapReadError(ctx context.Context, err error) error {
+	if stderrors.Is(err, io.EOF) {
+		return io.EOF
+	}
+	status := websocket.CloseStatus(err)
+	if status == websocket.StatusNormalClosure {
+		return io.EOF
+	}
+	if stderrors.Is(err, websocket.ErrMessageTooBig) || status == websocket.StatusMessageTooBig || strings.Contains(strings.ToLower(err.Error()), "read limited") {
+		return errors.Wrap(errors.CodeResourceExhausted, "WebSocket message exceeds MaxRecvMsgSize", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	if status == websocket.StatusProtocolError || status == websocket.StatusInvalidFramePayloadData || status == websocket.StatusCode(3102) {
+		return errors.Newf(errors.CodeInternal, "WebSocket closed with protocol error code %d", status).
+			WithDomain(errors.DomainProtocol)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return errors.From(ctx.Err())
+	}
+	if stderrors.Is(err, net.ErrClosed) {
+		return io.EOF
+	}
+	return errors.Wrap(errors.CodeUnavailable, "WebSocket read failed", err).
+		WithDomain(errors.DomainProtocol)
+}
+
+func mapWriteError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return errors.From(ctx.Err())
+	}
+	return errors.Wrap(errors.CodeUnavailable, "WebSocket write failed", err).
+		WithDomain(errors.DomainProtocol)
+}
+
+func mapDialError(err error, resp *http.Response) error {
+	if resp == nil {
+		return errors.Wrap(errors.CodeUnavailable, "WebSocket dial failed", err).
+			WithRetryable(true)
+	}
+	if resp.Body != nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var cw connectErrorWire
+		if len(body) > 0 && json.Unmarshal(body, &cw) == nil && cw.Code != "" {
+			return decodeConnectErrorWire(&cw, resp.StatusCode)
+		}
+	}
+	return errors.Newf(connectHTTPStatusToCode(resp.StatusCode), "WebSocket handshake HTTP %d: %v", resp.StatusCode, err).
+		WithDomain(errors.DomainProtocol)
+}

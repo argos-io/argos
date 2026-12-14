@@ -7,9 +7,16 @@ use (
 	./core
 	./plugin/codec/proto
 	./plugin/config/yaml
+	./plugin/naming/etcd
+	./plugin/naming/k8s
+	./plugin/security/jwt
 	./plugin/std
 	./plugin/telemetry/otel
+	./plugin/transport/kafka
+	./plugin/transport/nats
+	./plugin/transport/ws
 	./schema
+	./test/bench
 	./test/interop
 	./testing/argostest
 )
