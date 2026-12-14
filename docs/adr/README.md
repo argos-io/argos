@@ -11,3 +11,4 @@
 | [ADR-0005](0005-zero-config-first-and-single-yaml-format.md) | 零配置文件一等公民与单一 YAML 格式 | Accepted | 配置文件 100% 可选，支持 `--set`/Flags/`ARGOS_*` 替代；若用文件仅支持 YAML（`plugin/config/yaml`），明确 `static`/`dynamic` 变更边界 |
 | [ADR-0006](0006-canonical-ir-and-dual-human-agent-contracts.md) | Canonical IR 与人/Agent 契约双向投影 | Accepted | 一份 DSL 经 IR 同时派生微服务 Stub/Validator 与 Agent Tool Schema；`Unary` 默认暴露，流式显式 opt-in；CLI 全命令支持 `--json` |
 | [ADR-0007](0007-go-latest-and-deterministic-testing.md) | 采用 Go 1.27 Latest 与确定性测试门禁 | Accepted | 全仓采用 Go 1.27+；强制使用 `testing/synctest` 消除时序抖动，以 `argostest` 一致性套件与 `test/interop/` 验证协议保真度 |
+| [ADR-0008](0008-configurable-filter-and-packet-filter.md) | 可配置 Filter 编排体系、Plugin 级结合与低层 PacketFilter | Accepted | 基于 `pipeline.Interceptor` 构建可匹配/可热更的 `FilterChain` 与 `HookFilter`，提供 `FilterProvider`/`FilterFactory` 插件绑定，并以 `transport.PacketFilter` 覆盖原始报文层 |

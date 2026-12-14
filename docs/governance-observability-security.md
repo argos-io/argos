@@ -30,7 +30,10 @@
   7. `Redact(out)`：在日志/Trace/录制出口前脱敏标记 `sensitive` 的字段。
 - **Client 出站链（Logical Call vs Per-Attempt）**：
   - **外层 Logical Call（每次业务调用执行 1 次）**：`OTel Logical Span → DeadlinePropagate → Service RateLimit / Breaker → Retry / Hedging`；
-  - **内层 Per-Attempt（每次重试/对冲尝试执行 1 次）**：`Selector (Registry→Router→LB) → Instance Breaker → Validate → OTel Attempt Span + Trace Inject → Codec + Transport → Selector Feedback`。
+  - **内层 Per-Attempt（每次重试/对冲尝试执行 1 次）**：`Selector (Registry→Router→LB) → CallInfo Inject(Endpoint, Attempt) → Instance Breaker → Validate → OTel Attempt Span + Trace Inject → Codec + Transport → Selector Feedback`。
+- **可配置 Filter 编排与低层 `PacketFilter` 边界**：
+  - 上述所有拦截器均可通过 `pipeline.FilterSpec` / `filters.<stage>`（YAML 或 `--set`）按 `services`、`methods`、`exclude_methods`、`protocols`、`patterns` 与 IR `side_effects`（如针对 `destructive` 操作统一注入审计/审批）动态匹配与热更新；所有业务路径（含 `Client.OpenStream`/`DoStream`、`DecodeRequest` 失败、`Unimplemented` 与 `Peer` OneWay 通知）均经过 Filter 链并在 `/introspect/manifest` 可观测。
+  - 若需拦截尚未解码的原始字节（如原始 Body HMAC 验签、心跳/握手控制帧审计或抓包），通过 `core/transport.PacketFilter`（配置块 `filters.packet`，仅按 `protocols` / `directions` 匹配）显式挂载，未配置时零开销。
 
 ### 1.3 关键韧性边界
 

@@ -15,11 +15,11 @@
    - `core/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库）**，不得引入任何外部库（含 YAML、Protobuf、OTel、gRPC 等）。
    - `plugin/std/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库）**，承担标准 TCP/TLS/UDS/Stdio/HTTP 传输、JSON/Gzip/HTTP-REST/SSE/Binary/MCP/CloudEvents/gRPC/Connect 协议编解码、标准治理与安全插件以及 Admin 自省。
    - `testing/argostest/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库 + `testing/synctest`）**。
-   - `plugin/proto/` 模块：仅允许依赖 `google.golang.org/protobuf`，**严禁**引入任何 RPC 框架。
+   - `plugin/codec/proto/` 模块：仅允许依赖 `google.golang.org/protobuf`，**严禁**引入任何 RPC 框架。
 
 3. **禁止包装第三方 RPC 框架（Native Protocol Assembly Only）**
-   - 所有运行时模块与插件（包括 `core/`、`plugin/std/`、`plugin/proto/` 及所有其他 `plugin/*`）的 `go.mod` 与源码中，**严禁直接或间接引入 `google.golang.org/grpc` 或 `connectrpc.com/connect`**。
-   - gRPC、gRPC-Web、Connect RPC 必须完全基于 `core/` 原语与标准库 `net/http`（+ `plugin/proto` 的序列化器）原生组装实现。
+   - 所有运行时模块与插件（包括 `core/`、`plugin/std/`、`plugin/codec/proto/` 及所有其他 `plugin/*`）的 `go.mod` 与源码中，**严禁直接或间接引入 `google.golang.org/grpc` 或 `connectrpc.com/connect`**。
+   - gRPC、gRPC-Web、Connect RPC 必须完全基于 `core/` 原语与标准库 `net/http`（+ `plugin/codec/proto` 的序列化器）原生组装实现。
    - 唯一允许引入官方 `google.golang.org/grpc` 与 `connectrpc.com/connect` 的模块是 **`test/interop/`**，且仅作为外部黑盒客户端/服务端测试对端使用。
 
 4. **内核严格无环包依赖（Acyclic `core/` Import DAG）**
@@ -60,6 +60,7 @@
 ## 3. 契约、CLI 与 Agent DX 规范
 
 - **Canonical IR 单一事实来源**：新增或修改 RPC/流/事件契约，必须以 DSL（`.proto` / JSON Schema）→ `contract.Document` 为唯一来源，同时派生 Go 代码与 Agent Tool Schema，禁止手写独立分叉的 Tool 描述。
+- **代码生成双模式边界**：标准 Protobuf/gRPC/Connect 服务使用 `protoc-gen-go` 生成实现 `proto.Message` 的 `.pb.go` 消息体，并由 `argos gen` 围绕这些消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`/`Validator`、Canonical IR 与 Agent Tool Schema，直接配套 `plugin/codec/proto`；轻量级非 Protobuf（纯 JSON / MCP / 自定义二进制）服务继续由 `argos gen` 直接生成零第三方依赖的 Go 结构体。
 - **MCP 暴露默认规则**：`Unary` 操作默认投影为 Agent Tool（除非显式标注 `tool.hidden = true`）；`OneWay` 与各类 Streaming 默认不暴露为同步 Tool（除非配置了聚合/进度适配器）。
 - **CLI 机器可读契约**：`cmd/argos` 下**每一个子命令**（`init`、`gen`、`validate`、`inspect`、`call`、`config explain`、`config schema`、`doctor`）都必须支持 `--json` 输出统一信封结构与确定性退出码。
 

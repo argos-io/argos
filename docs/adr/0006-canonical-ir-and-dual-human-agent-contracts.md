@@ -19,6 +19,7 @@
    - `Unary` 操作默认暴露为 Agent Tool（除非显式标记 `tool.hidden = true`）；
    - `OneWay` 与 Streaming 操作默认 `tool.exposed = false`，仅在显式配置聚合/异步进度适配器后暴露，防止流式长连接阻塞 Agent 对话轮次。
 4. **全链路确定性 CLI（`--json`）**：`cmd/argos` 所有子命令提供稳定的 JSON 输出信封与退出码，且禁止隐式阻塞交互提示。
+5. **代码生成双模式（Route A）**：Protobuf 服务推荐由标准 `protoc-gen-go` 生成实现 `proto.Message` 的 `.pb.go` 消息体，而 `argos gen` 围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`/`Validator`、Canonical IR 与 `tools.manifest.json`，直接配套 `plugin/codec/proto`；轻量级非 Protobuf 服务（纯 JSON/MCP/自定义二进制）继续由 `argos gen` 生成零依赖纯 Go 结构体。
 
 ## 备选方案
 

@@ -12,6 +12,8 @@ import (
 
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/pipeline"
+	"github.com/argos-io/argos/core/transport"
 )
 
 // Kind identifies the architectural slot of a plugin.
@@ -24,6 +26,7 @@ const (
 	KindSerializer   Kind = "serializer"
 	KindCompressor   Kind = "compressor"
 	KindInterceptor  Kind = "interceptor"
+	KindFilter       Kind = KindInterceptor
 	KindRegistry     Kind = "registry"
 	KindRouter       Kind = "router"
 	KindLoadBalancer Kind = "loadbalancer"
@@ -73,6 +76,16 @@ type ReadyChecker interface{ Ready(ctx context.Context) error }
 type Reloader interface{ Reload(ctx context.Context, cfg config.Decoder) error }
 type Stopper interface{ Stop(ctx context.Context) error }
 type Inspector interface{ Inspect() any }
+
+// Optional plugin-level Filter integration interfaces (instances owned strictly by *app.App):
+type FilterProvider interface{ Filters() []pipeline.FilterSpec }
+type FilterFactory interface {
+	NewFilter(ctx context.Context, cfg config.Decoder) (pipeline.Interceptor, error)
+}
+type PacketFilterProvider interface{ PacketFilters() []transport.PacketFilterSpec }
+type PacketFilterFactory interface {
+	NewPacketFilter(ctx context.Context, cfg config.Decoder) (transport.PacketFilter, error)
+}
 
 // Catalog stores immutable plugin Descriptors (no runtime mutable instances).
 type Catalog struct {

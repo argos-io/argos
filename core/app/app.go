@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,9 +13,12 @@ import (
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/peer"
+	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/telemetry"
+	"github.com/argos-io/argos/core/transport"
 )
 
 // Option configures an isolated App container.
@@ -97,6 +101,33 @@ func WithClient(name string, cli *client.Client) Option {
 	}
 }
 
+// WithPeers attaches Peer instances managed by this App for filter orchestration & introspection.
+func WithPeers(peers ...*peer.Peer) Option {
+	return func(a *App) {
+		for _, p := range peers {
+			if p != nil {
+				a.peers = append(a.peers, p)
+			}
+		}
+	}
+}
+
+// WithFilters attaches FilterSpecs directly at the App level.
+func WithFilters(specs ...pipeline.FilterSpec) Option {
+	return func(a *App) {
+		for _, sp := range specs {
+			a.appFilters = append(a.appFilters, sp.Clone())
+		}
+	}
+}
+
+// WithPacketFilters attaches optional low-level PacketFilterSpecs at the App level.
+func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
+	return func(a *App) {
+		a.appPacketFilters = append(a.appPacketFilters, specs...)
+	}
+}
+
 // WithTelemetry sets the App's telemetry Provider (flushed & shut down last during Shutdown).
 func WithTelemetry(tp telemetry.Provider) Option {
 	return func(a *App) {
@@ -127,12 +158,14 @@ type ReadyStatus struct {
 
 // Manifest exposes a read-only runtime snapshot for Admin introspection and CLI tools.
 type Manifest struct {
-	Name      string             `json:"name"`
-	Version   string             `json:"version"`
-	Ready     bool               `json:"ready"`
-	Plugins   []PluginManifest   `json:"plugins,omitempty"`
-	Contracts *contract.Document `json:"contracts,omitempty"`
-	Config    []config.Entry     `json:"config,omitempty"`
+	Name          string                          `json:"name"`
+	Version       string                          `json:"version"`
+	Ready         bool                            `json:"ready"`
+	Plugins       []PluginManifest                `json:"plugins,omitempty"`
+	Filters       map[string][]pipeline.FilterSpec `json:"filters,omitempty"`
+	PacketFilters []transport.PacketFilterSpec    `json:"packet_filters,omitempty"`
+	Contracts     *contract.Document              `json:"contracts,omitempty"`
+	Config        []config.Entry                  `json:"config,omitempty"`
 }
 
 // PluginManifest describes an instantiated plugin in the App DAG.
@@ -145,46 +178,57 @@ type PluginManifest struct {
 
 // App is an isolated runtime container holding zero global singletons.
 type App struct {
-	name         string
-	version      string
-	config       *config.Store
-	catalog      *plugin.Catalog
-	enabledRefs  []plugin.Ref
-	prebound     map[plugin.Ref]plugin.Instance
-	servers      []*server.Server
-	clients      map[string]*client.Client
-	telemetry    telemetry.Provider
-	onDeregister func(ctx context.Context) error
-	preDrainWait time.Duration
-	drainTimeout time.Duration
+	name             string
+	version          string
+	config           *config.Store
+	catalog          *plugin.Catalog
+	enabledRefs      []plugin.Ref
+	prebound         map[plugin.Ref]plugin.Instance
+	servers          []*server.Server
+	clients          map[string]*client.Client
+	peers            []*peer.Peer
+	appFilters       []pipeline.FilterSpec
+	appPacketFilters []transport.PacketFilterSpec
+	telemetry        telemetry.Provider
+	onDeregister     func(ctx context.Context) error
+	preDrainWait     time.Duration
+	drainTimeout     time.Duration
 
-	mu        sync.RWMutex
-	order     []*plugin.Descriptor
-	instances map[plugin.Ref]plugin.Instance
-	started   bool
-	ready     atomic.Bool
-	serveWg   sync.WaitGroup
-	cancelRun context.CancelFunc
+	mu                    sync.RWMutex
+	order                 []*plugin.Descriptor
+	instances             map[plugin.Ref]plugin.Instance
+	factoryFilters        map[string]*managedFilterInstance
+	factoryPacketFilters  map[string]*managedPacketFilterInstance
+	effectiveFilters      map[string][]pipeline.FilterSpec
+	effectivePacketFilter []transport.PacketFilterSpec
+	started               bool
+	ready                 atomic.Bool
+	serveWg               sync.WaitGroup
+	cancelRun             context.CancelFunc
 }
 
 // New creates a new isolated App container.
 func New(opts ...Option) *App {
 	a := &App{
-		name:         "argos-app",
-		version:      "0.1.0",
-		config:       config.NewStore(),
-		catalog:      plugin.NewCatalog(),
-		prebound:     make(map[plugin.Ref]plugin.Instance),
-		clients:      make(map[string]*client.Client),
-		telemetry:    telemetry.NoopProvider(nil),
-		drainTimeout: 5 * time.Second,
-		instances:    make(map[plugin.Ref]plugin.Instance),
+		name:                 "argos-app",
+		version:              "0.1.0",
+		config:               config.NewStore(),
+		catalog:              plugin.NewCatalog(),
+		prebound:             make(map[plugin.Ref]plugin.Instance),
+		clients:              make(map[string]*client.Client),
+		telemetry:            telemetry.NoopProvider(nil),
+		drainTimeout:         5 * time.Second,
+		instances:            make(map[plugin.Ref]plugin.Instance),
+		factoryFilters:       make(map[string]*managedFilterInstance),
+		factoryPacketFilters: make(map[string]*managedPacketFilterInstance),
+		effectiveFilters:     make(map[string][]pipeline.FilterSpec),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
 		}
 	}
+	registerDefaultFilterSchemas(a.config)
 	return a
 }
 
@@ -287,6 +331,11 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 
+	if err := a.reconcileFilters(ctx, a.config); err != nil {
+		rollback()
+		return err
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	a.cancelRun = cancel
@@ -343,7 +392,8 @@ func (a *App) ReadyReport(ctx context.Context) ReadyStatus {
 	return status
 }
 
-// Reload applies a dynamic configuration update and notifies affected Reloader plugins.
+// Reload applies a dynamic configuration update, notifies affected Reloader plugins,
+// and atomically reconciles Filter and PacketFilter chains.
 func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) error) error {
 	return a.config.Reload(ctx, prepare, func(reloadCtx context.Context, _ []string, next *config.Store) error {
 		a.mu.RLock()
@@ -365,13 +415,13 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 				}
 			}
 		}
-		return nil
+		return a.reconcileFilters(reloadCtx, next)
 	})
 }
 
 // Shutdown executes the full 7-step graceful shutdown sequence:
 // MarkNotReady -> Deregister -> PreDrainWait -> StopAccept & DrainInFlight (bounded by DrainTimeout)
-// -> Reverse DAG Stop -> Flush & Shutdown Telemetry.
+// -> Stop factory filters & Reverse DAG Stop -> Flush & Shutdown Telemetry.
 func (a *App) Shutdown(ctx context.Context) error {
 	// 1. MarkNotReady
 	a.ready.Store(false)
@@ -422,6 +472,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 
 	a.serveWg.Wait()
 
+	// Stop factory-created filter instances before their backing plugins shut down.
+	a.stopFactoryFilters(ctx)
+
 	// 5. Reverse DAG Stop
 	for i := len(order) - 1; i >= 0; i-- {
 		desc := order[i]
@@ -447,13 +500,23 @@ func (a *App) Shutdown(ctx context.Context) error {
 func (a *App) Inspect() Manifest {
 	a.mu.RLock()
 	order := append([]*plugin.Descriptor(nil), a.order...)
+	var filtersCopy map[string][]pipeline.FilterSpec
+	if len(a.effectiveFilters) > 0 {
+		filtersCopy = make(map[string][]pipeline.FilterSpec, len(a.effectiveFilters))
+		for k, list := range a.effectiveFilters {
+			filtersCopy[k] = cloneFilterSpecs(list)
+		}
+	}
+	packetsCopy := slices.Clone(a.effectivePacketFilter)
 	a.mu.RUnlock()
 
 	m := Manifest{
-		Name:    a.name,
-		Version: a.version,
-		Ready:   a.ready.Load(),
-		Config:  a.config.Explain(),
+		Name:          a.name,
+		Version:       a.version,
+		Ready:         a.ready.Load(),
+		Filters:       filtersCopy,
+		PacketFilters: packetsCopy,
+		Config:        a.config.Explain(),
 	}
 	for _, desc := range order {
 		pm := PluginManifest{

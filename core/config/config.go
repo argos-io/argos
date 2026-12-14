@@ -94,6 +94,22 @@ type Decoder interface {
 	Keys() []string
 }
 
+// NewMapDecoder constructs an isolated read-only Decoder backed by nested map data.
+func NewMapDecoder(data map[string]any) Decoder {
+	s := NewStore()
+	if len(data) > 0 {
+		flat := make(map[string]any)
+		flattenMap("", data, flat)
+		for k, v := range flat {
+			p := normalizePath(k)
+			if p != "" {
+				s.defaults[p] = layerValue{value: v, source: SourceDefault, location: "map"}
+			}
+		}
+	}
+	return s.Sub("")
+}
+
 type layerValue struct {
 	value    any
 	source   SourceKind
@@ -342,6 +358,17 @@ func (s *Store) Get(path string) (any, bool) {
 	return lv.value, true
 }
 
+// LookupSource retrieves the effective value and winning SourceKind for path.
+func (s *Store) LookupSource(path string) (any, SourceKind, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	lv, ok := s.resolveLocked(normalizePath(path))
+	if !ok {
+		return nil, 0, false
+	}
+	return lv.value, lv.source, true
+}
+
 // Sub returns a scoped Decoder for prefix (e.g. "governance.retry").
 func (s *Store) Sub(prefix string) Decoder {
 	return &storeDecoder{
@@ -468,8 +495,7 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 	var staticViolations []string
 	draft.mu.RLock()
 	for _, p := range changed {
-		meta := draft.schema[p]
-		if meta.Mutability != MutabilityDynamic {
+		if !draft.isDynamicPathLocked(p) {
 			staticViolations = append(staticViolations, p)
 		}
 	}
@@ -495,6 +521,26 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 	s.override = draft.override
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Store) isDynamicPathLocked(p string) bool {
+	if meta, ok := s.schema[p]; ok {
+		return meta.Mutability == MutabilityDynamic
+	}
+	cur := p
+	for {
+		idx := strings.LastIndex(cur, ".")
+		if idx <= 0 {
+			return false
+		}
+		cur = cur[:idx]
+		if meta, ok := s.schema[cur]; ok {
+			if (meta.Type == "object" || meta.Type == "array") && meta.Mutability == MutabilityDynamic {
+				return true
+			}
+			return false
+		}
+	}
 }
 
 func (s *Store) resolveLocked(path string) (layerValue, bool) {
@@ -566,7 +612,17 @@ func diffStores(cur, next *Store) []string {
 }
 
 func normalizePath(p string) string {
-	return strings.Trim(strings.ToLower(strings.TrimSpace(p)), ".")
+	s := strings.ToLower(strings.TrimSpace(p))
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, "[]") {
+		s = strings.NewReplacer("[", ".", "]", ".").Replace(s)
+		for strings.Contains(s, "..") {
+			s = strings.ReplaceAll(s, "..", ".")
+		}
+	}
+	return strings.Trim(s, ".")
 }
 
 func flattenMap(prefix string, m map[string]any, out map[string]any) {

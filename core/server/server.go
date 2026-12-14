@@ -5,8 +5,10 @@ package server
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -49,10 +51,57 @@ func WithProtocols(protos ...protocol.Protocol) Option {
 	}
 }
 
-// WithInterceptors appends symmetric Unary/Stream interceptors.
+// WithInterceptors appends symmetric Unary/Stream interceptors wrapped as FilterSpecs.
 func WithInterceptors(ints ...pipeline.Interceptor) Option {
 	return func(s *Server) {
-		s.interceptors = append(s.interceptors, ints...)
+		for _, ic := range ints {
+			if ic == nil {
+				continue
+			}
+			s.localSpecs = append(s.localSpecs, pipeline.FilterSpec{
+				Name:        fmt.Sprintf("inline-%d", len(s.localSpecs)),
+				Priority:    pipeline.PriorityBusiness,
+				Stages:      []pipeline.Stage{pipeline.StageServer},
+				Interceptor: ic,
+			})
+		}
+	}
+}
+
+// WithFilters attaches FilterSpecs evaluated for inbound Server requests and streams.
+func WithFilters(specs ...pipeline.FilterSpec) Option {
+	return func(s *Server) {
+		for _, sp := range specs {
+			if len(sp.Stages) == 0 {
+				sp.Stages = []pipeline.Stage{pipeline.StageServer}
+			}
+			s.localSpecs = append(s.localSpecs, sp.Clone())
+		}
+	}
+}
+
+// WithFilterChain supplies an external atomic FilterChain owned by this Server.
+func WithFilterChain(chain *pipeline.FilterChain) Option {
+	return func(s *Server) {
+		if chain != nil {
+			s.filterChain = chain
+		}
+	}
+}
+
+// WithPacketFilters attaches optional low-level PacketFilterSpecs applied before decode / after encode.
+func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
+	return func(s *Server) {
+		s.localPacketSpecs = append(s.localPacketSpecs, specs...)
+	}
+}
+
+// WithPacketFilterChain supplies an external atomic PacketFilterChain owned by this Server.
+func WithPacketFilterChain(chain *transport.PacketFilterChain) Option {
+	return func(s *Server) {
+		if chain != nil {
+			s.packetFilters = chain
+		}
 	}
 }
 
@@ -79,12 +128,15 @@ func WithTelemetry(tp telemetry.Provider) Option {
 
 // Server accepts streams from one or more transports, negotiates protocols, and executes handlers.
 type Server struct {
-	contracts    *contract.Registry
-	negotiator   *protocol.Negotiator
-	transports   []transport.ServerTransport
-	interceptors []pipeline.Interceptor
-	telemetry    telemetry.Provider
-	logger       *slog.Logger
+	contracts        *contract.Registry
+	negotiator       *protocol.Negotiator
+	transports       []transport.ServerTransport
+	filterChain      *pipeline.FilterChain
+	packetFilters    *transport.PacketFilterChain
+	localSpecs       []pipeline.FilterSpec
+	localPacketSpecs []transport.PacketFilterSpec
+	telemetry        telemetry.Provider
+	logger           *slog.Logger
 
 	mu             sync.RWMutex
 	unaryHandlers  map[string]pipeline.Handler
@@ -100,6 +152,8 @@ func New(opts ...Option) *Server {
 	s := &Server{
 		contracts:      contract.NewRegistry(),
 		negotiator:     protocol.NewNegotiator(),
+		filterChain:    pipeline.NewFilterChain(),
+		packetFilters:  transport.NewPacketFilterChain(),
 		telemetry:      telemetry.NoopProvider(nil),
 		logger:         slog.Default(),
 		unaryHandlers:  make(map[string]pipeline.Handler),
@@ -110,6 +164,12 @@ func New(opts ...Option) *Server {
 			opt(s)
 		}
 	}
+	if len(s.localSpecs) > 0 {
+		s.filterChain.Append(s.localSpecs...)
+	}
+	if len(s.localPacketSpecs) > 0 {
+		s.packetFilters.Append(s.localPacketSpecs...)
+	}
 	return s
 }
 
@@ -118,6 +178,26 @@ func (s *Server) Contracts() *contract.Registry { return s.contracts }
 
 // Negotiator returns the Server's protocol Negotiator.
 func (s *Server) Negotiator() *protocol.Negotiator { return s.negotiator }
+
+// FilterChain returns the Server's atomic FilterChain.
+func (s *Server) FilterChain() *pipeline.FilterChain { return s.filterChain }
+
+// LocalFilters returns a copy of Filters registered directly via Server options.
+func (s *Server) LocalFilters() []pipeline.FilterSpec {
+	out := make([]pipeline.FilterSpec, len(s.localSpecs))
+	for i, sp := range s.localSpecs {
+		out[i] = sp.Clone()
+	}
+	return out
+}
+
+// PacketFilterChain returns the Server's optional low-level PacketFilterChain.
+func (s *Server) PacketFilterChain() *transport.PacketFilterChain { return s.packetFilters }
+
+// LocalPacketFilters returns a copy of PacketFilters registered directly via Server options.
+func (s *Server) LocalPacketFilters() []transport.PacketFilterSpec {
+	return slices.Clone(s.localPacketSpecs)
+}
 
 // RegisterTypedUnary registers a zero-reflection strongly-typed Unary or OneWay handler.
 func RegisterTypedUnary[Req, Resp any](s *Server, op *contract.Operation, fn func(context.Context, *Req) (*Resp, error)) error {
@@ -291,6 +371,9 @@ func (s *Server) handlePacketStreamEntry(ctx context.Context, ps transport.Packe
 }
 
 func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol, ps transport.PacketStream) {
+	headPeer, headLocal := headAddrs(ps.Head())
+	ps = s.packetFilters.WrapPacketStream(ps, proto.Name(), headPeer, headLocal)
+
 	var session message.SessionView
 	if hs := proto.Handshaker(); hs != nil {
 		var err error
@@ -305,12 +388,63 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	var headWritten bool
 	defer connWg.Wait()
 
+	dispatchError := func(errCtx context.Context, info pipeline.CallInfo, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, rawErr error, cid string, reg *codec.Registry) {
+		term := func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			return nil, rawErr
+		}
+		wrapped := s.filterChain.WrapUnary(info, term)
+		respEnv, outErr := wrapped(errCtx, reqEnv)
+		if outErr == nil && respEnv == nil {
+			outErr = rawErr
+		}
+		if cid != "" {
+			if respEnv == nil {
+				respEnv = &message.Envelope{Meta: make(message.Metadata)}
+			} else if respEnv.Meta == nil {
+				respEnv.Meta = make(message.Metadata)
+			}
+			if respEnv.Meta.Get(peer.HeaderCorrelationID) == "" {
+				respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
+			}
+		}
+		encTarget := respEnv
+		if encTarget == nil {
+			encTarget = reqEnv
+		}
+		respPkt, encErr := proto.Codec().EncodeResponse(errCtx, encTarget, outErr, reqSpec, reg)
+		if encErr == nil {
+			if cid != "" {
+				if respPkt.Headers == nil {
+					respPkt.Headers = make(message.Metadata)
+				}
+				respPkt.Headers.Set(peer.HeaderCorrelationID, cid)
+				respPkt.Headers.Set(peer.HeaderFrameKind, peer.KindResponse)
+			}
+			writeMu.Lock()
+			_ = writeResponsePacket(errCtx, ps, respPkt, &headWritten)
+			writeMu.Unlock()
+		}
+	}
+
 	for {
 		if s.draining.Load() {
 			return
 		}
 		pkt, err := ps.ReadPacket(ctx)
 		if err != nil {
+			var ae *errors.Error
+			if err != io.EOF && !stderrors.Is(err, context.Canceled) && stderrors.As(err, &ae) && ae.Code != errors.CodeCanceled && ae.Code != errors.CodeUnavailable {
+				reqEnv := &message.Envelope{
+					Service: ps.Head().Path,
+					Meta:    ps.Head().Headers.Clone(),
+				}
+				respPkt, encErr := proto.Codec().EncodeResponse(ctx, reqEnv, ae, nil, proto.CodecRegistry())
+				if encErr == nil {
+					writeMu.Lock()
+					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
+					writeMu.Unlock()
+				}
+			}
 			return
 		}
 		if ch := proto.ControlHandler(); ch != nil {
@@ -325,16 +459,30 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 
 		reg := proto.CodecRegistry()
 		env, spec, decodeErr := proto.Codec().DecodeRequest(ctx, ps, pkt, s.contracts, reg)
-		if decodeErr != nil {
-			respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, decodeErr, spec, reg)
-			if encErr == nil {
-				writeMu.Lock()
-				_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
-				writeMu.Unlock()
+		if env == nil {
+			env = &message.Envelope{Meta: message.Metadata{}}
+			if len(pkt.Headers) > 0 {
+				env.Meta = pkt.Headers.Clone()
 			}
-			continue
+			if spec != nil && spec.Operation != nil {
+				env.Service = spec.Operation.Service
+				env.Method = spec.Operation.Name
+				env.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
+			}
 		}
 		env.Session = session
+		callInfo := buildServerCallInfo(proto.Name(), env, spec, session, ps)
+		callCtx := pipeline.WithCallInfo(ctx, callInfo)
+
+		corrID := pkt.Headers.Get(peer.HeaderCorrelationID)
+		if corrID == "" && env != nil {
+			corrID = env.Meta.Get(peer.HeaderCorrelationID)
+		}
+
+		if decodeErr != nil {
+			dispatchError(callCtx, callInfo, env, spec, decodeErr, corrID, reg)
+			continue
+		}
 
 		fullMethod := env.Service + "/" + env.Method
 		s.mu.RLock()
@@ -346,17 +494,12 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		if isStream || (spec != nil && isStreamingPattern(spec.Operation.Pattern)) {
 			if !isStream {
 				unimpl := errors.Newf(errors.CodeUnimplemented, "stream handler %s not found", fullMethod)
-				respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, unimpl, spec, reg)
-				if encErr == nil {
-					writeMu.Lock()
-					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
-					writeMu.Unlock()
-				}
+				dispatchError(callCtx, callInfo, env, spec, unimpl, corrID, reg)
 				return
 			}
 			s.inFlight.Add(1)
 			st := &serverPipelineStream{
-				ctx:         ctx,
+				ctx:         callCtx,
 				ps:          ps,
 				codec:       proto.Codec(),
 				contracts:   s.contracts,
@@ -367,12 +510,12 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				writeMu:     &writeMu,
 				headWritten: &headWritten,
 			}
-			wrapped := pipeline.ApplyStream(streamH, s.interceptors...)
-			if streamErr := wrapped(ctx, st); streamErr != nil {
-				respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, streamErr, spec, reg)
+			wrapped := s.filterChain.WrapStream(callInfo, streamH)
+			if streamErr := wrapped(callCtx, st); streamErr != nil {
+				respPkt, encErr := proto.Codec().EncodeResponse(callCtx, env, streamErr, spec, reg)
 				if encErr == nil {
 					writeMu.Lock()
-					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
+					_ = writeResponsePacket(callCtx, ps, respPkt, &headWritten)
 					writeMu.Unlock()
 				}
 			}
@@ -382,27 +525,18 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 
 		if !isUnary {
 			unimpl := errors.Newf(errors.CodeUnimplemented, "unary handler %s not found", fullMethod)
-			respPkt, encErr := proto.Codec().EncodeResponse(ctx, env, unimpl, spec, reg)
-			if encErr == nil {
-				writeMu.Lock()
-				_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
-				writeMu.Unlock()
-			}
+			dispatchError(callCtx, callInfo, env, spec, unimpl, corrID, reg)
 			continue
 		}
 
-		corrID := pkt.Headers.Get(peer.HeaderCorrelationID)
-		if corrID == "" && env != nil {
-			corrID = env.Meta.Get(peer.HeaderCorrelationID)
-		}
 		s.inFlight.Add(1)
 		connWg.Add(1)
-		go func(reqEnv *message.Envelope, reqSpec *contract.OperationSpec, h pipeline.Handler, cid string) {
+		go func(reqCtx context.Context, info pipeline.CallInfo, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, h pipeline.Handler, cid string) {
 			defer s.inFlight.Done()
 			defer connWg.Done()
 
-			wrapped := pipeline.ApplyUnary(h, s.interceptors...)
-			respEnv, respErr := wrapped(ctx, reqEnv)
+			wrapped := s.filterChain.WrapUnary(info, h)
+			respEnv, respErr := wrapped(reqCtx, reqEnv)
 			if reqEnv.Pattern == message.PatternOneWay {
 				return
 			}
@@ -416,7 +550,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
 				}
 			}
-			respPkt, encErr := proto.Codec().EncodeResponse(ctx, respEnv, respErr, reqSpec, reg)
+			respPkt, encErr := proto.Codec().EncodeResponse(reqCtx, respEnv, respErr, reqSpec, reg)
 			if encErr != nil {
 				return
 			}
@@ -428,10 +562,54 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				respPkt.Headers.Set(peer.HeaderFrameKind, peer.KindResponse)
 			}
 			writeMu.Lock()
-			_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
+			_ = writeResponsePacket(reqCtx, ps, respPkt, &headWritten)
 			writeMu.Unlock()
-		}(env, spec, unaryH, corrID)
+		}(callCtx, callInfo, env, spec, unaryH, corrID)
 	}
+}
+
+func headAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
+	if len(h.Attrs) == 0 {
+		return "", ""
+	}
+	return h.Attrs["remote_addr"], h.Attrs["local_addr"]
+}
+
+func buildServerCallInfo(protoName string, env *message.Envelope, spec *contract.OperationSpec, session message.SessionView, ps transport.PacketStream) pipeline.CallInfo {
+	peerAddr, localAddr := headAddrs(ps.Head())
+	if session != nil {
+		if r := session.RemoteAddr(); r != "" {
+			peerAddr = r
+		}
+		if l := session.LocalAddr(); l != "" {
+			localAddr = l
+		}
+	}
+	info := pipeline.CallInfo{
+		Stage:     pipeline.StageServer,
+		Protocol:  protoName,
+		Session:   session,
+		PeerAddr:  peerAddr,
+		LocalAddr: localAddr,
+	}
+	if spec != nil && spec.Operation != nil {
+		info.Operation = spec.Operation
+		info.Service = spec.Operation.Service
+		info.Method = spec.Operation.Name
+		info.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
+	}
+	if env != nil {
+		if env.Service != "" {
+			info.Service = env.Service
+		}
+		if env.Method != "" {
+			info.Method = env.Method
+		}
+		if env.Pattern != 0 {
+			info.Pattern = env.Pattern
+		}
+	}
+	return info
 }
 
 func writeResponsePacket(ctx context.Context, ps transport.PacketStream, respPkt *transport.Packet, headWritten *bool) error {

@@ -4,9 +4,13 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"maps"
 	"net/url"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/argos-io/argos/core/codec"
@@ -50,12 +54,94 @@ func WithContracts(lookup contract.OperationLookup) Option {
 
 // WithLogicalInterceptors appends outer interceptors run once per logical Call/Invoke.
 func WithLogicalInterceptors(ints ...pipeline.Interceptor) Option {
-	return func(c *Client) { c.logicalInts = append(c.logicalInts, ints...) }
+	return func(c *Client) {
+		for _, ic := range ints {
+			if ic == nil {
+				continue
+			}
+			c.localLogical = append(c.localLogical, pipeline.FilterSpec{
+				Name:        fmt.Sprintf("inline-logical-%d", len(c.localLogical)),
+				Priority:    pipeline.PriorityBusiness,
+				Stages:      []pipeline.Stage{pipeline.StageClientLogical},
+				Interceptor: ic,
+			})
+		}
+	}
 }
 
 // WithAttemptInterceptors appends inner interceptors run on each individual network attempt.
 func WithAttemptInterceptors(ints ...pipeline.Interceptor) Option {
-	return func(c *Client) { c.attemptInts = append(c.attemptInts, ints...) }
+	return func(c *Client) {
+		for _, ic := range ints {
+			if ic == nil {
+				continue
+			}
+			c.localAttempt = append(c.localAttempt, pipeline.FilterSpec{
+				Name:        fmt.Sprintf("inline-attempt-%d", len(c.localAttempt)),
+				Priority:    pipeline.PriorityBusiness,
+				Stages:      []pipeline.Stage{pipeline.StageClientAttempt},
+				Interceptor: ic,
+			})
+		}
+	}
+}
+
+// WithLogicalFilters attaches FilterSpecs for the outer Client Logical Call stage.
+func WithLogicalFilters(specs ...pipeline.FilterSpec) Option {
+	return func(c *Client) {
+		for _, sp := range specs {
+			if len(sp.Stages) == 0 {
+				sp.Stages = []pipeline.Stage{pipeline.StageClientLogical}
+			}
+			c.localLogical = append(c.localLogical, sp.Clone())
+		}
+	}
+}
+
+// WithAttemptFilters attaches FilterSpecs for the inner Client Per-Attempt stage.
+func WithAttemptFilters(specs ...pipeline.FilterSpec) Option {
+	return func(c *Client) {
+		for _, sp := range specs {
+			if len(sp.Stages) == 0 {
+				sp.Stages = []pipeline.Stage{pipeline.StageClientAttempt}
+			}
+			c.localAttempt = append(c.localAttempt, sp.Clone())
+		}
+	}
+}
+
+// WithLogicalFilterChain supplies an external atomic FilterChain for the Logical Call stage.
+func WithLogicalFilterChain(chain *pipeline.FilterChain) Option {
+	return func(c *Client) {
+		if chain != nil {
+			c.logicalChain = chain
+		}
+	}
+}
+
+// WithAttemptFilterChain supplies an external atomic FilterChain for the Per-Attempt stage.
+func WithAttemptFilterChain(chain *pipeline.FilterChain) Option {
+	return func(c *Client) {
+		if chain != nil {
+			c.attemptChain = chain
+		}
+	}
+}
+
+// WithPacketFilters attaches optional low-level PacketFilterSpecs to this Client.
+func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
+	return func(c *Client) {
+		c.localPacket = append(c.localPacket, specs...)
+	}
+}
+
+// WithPacketFilterChain supplies an external atomic PacketFilterChain to this Client.
+func WithPacketFilterChain(chain *transport.PacketFilterChain) Option {
+	return func(c *Client) {
+		if chain != nil {
+			c.packetFilters = chain
+		}
+	}
 }
 
 // WithTelemetry sets the Client telemetry provider.
@@ -119,27 +205,75 @@ func IdempotentFromContext(ctx context.Context) (bool, bool) {
 
 // Client executes typed and dynamic outbound requests through a two-tier interceptor pipeline.
 type Client struct {
-	target      string
-	transport   transport.ClientTransport
-	protocol    protocol.Protocol
-	selector    *naming.Selector
-	contracts   contract.OperationLookup
-	logicalInts []pipeline.Interceptor
-	attemptInts []pipeline.Interceptor
-	telemetry   telemetry.Provider
+	target        string
+	transport     transport.ClientTransport
+	protocol      protocol.Protocol
+	selector      *naming.Selector
+	contracts     contract.OperationLookup
+	logicalChain  *pipeline.FilterChain
+	attemptChain  *pipeline.FilterChain
+	packetFilters *transport.PacketFilterChain
+	localLogical  []pipeline.FilterSpec
+	localAttempt  []pipeline.FilterSpec
+	localPacket   []transport.PacketFilterSpec
+	telemetry     telemetry.Provider
 }
 
 // New constructs an isolated Client instance.
 func New(opts ...Option) *Client {
 	c := &Client{
-		telemetry: telemetry.NoopProvider(nil),
+		telemetry:     telemetry.NoopProvider(nil),
+		logicalChain:  pipeline.NewFilterChain(),
+		attemptChain:  pipeline.NewFilterChain(),
+		packetFilters: transport.NewPacketFilterChain(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	if len(c.localLogical) > 0 {
+		c.logicalChain.Append(c.localLogical...)
+	}
+	if len(c.localAttempt) > 0 {
+		c.attemptChain.Append(c.localAttempt...)
+	}
+	if len(c.localPacket) > 0 {
+		c.packetFilters.Append(c.localPacket...)
+	}
 	return c
+}
+
+// LogicalFilterChain returns the Client's outer Logical Call FilterChain.
+func (c *Client) LogicalFilterChain() *pipeline.FilterChain { return c.logicalChain }
+
+// AttemptFilterChain returns the Client's inner Per-Attempt FilterChain.
+func (c *Client) AttemptFilterChain() *pipeline.FilterChain { return c.attemptChain }
+
+// PacketFilterChain returns the Client's optional low-level PacketFilterChain.
+func (c *Client) PacketFilterChain() *transport.PacketFilterChain { return c.packetFilters }
+
+// LocalLogicalFilters returns a copy of Logical Call filters added directly via Client options.
+func (c *Client) LocalLogicalFilters() []pipeline.FilterSpec {
+	out := make([]pipeline.FilterSpec, len(c.localLogical))
+	for i, sp := range c.localLogical {
+		out[i] = sp.Clone()
+	}
+	return out
+}
+
+// LocalAttemptFilters returns a copy of Per-Attempt filters added directly via Client options.
+func (c *Client) LocalAttemptFilters() []pipeline.FilterSpec {
+	out := make([]pipeline.FilterSpec, len(c.localAttempt))
+	for i, sp := range c.localAttempt {
+		out[i] = sp.Clone()
+	}
+	return out
+}
+
+// LocalPacketFilters returns a copy of PacketFilters added directly via Client options.
+func (c *Client) LocalPacketFilters() []transport.PacketFilterSpec {
+	return slices.Clone(c.localPacket)
 }
 
 // Call performs a strongly-typed generic Unary RPC without reflection.
@@ -239,6 +373,9 @@ func (c *Client) Invoke(ctx context.Context, env *message.Envelope, spec *contra
 	if env.Pattern == 0 {
 		env.Pattern = message.PatternUnary
 	}
+	if spec == nil && c.contracts != nil && env.Service != "" && env.Method != "" {
+		spec, _ = c.contracts.LookupOperation(env.Service, env.Method)
+	}
 
 	idempotent := false
 	if spec != nil && spec.Operation != nil {
@@ -249,20 +386,32 @@ func (c *Client) Invoke(ctx context.Context, env *message.Envelope, spec *contra
 	}
 	ctx = ContextWithIdempotent(ctx, idempotent)
 
-	attemptHandler := func(attemptCtx context.Context, attemptEnv *message.Envelope) (*message.Envelope, error) {
-		return c.doSingleAttempt(attemptCtx, attemptEnv, spec)
+	logicalInfo := buildClientCallInfo(pipeline.StageClientLogical, c.protocol.Name(), env, spec, nil, 0)
+	logicalCtx := pipeline.WithCallInfo(ctx, logicalInfo)
+
+	var attemptCounter atomic.Int32
+	attemptEntry := func(attemptCtx context.Context, attemptEnv *message.Envelope) (*message.Envelope, error) {
+		n := int(attemptCounter.Add(1))
+		ep, err := c.selector.Select(attemptCtx, c.target, attemptEnv.Meta)
+		if err != nil {
+			return nil, err
+		}
+		epCopy := ep.Clone()
+		attemptInfo := buildClientCallInfo(pipeline.StageClientAttempt, c.protocol.Name(), attemptEnv, spec, &epCopy, n)
+		attemptCtx = pipeline.WithCallInfo(attemptCtx, attemptInfo)
+
+		attemptExec := func(execCtx context.Context, execEnv *message.Envelope) (*message.Envelope, error) {
+			return c.doSingleAttemptWithEndpoint(execCtx, execEnv, spec, ep)
+		}
+		wrappedAttempt := c.attemptChain.WrapUnary(attemptInfo, attemptExec)
+		return wrappedAttempt(attemptCtx, attemptEnv)
 	}
-	innerWrapped := pipeline.ApplyUnary(attemptHandler, c.attemptInts...)
-	outerWrapped := pipeline.ApplyUnary(innerWrapped, c.logicalInts...)
-	return outerWrapped(ctx, env)
+
+	outerWrapped := c.logicalChain.WrapUnary(logicalInfo, attemptEntry)
+	return outerWrapped(logicalCtx, env)
 }
 
-func (c *Client) doSingleAttempt(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec) (*message.Envelope, error) {
-	ep, err := c.selector.Select(ctx, c.target, env.Meta)
-	if err != nil {
-		return nil, err
-	}
-
+func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, ep naming.Endpoint) (*message.Envelope, error) {
 	start := time.Now()
 	reg := c.protocol.CodecRegistry()
 	reqPkt, err := c.protocol.Codec().EncodeRequest(ctx, env, spec, reg)
@@ -357,11 +506,34 @@ func (c *Client) doSingleAttempt(ctx context.Context, env *message.Envelope, spe
 	}
 }
 
-// OpenStream opens a streaming pipeline.Stream through the Per-Attempt Endpoint selection.
+// DoStream executes fn with a Filter-wrapped bidirectional pipeline.Stream across the full stream lifetime.
+func (c *Client) DoStream(ctx context.Context, service, method string, meta message.Metadata, fn pipeline.StreamHandler, opts ...CallOption) error {
+	if c == nil || c.transport == nil || c.protocol == nil {
+		return errors.New(errors.CodeInvalidArgument, "client requires non-nil transport and protocol")
+	}
+	if fn == nil {
+		return errors.New(errors.CodeInvalidArgument, "DoStream requires non-nil handler")
+	}
+	return c.runStream(ctx, service, method, meta, fn, false, opts...)
+}
+
+// OpenStream opens a Filter-wrapped streaming pipeline.Stream through Logical Call and Per-Attempt FilterChains.
 func (c *Client) OpenStream(ctx context.Context, service, method string, meta message.Metadata, opts ...CallOption) (pipeline.Stream, error) {
 	if c == nil || c.transport == nil || c.protocol == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "client requires non-nil transport and protocol")
 	}
+	var captured pipeline.Stream
+	err := c.runStream(ctx, service, method, meta, func(_ context.Context, s pipeline.Stream) error {
+		captured = s
+		return nil
+	}, true, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return captured, nil
+}
+
+func (c *Client) runStream(ctx context.Context, service, method string, meta message.Metadata, fn pipeline.StreamHandler, keepOpen bool, opts ...CallOption) error {
 	cc := &callConfig{}
 	for _, opt := range opts {
 		if opt != nil {
@@ -382,8 +554,8 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 	pattern := message.PatternBidiStream
 	if cc.pattern != 0 {
 		pattern = cc.pattern
-	} else if spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternServerStream {
-		pattern = message.PatternServerStream
+	} else if spec != nil && spec.Operation != nil && spec.Operation.Pattern != "" {
+		pattern = pipeline.MessagePattern(spec.Operation.Pattern)
 	}
 	env := &message.Envelope{
 		Service: service,
@@ -391,45 +563,134 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 		Pattern: pattern,
 		Meta:    mergedMeta,
 	}
-	ep, err := c.selector.Select(ctx, c.target, env.Meta)
-	if err != nil {
-		return nil, err
+
+	idempotent := false
+	if spec != nil && spec.Operation != nil {
+		idempotent = spec.Operation.Idempotent
 	}
-	head := transport.StreamHead{
-		Path:    env.FullMethod(),
-		Headers: env.Meta.Clone(),
+	if cc.idempotent != nil {
+		idempotent = *cc.idempotent
 	}
-	if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
-		if spec.Operation.HTTP.Method != "" {
-			head.Method = spec.Operation.HTTP.Method
-		}
-		if spec.Operation.HTTP.Path != "" {
-			head.Path = spec.Operation.HTTP.Path
-		}
+	ctx = ContextWithIdempotent(ctx, idempotent)
+
+	logicalInfo := buildClientCallInfo(pipeline.StageClientLogical, c.protocol.Name(), env, spec, nil, 0)
+	logicalCtx := pipeline.WithCallInfo(ctx, logicalInfo)
+	lcs := &lazyClientStream{
+		ctx:  logicalCtx,
+		meta: mergedMeta,
 	}
-	if head.Method == "" {
-		head.Method = "POST"
-	}
-	ps, err := c.openAttemptStreamWithHead(ctx, ep, head)
-	if err != nil {
-		return nil, err
-	}
-	var session message.SessionView
-	if hs := c.protocol.Handshaker(); hs != nil {
-		session, err = hs.ClientHandshake(ctx, ps)
+
+	var attemptCounter atomic.Int32
+	logicalEntry := func(lCtx context.Context, s pipeline.Stream) error {
+		n := int(attemptCounter.Add(1))
+		ep, err := c.selector.Select(lCtx, c.target, mergedMeta)
 		if err != nil {
+			return err
+		}
+		start := time.Now()
+		head := transport.StreamHead{
+			Path:    env.FullMethod(),
+			Headers: mergedMeta.Clone(),
+		}
+		if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
+			if spec.Operation.HTTP.Method != "" {
+				head.Method = spec.Operation.HTTP.Method
+			}
+			if spec.Operation.HTTP.Path != "" {
+				head.Path = spec.Operation.HTTP.Path
+			}
+		}
+		if head.Method == "" {
+			head.Method = "POST"
+		}
+		ps, err := c.openAttemptStreamWithHead(lCtx, ep, head)
+		if err != nil {
+			c.selector.Report(naming.Feedback{
+				Endpoint:  ep,
+				Latency:   time.Since(start),
+				Err:       err,
+				Retryable: errors.IsRetryable(err),
+			})
+			return err
+		}
+
+		var session message.SessionView
+		if hs := c.protocol.Handshaker(); hs != nil {
+			session, err = hs.ClientHandshake(lCtx, ps)
+			if err != nil {
+				_ = ps.Close()
+				c.selector.Report(naming.Feedback{
+					Endpoint:  ep,
+					Latency:   time.Since(start),
+					Err:       err,
+					Retryable: errors.IsRetryable(err),
+				})
+				return err
+			}
+		}
+
+		epCopy := ep.Clone()
+		attemptInfo := buildClientCallInfo(pipeline.StageClientAttempt, c.protocol.Name(), env, spec, &epCopy, n)
+		attemptCtx := pipeline.WithCallInfo(lCtx, attemptInfo)
+
+		lcs.attach(attemptCtx, ps, c.protocol.Codec(), c.protocol.CodecRegistry(), spec, session)
+
+		attemptStream := pipeline.WithStreamContext(s, attemptCtx)
+		wrappedAttempt := c.attemptChain.WrapStream(attemptInfo, fn)
+		runErr := wrappedAttempt(attemptCtx, attemptStream)
+
+		if !keepOpen {
 			_ = ps.Close()
-			return nil, err
+			c.selector.Report(naming.Feedback{
+				Endpoint:  ep,
+				Latency:   time.Since(start),
+				Err:       runErr,
+				Retryable: errors.IsRetryable(runErr),
+			})
+		} else if runErr != nil {
+			_ = ps.Close()
+			c.selector.Report(naming.Feedback{
+				Endpoint:  ep,
+				Latency:   time.Since(start),
+				Err:       runErr,
+				Retryable: errors.IsRetryable(runErr),
+			})
+		}
+		return runErr
+	}
+
+	wrappedLogical := c.logicalChain.WrapStream(logicalInfo, logicalEntry)
+	return wrappedLogical(logicalCtx, lcs)
+}
+
+func buildClientCallInfo(stage pipeline.Stage, protoName string, env *message.Envelope, spec *contract.OperationSpec, ep *naming.Endpoint, attempt int) pipeline.CallInfo {
+	info := pipeline.CallInfo{
+		Stage:    stage,
+		Protocol: protoName,
+		Endpoint: ep,
+		Attempt:  attempt,
+	}
+	if ep != nil {
+		info.PeerAddr = ep.Address
+	}
+	if spec != nil && spec.Operation != nil {
+		info.Operation = spec.Operation
+		info.Service = spec.Operation.Service
+		info.Method = spec.Operation.Name
+		info.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
+	}
+	if env != nil {
+		if env.Service != "" {
+			info.Service = env.Service
+		}
+		if env.Method != "" {
+			info.Method = env.Method
+		}
+		if env.Pattern != 0 {
+			info.Pattern = env.Pattern
 		}
 	}
-	return &clientPipelineStream{
-		ctx:     ctx,
-		ps:      ps,
-		codec:   c.protocol.Codec(),
-		reg:     c.protocol.CodecRegistry(),
-		spec:    spec,
-		session: session,
-	}, nil
+	return info
 }
 
 func streamHeadFromPacket(env *message.Envelope, pkt *transport.Packet) transport.StreamHead {
@@ -470,19 +731,30 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 		Metadata: ep.Metadata,
 	}
 	framer := c.protocol.NewFramer()
+	var (
+		ps  transport.PacketStream
+		err error
+	)
 	if framer == nil {
-		return c.transport.OpenPacketStream(ctx, target, head)
+		ps, err = c.transport.OpenPacketStream(ctx, target, head)
+	} else {
+		var bs transport.ByteStream
+		bs, err = c.transport.OpenByteStream(ctx, target, head)
+		if err == nil {
+			reg := c.protocol.CodecRegistry()
+			ps = transport.Frame(bs, framer, reg.EffectiveMaxRecvSize(), reg.EffectiveMaxSendSize())
+		}
 	}
-	bs, err := c.transport.OpenByteStream(ctx, target, head)
 	if err != nil {
 		return nil, err
 	}
-	reg := c.protocol.CodecRegistry()
-	return transport.Frame(bs, framer, reg.EffectiveMaxRecvSize(), reg.EffectiveMaxSendSize()), nil
+	return c.packetFilters.WrapPacketStream(ps, c.protocol.Name(), ep.Address, ""), nil
 }
 
-type clientPipelineStream struct {
+type lazyClientStream struct {
+	mu      sync.RWMutex
 	ctx     context.Context
+	meta    message.Metadata
 	ps      transport.PacketStream
 	codec   codec.EnvelopeCodec
 	reg     *codec.Registry
@@ -490,33 +762,96 @@ type clientPipelineStream struct {
 	session message.SessionView
 }
 
-func (s *clientPipelineStream) Context() context.Context     { return s.ctx }
-func (s *clientPipelineStream) Meta() message.Metadata       { return s.ps.Head().Headers }
-func (s *clientPipelineStream) Session() message.SessionView { return s.session }
-func (s *clientPipelineStream) CloseSend() error             { return s.ps.CloseWrite() }
+func (s *lazyClientStream) attach(ctx context.Context, ps transport.PacketStream, cdc codec.EnvelopeCodec, reg *codec.Registry, spec *contract.OperationSpec, sess message.SessionView) {
+	s.mu.Lock()
+	if ctx != nil {
+		s.ctx = ctx
+	}
+	s.ps = ps
+	s.codec = cdc
+	s.reg = reg
+	s.spec = spec
+	s.session = sess
+	s.mu.Unlock()
+}
 
-func (s *clientPipelineStream) Send(msg *message.Envelope) error {
-	pkt, err := s.codec.EncodeRequest(s.ctx, msg, s.spec, s.reg)
+func (s *lazyClientStream) Context() context.Context {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ctx
+}
+
+func (s *lazyClientStream) Meta() message.Metadata {
+	s.mu.RLock()
+	ps := s.ps
+	meta := s.meta
+	s.mu.RUnlock()
+	if ps != nil {
+		return ps.Head().Headers
+	}
+	return meta
+}
+
+func (s *lazyClientStream) Session() message.SessionView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.session
+}
+
+func (s *lazyClientStream) CloseSend() error {
+	s.mu.RLock()
+	ps := s.ps
+	s.mu.RUnlock()
+	if ps == nil {
+		return errors.New(errors.CodeFailedPrecondition, "stream is not connected")
+	}
+	return ps.CloseWrite()
+}
+
+func (s *lazyClientStream) Send(msg *message.Envelope) error {
+	s.mu.RLock()
+	ctx := s.ctx
+	ps := s.ps
+	cdc := s.codec
+	reg := s.reg
+	spec := s.spec
+	s.mu.RUnlock()
+	if ps == nil {
+		return errors.New(errors.CodeFailedPrecondition, "stream is not connected")
+	}
+	pkt, err := cdc.EncodeRequest(ctx, msg, spec, reg)
 	if err != nil {
 		return err
 	}
-	return s.ps.WritePacket(s.ctx, pkt)
+	return ps.WritePacket(ctx, pkt)
 }
 
-func (s *clientPipelineStream) Recv() (*message.Envelope, error) {
-	pkt, err := s.ps.ReadPacket(s.ctx)
+func (s *lazyClientStream) Recv() (*message.Envelope, error) {
+	s.mu.RLock()
+	ctx := s.ctx
+	ps := s.ps
+	cdc := s.codec
+	reg := s.reg
+	spec := s.spec
+	sess := s.session
+	s.mu.RUnlock()
+	if ps == nil {
+		return nil, errors.New(errors.CodeFailedPrecondition, "stream is not connected")
+	}
+	pkt, err := ps.ReadPacket(ctx)
 	if err != nil {
 		if err == io.EOF {
 			return nil, io.EOF
 		}
 		return nil, err
 	}
-	env, err := s.codec.DecodeResponse(s.ctx, s.ps, pkt, s.spec, s.reg)
+	env, err := cdc.DecodeResponse(ctx, ps, pkt, spec, reg)
 	if err != nil {
 		return nil, err
 	}
 	if env != nil {
-		env.Session = s.session
+		env.Session = sess
 	}
 	return env, nil
 }
+

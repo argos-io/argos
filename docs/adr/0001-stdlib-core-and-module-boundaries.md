@@ -16,7 +16,7 @@
    - `plugin/std/` 将所有仅依赖 Go 标准库即可完成的传输、编解码、治理、安全与 Admin 插件聚合在同一零依赖模块中；
    - `testing/argostest/` 仅使用 Go 标准库（含 `testing/synctest`），不向使用者引入任何外部测试库污染。
 2. **仅在发生重第三方依赖边界时拆分独立子模块**：
-   - `plugin/proto/`（仅引入 `google.golang.org/protobuf`）、`plugin/config/yaml/`、`plugin/telemetry/otel/`、`plugin/transport/{ws,nats,kafka}/`、`plugin/security/jwt/`、`plugin/naming/{k8s,etcd}/`、`schema/`、`cmd/argos/`、`test/interop/`。
+   - `plugin/codec/proto/`（仅引入 `google.golang.org/protobuf`）、`plugin/config/yaml/`、`plugin/telemetry/otel/`、`plugin/transport/{ws,nats,kafka}/`、`plugin/security/jwt/`、`plugin/naming/{k8s,etcd}/`、`schema/`、`cmd/argos/`、`test/interop/`。
    - 根目录通过 Go `go.work` 统一编排本地开发与全仓 CI 检查。
 3. **`core/` 内部严格遵循 Level 0 → Level 5 单向无环导入 DAG**（详见 [架构文档](../architecture.md)）。
 
@@ -28,4 +28,4 @@
 ## 影响与约束
 
 - CI 必须通过检查保证 `core/go.mod`、`plugin/std/go.mod`、`testing/argostest/go.mod` 无外部 `require`。
-- 因为 `core/errors` 零外部依赖，Rich Error Details 采用 `Detail{Type string, Value []byte, Debug map[string]any}` 载体（由 `plugin/proto` 在需要时负责标准 Protobuf `Any` 解析填充）。
+- 因为 `core/errors` 零外部依赖，Rich Error Details 采用 `Detail{Type string, Value []byte, Debug map[string]any}` 载体（由 `plugin/codec/proto` 在需要时负责标准 Protobuf `Any` 解析填充）。

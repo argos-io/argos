@@ -168,3 +168,53 @@ func TestConfigPrecedenceZeroFileRedactionAndReload(t *testing.T) {
 		t.Fatalf("expected x-mutability in JSONSchema")
 	}
 }
+
+func TestConfigMapDecoderBracketPathsAndDynamicNestedReload(t *testing.T) {
+	t.Parallel()
+
+	dec := config.NewMapDecoder(map[string]any{
+		"qps":    250,
+		"burst":  50,
+		"window": "2s",
+		"nested": map[string]any{"mode": "strict"},
+	})
+	if dec.Int("qps", 0) != 250 || dec.Duration("window", 0) != 2*time.Second || dec.Sub("nested").String("mode", "") != "strict" {
+		t.Fatalf("unexpected MapDecoder values")
+	}
+
+	s := config.NewStore()
+	s.RegisterSchema(
+		config.FieldMeta{Path: "filters.server", Type: "array", Mutability: config.MutabilityDynamic},
+		config.FieldMeta{Path: "server.listen", Type: "string", Mutability: config.MutabilityStatic, Default: ":8080"},
+	)
+	if _, err := s.LoadFlags([]string{
+		"--set", "filters.server[0].name=rl",
+		"--set", "filters.server[0].config.qps=50",
+	}); err != nil {
+		t.Fatalf("LoadFlags bracket path failed: %v", err)
+	}
+	if v, ok := s.Get("filters.server.0.config.qps"); !ok || v != int64(50) {
+		t.Fatalf("expected normalized bracket path value 50, got %v (%v)", v, ok)
+	}
+
+	// Dynamic child paths under registered dynamic array/object should reload cleanly.
+	if err := s.Reload(t.Context(), func(draft *config.Store) error {
+		draft.SetOverride("filters.server[0].config.qps", 120)
+		return nil
+	}, nil); err != nil {
+		t.Fatalf("expected dynamic nested reload to succeed, got: %v", err)
+	}
+	if v, _ := s.Get("filters.server[0].config.qps"); v != 120 {
+		t.Fatalf("expected reloaded qps 120, got %v", v)
+	}
+
+	// Unregistered paths remain static and rejected on Reload.
+	err := s.Reload(t.Context(), func(draft *config.Store) error {
+		draft.SetOverride("unknown.section.key", "bad")
+		return nil
+	}, nil)
+	if errors.CodeOf(err) != errors.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition on unregistered path, got %v", err)
+	}
+}
+

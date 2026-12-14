@@ -76,15 +76,15 @@ flowchart TD
 | **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 与 `ARGOS_*` 环境变量覆盖、`Source` 溯源 | L0 |
 | **L1** | `core/telemetry` | 极简可观测钩子与 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
 | **L1** | `core/naming` | `Endpoint`、`Registry`、`Router`、`LoadBalancer`、`Selector` 接口 | L0 |
-| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`、`Frame()` 适配器、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
+| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`、`Frame()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
 | **L2** | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`EnvelopeCodec`、`Registry`（含大小上限保护） | L0 (`errors`, `message`, `contract`), L2 (`transport`) |
-| **L2** | `core/pipeline` | `Handler`、`Middleware`、`Stream`、`StreamHandler`、`StreamMiddleware`、`Interceptor` | L0 (`errors`, `message`) |
+| **L2** | `core/pipeline` | `Handler`、`Stream`、`Interceptor`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter`、`WithStreamContext` | L0 (`errors`, `message`, `contract`), L1 (`naming`) |
 | **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`envelope5`、`binmeta` | L0–L2 |
-| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke` 与注册 `Handle` 响应反向请求） | L0–L3 |
-| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定与 Graceful Drain | L0–L3, `core/peer` |
-| **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3, `core/peer` |
-| **L5** | `core/plugin` | `Kind`、`Ref`、`Descriptor`、`Factory`、`Catalog`、生命周期接口（`Starter`/`ReadyChecker`/`Reloader`/`Stopper`/`Inspector`） | L0–L4 |
-| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
+| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke`/单向通知与注册 `Handle` 响应反向请求） | L0–L3 |
+| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定、全路径 Filter 接管与 Graceful Drain | L0–L3, `core/peer` |
+| **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离（含 `OpenStream`/`DoStream`）、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3, `core/peer` |
+| **L5** | `core/plugin` | `Kind`（含 `KindFilter`）、`Ref`、`Descriptor`、`Factory`、`Catalog`、生命周期接口及 `FilterProvider`/`FilterFactory`/`PacketFilter*` | L0–L4 |
+| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动、Filter/PacketFilter 动态编排与热更、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
 
 > **关键设计约束**：`security.Identity` 严格通过 `context.Context` 传递，**不写入 `message.Envelope`**；连接级只读状态通过 `core/message.SessionView` 接口挂接，避免 L0 `message` 与 L0 `security`/L3 `protocol` 产生循环依赖。
 
@@ -465,6 +465,13 @@ type Interceptor interface {
 }
 ```
 
+在此之上，`core/pipeline` 提供统一的可配置 Filter 编排抽象（共享同一条 `Interceptor` 执行链，不设第二套并行链）：
+- `Stage`（`server` / `client.logical` / `client.attempt` / `peer.inbound` / `peer.outbound`）与 `Priority` 规范频段；
+- `CallInfo`（含 `Protocol`、`Operation`、`Session`、`Endpoint`、`Attempt` 等，通过 `context.Context` 注入与读取）及 `WithStreamContext`（自动将上游拦截器更新的 `ctx` 同步到 `Stream.Context()`）；
+- `Matcher`（支持 `services`/`methods`/`exclude_methods`/`protocols`/`patterns`/`side_effects` 匹配）、`FilterSpec`、`FilterChain`（原子快照热更 + 按操作维度缓存预组合链）与 `HookFilter`（`Before`/`After`/`OnStreamStart`/`OnRecv`/`OnSend`/`OnStreamEnd`）。
+
+对于需要在 `DecodeRequest` 之前拦截未解码原始报文（如原始 Body HMAC 验签、心跳控制帧审计或抓包）的场景，`core/transport` 另提供独立可选的 `PacketFilter` / `PacketFilterChain`（未配置时零开销）。
+
 ---
 
 ## 4. 全链路执行模型
@@ -561,7 +568,7 @@ argos/
 │   │   ├── naming/{static,dns}/
 │   │   ├── security/{mtls,apikey,rbac,redact}/
 │   │   └── admin/
-│   ├── proto/                      # [go.mod] 仅依赖 google.golang.org/protobuf (proto + protojson + Detail)
+│   ├── codec/proto/                # [go.mod] 仅依赖 google.golang.org/protobuf (proto + protojson + Detail + RPC Preset)
 │   ├── config/yaml/                # [go.mod] 唯一可选配置文件格式 YAML 解析器
 │   ├── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
 │   ├── transport/ws/               # [go.mod] WebSocket 传输（用于 Connect WS 等）

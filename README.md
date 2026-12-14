@@ -128,7 +128,7 @@ argos/
 - **M0（当前阶段 · 设计定稿）**：完整架构设计文档、`AGENTS.md` 与 ADR-0001 ~ ADR-0007 落盘与审校。
 - **M1（极简内核 + 测试闭环）**：升级工具链至 Go 1.27 latest；落地 0 外部依赖 `core/`、`testing/argostest/`（In-Memory + 一致性套件 + `testing/synctest` 确定性测试）、`plugin/std` 核心传输与标准库组件。
 - **M2（DSL/IR + 协议自由组装验证）**：落地 `schema/`、`cmd/argos`（`--json`）、原生自定义二进制 TCP、HTTP/REST+SSE、MCP（Stdio + Streamable HTTP）及内存 MQ 栈，验证同一服务多协议暴露与正交替换矩阵。
-- **M3（原生 gRPC/Connect + 治理与可观测）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/proto`（`proto` + `protojson`）、`plugin/telemetry/otel`、`plugin/std/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 官方双向黑盒互通。
+- **M3（原生 gRPC/Connect + 治理与可观测）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/codec/proto`（`proto` + `protojson` + RPC Preset）、`plugin/telemetry/otel`、`plugin/std/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 官方双向黑盒互通。
 - **M4（外部 MQ 插件 + 压测与生产硬化）**：落地 NATS / Kafka 等真实 MQ 插件、K8s/Etcd Naming、端到端性能压测与混沌验证。
 
 ---

@@ -56,6 +56,30 @@ func (f FuncInterceptor) WrapStream(next StreamHandler) StreamHandler {
 	return f.Stream(next)
 }
 
+// WithStreamContext returns a Stream whose Context() reports ctx while delegating all I/O to s.
+func WithStreamContext(s Stream, ctx context.Context) Stream {
+	if s == nil || ctx == nil || s.Context() == ctx {
+		return s
+	}
+	return &ctxStream{Stream: s, ctx: ctx}
+}
+
+type ctxStream struct {
+	Stream
+	ctx context.Context
+}
+
+func (c *ctxStream) Context() context.Context { return c.ctx }
+
+func wrapStreamContext(next StreamHandler) StreamHandler {
+	if next == nil {
+		return nil
+	}
+	return func(ctx context.Context, s Stream) error {
+		return next(ctx, WithStreamContext(s, ctx))
+	}
+}
+
 // Chain applies mws to h so that mws[0] runs outermost.
 func Chain(h Handler, mws ...Middleware) Handler {
 	for i := len(mws) - 1; i >= 0; i-- {
@@ -66,11 +90,15 @@ func Chain(h Handler, mws ...Middleware) Handler {
 	return h
 }
 
-// ChainStream applies mws to h so that mws[0] runs outermost.
+// ChainStream applies mws to h so that mws[0] runs outermost and synchronizes Stream.Context().
 func ChainStream(h StreamHandler, mws ...StreamMiddleware) StreamHandler {
+	if h == nil {
+		return nil
+	}
+	h = wrapStreamContext(h)
 	for i := len(mws) - 1; i >= 0; i-- {
 		if mws[i] != nil {
-			h = mws[i](h)
+			h = wrapStreamContext(mws[i](h))
 		}
 	}
 	return h
@@ -86,12 +114,17 @@ func ApplyUnary(h Handler, interceptors ...Interceptor) Handler {
 	return h
 }
 
-// ApplyStream applies interceptors to h so that interceptors[0] runs outermost.
+// ApplyStream applies interceptors to h so that interceptors[0] runs outermost and synchronizes Stream.Context().
 func ApplyStream(h StreamHandler, interceptors ...Interceptor) StreamHandler {
+	if h == nil {
+		return nil
+	}
+	h = wrapStreamContext(h)
 	for i := len(interceptors) - 1; i >= 0; i-- {
 		if interceptors[i] != nil {
-			h = interceptors[i].WrapStream(h)
+			h = wrapStreamContext(interceptors[i].WrapStream(h))
 		}
 	}
 	return h
 }
+

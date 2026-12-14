@@ -114,7 +114,7 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
   4. **Trailers-Only 与普通 Trailers**：
      - 处理错误发生在尚未写任何响应 Body 之前时，gRPC Server 必须支持 **Trailers-Only** 响应：直接在响应 Header 中写入 `Grpc-Status`、`Grpc-Message`（Percent-Encoded）、`Grpc-Status-Details-Bin` 而不写任何 Body；
      - 正常响应之后发送 Trailers 时，Server 通过 `http.TrailerPrefix`（`"Trailer:"` 预声明）写入并在结束前 Flush。
-  5. **无损 Error Details（`google.rpc.Status`）**：`plugin/std/codec/grpc` 内置零依赖的最小 Protobuf Wire 编解码器处理 `google.rpc.Status`（`code=1, message=2, details=3`）与 `errors.Detail{Type, Value}` 互转；引入 `plugin/proto` 后可进一步将标准 `google.rpc.*` Detail 自动解析填充到 `Detail.Debug`。
+  5. **无损 Error Details（`google.rpc.Status`）**：`plugin/std/codec/grpc` 内置零依赖的最小 Protobuf Wire 编解码器处理 `google.rpc.Status`（`code=1, message=2, details=3`）与 `errors.Detail{Type, Value}` 互转；引入 `plugin/codec/proto` 后可进一步将标准 `google.rpc.*` Detail 自动解析填充到 `Detail.Debug`。
 
 ### 3.5 栈 5：原生 Connect RPC（零引入 `connectrpc.com/connect`）
 
@@ -127,8 +127,8 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **Connect Streaming（HTTP/1.1 & HTTP/2）**：
   - `Content-Type` 为 `application/connect+proto` 或 `application/connect+json`；超时头 `Connect-Timeout-Ms`（非负整数毫秒，禁止 `+`/`-`/小数点；收到 `0` 时不执行 Handler 直接返回 `deadline_exceeded` + HTTP 504）；逐帧压缩头 `Connect-Content-Encoding`；
   - 复用 `envelope5` Framer：`bit0`（`0x01`）表示帧级压缩；`bit1`（`0x02`）表示 `EndStreamResponse`（流式响应固定返回 HTTP `200 OK`，并在末尾发送 1 帧携带 `error` 与尾部 `metadata` 的 `EndStreamResponse`）。
-- **JSON Fidelity（`protojson`）**：
-  - 对 Protobuf 服务，JSON 模式默认选用 `plugin/proto/serializer/protojson`（严格遵守 Proto3 JSON 规范：`camelCase` 字段名、`int64` 字符串化、`google.protobuf.Timestamp`/`Duration`/`Any`/`oneof` 规范格式），确保与官方 `connect-go` 客户端/服务端 100% 字节级语义互通。
+- **JSON Fidelity（`protojson`）与 RPC Preset**：
+  - 对 Protobuf 服务，JSON 模式默认选用 `plugin/codec/proto/protojson`（严格遵守 Proto3 JSON 规范：`camelCase` 字段名、`int64` 字符串化、`google.protobuf.Timestamp`/`Duration`/`Any`/`oneof` 规范格式），确保与官方 `connect-go` 客户端/服务端 100% 字节级语义互通；同时 `plugin/codec/proto` 提供一行式的 RPC Preset/Bundle 辅助函数，一键装配 gRPC/Connect + `proto`/`protojson`/`gzip` 栈，与 `protoc-gen-go` 生成的 `.pb.go` 无缝衔接。
 - **可选 WebSocket Streaming（`plugin/transport/ws`）**：
   - 针对浏览器环境或仅有 HTTP/1.1 基础设施的 ClientStream / BidiStream，协议子协议协商 `connectrpc.1+proto` / `connectrpc.1+json`，单连接承载单次 RPC，支持单字节帧前缀（`B` 业务帧、`M` 带内元数据、`E` `EndStreamResponse`）。
 

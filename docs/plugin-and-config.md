@@ -60,24 +60,36 @@ type ReadyChecker interface{ Ready(ctx context.Context) error }
 type Reloader interface{ Reload(ctx context.Context, cfg config.Decoder) error }
 type Stopper interface{ Stop(ctx context.Context) error }
 type Inspector interface{ Inspect() any }
+
+// Plugin 级 Filter / PacketFilter 编排扩展（全部实例归属隔离的 *app.App 容器）：
+type FilterProvider interface{ Filters() []pipeline.FilterSpec }
+type FilterFactory interface {
+	NewFilter(ctx context.Context, cfg config.Decoder) (pipeline.Interceptor, error)
+}
+type PacketFilterProvider interface{ PacketFilters() []transport.PacketFilterSpec }
+type PacketFilterFactory interface {
+	NewPacketFilter(ctx context.Context, cfg config.Decoder) (transport.PacketFilter, error)
+}
 ```
+
+> **生命周期 DAG ≠ 请求 Filter 顺序**：插件 `DependsOn` 仅控制初始化/停机拓扑序（例如 `telemetry` 先于 `recovery` 启动）；Filter 请求链默认按 `(Priority, Name)` 合并排序（例如 `recovery Priority=100` 包裹在 `telemetry Priority=200` 外层），或由配置 `filters.<stage>` 显式序列覆盖。
 
 ### 1.3 三种等价装配方式（混合解耦）
 
 1. **纯代码显式装配（Go Idiomatic）**：
    适合库嵌入、测试及强类型直觉构建，完全无需 `init()` 或配置文件：
    ```go
-   application, err := app.New(
-       app.WithService(orderSpec, orderHandler),
-       app.WithServerTransport(httpTransport),
-       app.WithProtocols(connectProto, grpcProto, mcpProto),
+   application := app.New(
+       app.WithServers(srv),
+       app.WithFilters(auditFilterSpec),
+       app.WithPacketFilters(hmacPacketFilterSpec),
        app.WithTelemetry(otelPlugin),
    )
    ```
 2. **命令行参数 / 可选 YAML 配置驱动装配**：
-   `app.FromConfig(ctx, cfgStore, app.WithCatalog(catalog), app.WithService(...))` 自动解析启用的插件列表与参数，按 `DependsOn` 构建完整实例图。
+   `app.FromConfig(cfgStore, app.WithCatalog(catalog), app.WithServers(srv))` 自动解析启用的插件列表以及 `filters.<stage>` / `filters.packet` 规则，按 `DependsOn` 构建完整实例图并自动桥接至 Server/Client/Peer 管道。
 3. **混合装配**：
-   通过执行参数或 YAML 控制治理阈值、端口、日志与 OTel 开关；通过 Go 代码注册强类型业务 Handler、自定义中间件或测试 Stub。
+   通过执行参数或 YAML 控制治理阈值、端口、日志、Filter 匹配规则与 OTel 开关；通过 Go 代码注册强类型业务 Handler、自定义中间件或测试 Stub。
 
 ---
 
@@ -89,7 +101,8 @@ type Inspector interface{ Inspect() any }
 
 1. 解析所有目标插件的 `DependsOn` 边，使用 Kahn 算法执行拓扑排序；若检测到环依赖或缺失依赖，启动立即失败并返回精确的依赖环路径与修复建议。
 2. 按拓扑正序逐个调用 `Factory` 实例化，然后按同顺序执行 `Starter.Start(ctx)`（确保 Config/Telemetry/Security 先于 Transport 和业务对外服务就绪）。
-3. 轮询全部实现 `ReadyChecker` 的插件，`Ready(ctx)` 全部通过后将 `/readyz` 置为 `200 OK`。
+3. 收集并编排 `FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` 与 `KindInterceptor`/`KindFilter` 实例，按 Stage 原子绑定到所有 `Server`、`Client` 与 `Peer`。
+4. 轮询全部实现 `ReadyChecker` 的插件，`Ready(ctx)` 全部通过后将 `/readyz` 置为 `200 OK`。
 
 ### 2.2 优雅停机状态机（Reverse-Order Graceful Shutdown）
 
@@ -100,7 +113,7 @@ flowchart TD
     S2 --> S3["PreDrainWait (等待上游客户端感知摘流窗口)"]
     S3 --> S4["StopAccept (ServerTransport 停止接收新流 / MQ 停止拉取新消息)"]
     S4 --> S5["DrainInFlight (等待所有在途 Unary / Stream / Delivery 完成)"]
-    S5 -->|"全部完成 或 DrainTimeout 到期"| S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop)"]
+    S5 -->|"全部完成 或 DrainTimeout 到期"| S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop 含工厂创建的 Filter)"]
     S6 --> S7["FlushTelemetry (强制 Flush OTel Traces/Metrics/Logs)"]
     S7 --> S8["Stopped (释放全部资源并返回)"]
 ```
@@ -117,7 +130,7 @@ flowchart TD
 2. **单一可选配置文件格式**：全仓仅约定 **YAML**（`.yaml` / `.yml`）作为唯一可选配置文件格式，解析器隔离在独立模块 `plugin/config/yaml/` 中。`core/config` 保持 **100% 标准库零第三方依赖**，仅负责树状路径索引、类型转换、Flag/Env 解析、Schema 校验与来源追踪。
 3. **无与伦比的参数覆盖灵活性**：所有配置项均通过带 Tag 的强类型 Go Struct 定义，同时自动支持：
    - 常用顶层 CLI 快捷参数（如 `--listen`、`--log-level`、`--otel-endpoint`、`--config`）；
-   - 通用点路径覆盖参数 **`--set key.path=value`**（可重复指定，支持数组、嵌套映射与布尔/时长解析，直接替代整份配置文件）；
+   - 通用点路径覆盖参数 **`--set key.path=value`**（可重复指定，支持 `filters.server[0].config.qps=100` 等数组索引路径、嵌套映射与布尔/时长解析，直接替代整份配置文件）；
    - 统一前缀环境变量 **`ARGOS_<PATH>`**（`.` 与 `-` 转为 `_` 并大写，如 `ARGOS_SERVER_LISTEN=:9090`）。
 
 ### 3.2 严格覆盖优先级与来源溯源
@@ -136,5 +149,6 @@ $$\text{Code Defaults} < \text{Optional YAML File (\texttt{--config})} < \text{E
 
 | 变更分类 | 典型配置项 | 热更新触发时的行为 |
 | :--- | :--- | :--- |
-| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表 | `config.Store` 计算配置 Diff，仅向路径匹配且实现 `plugin.Reloader` 的插件投递新配置视图；新配置先校验后原子切换，失败自动回滚不中断在线流量 |
+| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表、`filters.*` / `filters.packet` 编排规则 | `config.Store` 计算配置 Diff，向匹配路径且实现 `plugin.Reloader` 的插件投递新配置并原子重组 `FilterChain` / `PacketFilterChain`；**未变更的 Filter 规则自动复用原实例以保留限流桶/熔断窗口**，变更且不可复用者先原子切换再停机销毁旧实例 |
 | **`static`（仅启动期生效）** | 监听端口/网络协议类型、启用/卸载的底层传输插件拓扑、mTLS 根运行模式 | 检测到 `static` 字段变更时，**拒绝静默生效**，在审计日志与 `/introspect/config`（或 reload 返回错误）中明确提示需重启或重建实例，确保运行时一致性 |
+

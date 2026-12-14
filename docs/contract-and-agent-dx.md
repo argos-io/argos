@@ -41,6 +41,16 @@ flowchart LR
 | `validate`（长度、正则、枚举、数值范围） | 生成**零反射**强类型 `Validator` 在入口直接拦截非法参数 | 同步导出为 JSON Schema 的 `minLength` / `pattern` / `enum` / `minimum` 约束 |
 | `tool.exposed` / `tool.hidden` / `tool.name` | 无影响 | 控制是否投影为 Agent Tool 及别名覆盖 |
 
+### 1.2 代码生成双模式与 Protobuf 生态衔接
+
+为同时兼顾 Protobuf Wire 级互通与零第三方依赖的轻量场景，代码生成分为两种明确模式：
+
+1. **Protobuf 生态模式（gRPC / Connect / 标准 Proto3 推荐）**：
+   - 消息结构体由标准 `protoc-gen-go` 生成 `.pb.go`（实现 `google.golang.org/protobuf/proto.Message`，完整保留 `oneof`、Unknown Fields 与 Well-Known Types 语义）；
+   - `argos gen`（规划支持 `--external-types` / `protoc-gen-argos`）围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`、`Validator`、Canonical IR 与 `tools.manifest.json`，与 `plugin/codec/proto` 无缝衔接。
+2. **零依赖轻量模式（JSON Schema / 纯 HTTP-JSON / MCP / 自定义二进制）**：
+   - 无需安装 `protoc` 时，`argos gen` 直接从 `.proto` 或 JSON Schema 生成零第三方依赖的纯 Go 结构体，并配套生成 Stub、`ParamBinder`、`Validator` 与 `tools.manifest.json`。
+
 ---
 
 ## 2. 契约双向投影与 MCP 暴露默认规则
