@@ -95,17 +95,49 @@ argos/
 ├── core/                           # [go.mod] 0 第三方依赖（仅 Go 标准库）
 ├── plugin/
 │   ├── std/                        # [go.mod] 0 第三方依赖（标准库传输/协议/治理/安全/Admin）
-│   ├── proto/                      # [go.mod] 仅依赖 google.golang.org/protobuf (含 protojson)
+│   ├── codec/proto/                # [go.mod] 仅依赖 google.golang.org/protobuf (含 protojson)
 │   ├── config/yaml/                # [go.mod] 唯一可选配置文件格式 YAML 解析器
 │   ├── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
 │   ├── transport/{ws,nats,kafka}/  # [go.mod] 按重依赖隔离的外部传输插件
-│   ├── security/jwt/               # [go.mod] JWT/JWKS 鉴权插件
-│   └── naming/{k8s,etcd}/          # [go.mod] 服务注册与发现插件
+│   ├── security/jwt/               # [go.mod] JWT/JWKS 鉴权与 RFC 8693 委托插件
+│   └── naming/{k8s,etcd}/          # [go.mod] 0 外部依赖 Kubernetes EndpointSlice / Etcd v3 发现
 ├── schema/                         # [go.mod] Canonical IR 解析与双端代码/Schema 生成器
-├── cmd/argos/                      # [go.mod] 确定性 CLI（支持 --json）
+├── cmd/argos/                      # [go.mod] 确定性 CLI（全命令支持 --json）
 ├── testing/argostest/              # [go.mod] 0 第三方依赖（In-Memory、一致性套件、Replay、Fault）
-├── test/interop/                   # [go.mod] 唯一允许引入官方 grpc/connect 做黑盒互通测试的模块
-└── examples/                       # [go.mod] 一服务多协议同暴露 & 参考栈示例
+├── test/
+│   ├── bench/                      # [go.mod] 核心微基准与 testing/synctest 混沌回归套件
+│   └── interop/                    # [go.mod] 唯一允许引入官方 grpc/connect 做黑盒互通测试的模块
+├── examples/                       # [go.mod] multiprotocol 单端口多协议 & binary_and_mq 参考栈示例
+└── .github/workflows/ci.yml        # GitHub Actions CI（门禁 + vet + race + 独立模块测试 + 基准）
+```
+
+---
+
+## Quick Start（快速开始）
+
+要求：**Go 1.27+**（见 [go.work](go.work) 中 `toolchain go1.27.5`）。
+
+```bash
+# 1. 运行架构与依赖门禁自检
+go run ./cmd/argos doctor --json
+
+# 2. 运行 Stack 1 (TCP Binary 多路复用) + Stack 6 (CloudEvents MemBus Delivery) 示例
+go run ./examples/binary_and_mq
+
+# 3. 启动单端口多协议示例（Connect + 原生 gRPC h2c + HTTP/REST + MCP + Admin）
+go run ./examples/multiprotocol --listen=127.0.0.1:8080 --admin-listen=127.0.0.1:9090
+
+# 4. 运行全工作区竞态测试（17 个模块）
+go test -race -timeout=180s -count=1 \
+  ./cmd/argos/... ./core/... ./examples/... \
+  ./plugin/codec/proto/... ./plugin/config/yaml/... \
+  ./plugin/naming/etcd/... ./plugin/naming/k8s/... \
+  ./plugin/security/jwt/... ./plugin/std/... ./plugin/telemetry/otel/... \
+  ./plugin/transport/kafka/... ./plugin/transport/nats/... ./plugin/transport/ws/... \
+  ./schema/... ./test/bench/... ./test/interop/... ./testing/argostest/...
+
+# 5. 运行性能基准测试
+go test -run=^$ -bench=. -benchmem -benchtime=200ms ./test/bench/...
 ```
 
 ---
@@ -125,11 +157,11 @@ argos/
 
 ## 演进路线图（Milestones）
 
-- **M0（当前阶段 · 设计定稿）**：完整架构设计文档、`AGENTS.md` 与 ADR-0001 ~ ADR-0007 落盘与审校。
-- **M1（极简内核 + 测试闭环）**：升级工具链至 Go 1.27 latest；落地 0 外部依赖 `core/`、`testing/argostest/`（In-Memory + 一致性套件 + `testing/synctest` 确定性测试）、`plugin/std` 核心传输与标准库组件。
-- **M2（DSL/IR + 协议自由组装验证）**：落地 `schema/`、`cmd/argos`（`--json`）、原生自定义二进制 TCP、HTTP/REST+SSE、MCP（Stdio + Streamable HTTP）及内存 MQ 栈，验证同一服务多协议暴露与正交替换矩阵。
-- **M3（原生 gRPC/Connect + 治理与可观测）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/codec/proto`（`proto` + `protojson` + RPC Preset）、`plugin/telemetry/otel`、`plugin/std/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 官方双向黑盒互通。
-- **M4（外部 MQ 插件 + 压测与生产硬化）**：落地 NATS / Kafka 等真实 MQ 插件、K8s/Etcd Naming、端到端性能压测与混沌验证。
+- **M0（已完成）**：完整架构设计文档、`AGENTS.md` 与 ADR-0001 ~ ADR-0008（含可配置 `Filter` / `PacketFilter` 机制）落盘与审校。
+- **M1（已完成）**：升级工具链至 Go 1.27；落地 0 外部依赖 `core/`、`testing/argostest/`（In-Memory + 一致性套件 + `testing/synctest` 确定性测试）、`plugin/std` 核心传输与标准库组件。
+- **M2（已完成）**：落地 `schema/`、`cmd/argos`（`--json`）、原生自定义二进制 TCP、HTTP/REST+SSE、MCP（Stdio + Streamable HTTP）及内存 MQ 栈，验证同一服务多协议暴露与正交替换矩阵。
+- **M3（已完成）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/codec/proto`（`proto` + `protojson` + RPC Preset）、`plugin/telemetry/otel`、`plugin/std/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 四向官方黑盒互通。
+- **M4（已完成）**：落地 NATS / Kafka / WebSocket（含 RFC 008 Connect WebSocket 与官方对端互通）、零外部依赖 K8s/Etcd Naming、JWT/JWKS 安全插件、端到端性能基准与混沌验证，以及 [examples/](examples/) 和 GitHub Actions CI。
 
 ---
 

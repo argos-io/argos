@@ -5,6 +5,7 @@ toolchain go1.27.5
 use (
 	./cmd/argos
 	./core
+	./examples
 	./plugin/codec/proto
 	./plugin/config/yaml
 	./plugin/naming/etcd

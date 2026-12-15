@@ -1,0 +1,82 @@
+name: Argos CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  verify:
+    name: Gates, Vet, Race Tests & Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go from go.work
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache: true
+
+      - name: Architecture & Dependency Gates (argos doctor)
+        run: go run ./cmd/argos doctor --json
+
+      - name: Workspace go vet (all 17 modules)
+        run: |
+          go vet \
+            ./cmd/argos/... \
+            ./core/... \
+            ./examples/... \
+            ./plugin/codec/proto/... \
+            ./plugin/config/yaml/... \
+            ./plugin/naming/etcd/... \
+            ./plugin/naming/k8s/... \
+            ./plugin/security/jwt/... \
+            ./plugin/std/... \
+            ./plugin/telemetry/otel/... \
+            ./plugin/transport/kafka/... \
+            ./plugin/transport/nats/... \
+            ./plugin/transport/ws/... \
+            ./schema/... \
+            ./test/bench/... \
+            ./test/interop/... \
+            ./testing/argostest/...
+
+      - name: Workspace go test -race (all 17 modules)
+        run: |
+          go test -race -timeout=180s -count=1 \
+            ./cmd/argos/... \
+            ./core/... \
+            ./examples/... \
+            ./plugin/codec/proto/... \
+            ./plugin/config/yaml/... \
+            ./plugin/naming/etcd/... \
+            ./plugin/naming/k8s/... \
+            ./plugin/security/jwt/... \
+            ./plugin/std/... \
+            ./plugin/telemetry/otel/... \
+            ./plugin/transport/kafka/... \
+            ./plugin/transport/nats/... \
+            ./plugin/transport/ws/... \
+            ./schema/... \
+            ./test/bench/... \
+            ./test/interop/... \
+            ./testing/argostest/...
+
+      - name: Standalone module isolation tests (GOWORK=off)
+        run: |
+          for d in \
+            cmd/argos core examples \
+            plugin/codec/proto plugin/config/yaml plugin/naming/etcd plugin/naming/k8s \
+            plugin/security/jwt plugin/std plugin/telemetry/otel \
+            plugin/transport/kafka plugin/transport/nats plugin/transport/ws \
+            schema test/bench test/interop testing/argostest; do
+            echo "=== standalone $d ==="
+            GOWORK=off go test -C "$d" -race -count=1 ./... || exit 1
+          done
+
+      - name: Benchmark smoke verification
+        run: go test -run=^$ -bench=. -benchmem -benchtime=100ms ./test/bench/...
