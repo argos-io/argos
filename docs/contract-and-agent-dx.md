@@ -47,7 +47,7 @@ flowchart LR
 
 1. **Protobuf 生态模式（gRPC / Connect / 标准 Proto3 推荐）**：
    - 消息结构体由标准 `protoc-gen-go` 生成 `.pb.go`（实现 `google.golang.org/protobuf/proto.Message`，完整保留 `oneof`、Unknown Fields 与 Well-Known Types 语义）；
-   - `argos gen`（规划支持 `--external-types` / `protoc-gen-argos`）围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`、`Validator`、Canonical IR 与 `tools.manifest.json`，与 `plugin/codec/proto` 无缝衔接。
+   - `argos gen`（通过 `--external-types` 参数）围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`、`Validator`、Canonical IR 与 `tools.manifest.json`，与 `plugin/codec/proto` 无缝衔接。
 2. **零依赖轻量模式（JSON Schema / 纯 HTTP-JSON / MCP / 自定义二进制）**：
    - 无需安装 `protoc` 时，`argos gen` 直接从 `.proto` 或 JSON Schema 生成零第三方依赖的纯 Go 结构体，并配套生成 Stub、`ParamBinder`、`Validator` 与 `tools.manifest.json`。
 

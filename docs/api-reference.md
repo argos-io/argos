@@ -1,0 +1,119 @@
+# Argos 核心接口与全模块插件速查手册
+
+本文档索引当前仓库真实导出的 `core/` 内核接口（Level 0 → Level 5）、`plugin/` 根模块与嵌套扩展子模块、以及 `testing/argostest` 测试基础设施，供人类开发与 AI Coding Agent 快速检索准确导入路径与函数签名。
+
+> 依赖检查：所有运行时路径已统一为 `github.com/argos-io/argos/plugin/...`（`plugin/go.mod` 保持 0 第三方依赖）。
+
+---
+
+## 1. Core 内核接口（`github.com/argos-io/argos/core/*`，0 第三方依赖）
+
+### Level 0（纯抽象与值对象）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
+| :--- | :--- | :--- |
+| `core/errors` | `Code`、`Domain`、`Detail`、`Error` | `CodeOK` ~ `CodeUnauthenticated`（16 个规范码对齐 gRPC/Connect）、`DomainFramework`、`DomainProtocol`、`DomainBusiness`、`New`、`Newf`、`Wrap`、`From`、`CodeOf`、`IsRetryable`、`ParseCode` |
+| `core/message` | `Pattern`、`Metadata`、`SessionView`、`Delivery`、`NackOptions`、`Envelope` | `PatternUnary` / `PatternOneWay` / `PatternServerStream` / `PatternClientStream` / `PatternBidiStream`、`EnsureMetadata` |
+| `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry` |
+| `core/security` | `PrincipalType`、`Identity`、`Action`、`Authenticator`、`Authorizer`、`Redactor` | `PrincipalAnonymous` / `PrincipalHuman` / `PrincipalService` / `PrincipalAgent`、`WithIdentity`、`IdentityFromContext` |
+
+### Level 1（配置、可观测与命名抽象）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
+| :--- | :--- | :--- |
+| `core/config` | `SourceKind`、`Mutability`、`FieldMeta`、`Entry`、`Decoder`、`Parser`、`Store` | `SourceDefault` / `SourceFile` / `SourceEnv` / `SourceFlag` / `SourceOverride`、`MutabilityStatic` / `MutabilityDynamic`、`NewStore` |
+| `core/telemetry` | `SpanKind`、`Attr`、`SpanContext`、`Span`、`Tracer`、`Meter`、`Propagator`、`Provider` | `WithSpanContext`、`SpanContextFromContext`、`WrapSlogHandler`、`NoopProvider` |
+| `core/naming` | `Endpoint`、`Event`、`Feedback`、`Registry`、`Router`、`LoadBalancer`、`Selector` | `Selector.Pick` / `Selector.Feedback` |
+
+### Level 2（传输、编解码与对称管道）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
+| :--- | :--- | :--- |
+| `core/transport` | `StreamHead`、`Packet`、`ByteStream`、`PacketStream`、`Framer`、`Target`、`ServerTransport`、`ClientTransport`、`PacketDirection`、`PacketInfo`、`PacketHandler`、`PacketFilter`、`FuncPacketFilter`、`PacketMatcher`、`PacketFilterSpec`、`PacketFilterChain` | `DefaultMaxRecvMsgSize` / `DefaultMaxSendMsgSize`、`WithStreamHead`、`StreamHeadFromContext`、`Frame`、`PeekByteStream`、`PacketDirectionInbound`/`Outbound`、`SortPacketFilterSpecs`、`NewPacketFilterChain` |
+| `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`Registry`、`EnvelopeCodec`、`IdentityCompressor`、`RawSerializer`<br>可选流扩展：`StreamHeadResolver`、`StreamFinalizer`、`StreamEOFHandler`、`StreamHeadPreparer` | `NewRegistry` |
+| `core/pipeline` | `Handler`、`Middleware`、`Stream`、`StreamHandler`、`StreamMiddleware`、`Interceptor`、`FuncInterceptor`<br>编排扩展：`Stage`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter` | `StageServer`、`StageClientLogical`、`StageClientAttempt`、`StagePeerInbound`、`StagePeerOutbound`、`PriorityRecovery`..`PriorityRedact`、`WithStreamContext`、`WithCallInfo`、`CallInfoFromContext`、`Chain`、`ChainStream`、`NewFilterChain` |
+
+### Level 3（协议组装原语）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
+| :--- | :--- | :--- |
+| `core/protocol` | `Handshaker`、`ControlHandler`、`Protocol`、`HeadFramerProvider`、`Stack`、`Negotiator`、`Correlator[K]`、`SimpleSession` | `NewNegotiator`、`NewCorrelator` |
+| `core/protocol/envelope5` | `Framer` | `FlagCompressed (0x01)`、`FlagEndStream (0x02)`、`FlagGRPCWebTrailer (0x80)` |
+| `core/protocol/binmeta` | `-bin` Base64 头工具 | `IsBinaryKey`、`EncodeBinaryHeader`、`DecodeBinaryHeader` |
+
+### Level 4（运行期端点）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数 |
+| :--- | :--- | :--- |
+| `core/server` | `Option`、`Server` | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithLogger`、`WithTelemetry` |
+| `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
+| `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithClassifier` |
+
+### Level 5（静态插件与容器）
+
+| 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
+| :--- | :--- | :--- |
+| `core/plugin` | `Kind`、`Ref`、`Instance`、`Resolver`、`Factory`、`Descriptor`、`Catalog`<br>生命周期/扩展：`Starter`、`ReadyChecker`、`Reloader`、`Stopper`、`Inspector`、`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` | `KindTransport`/`Framer`/`Codec`/`Serializer`/`Compressor`/`Interceptor`/`Filter`/`Registry`/`Router`/`LoadBalancer`/`ConfigSource`/`Telemetry`/`Security`/`Admin`、`NewCatalog`、`TopoSort` |
+| `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`、`WithEnabledPlugins`、`WithPluginInstance`、`WithServers`、`WithClient`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
+
+---
+
+## 2. 内置零依赖插件（根模块 `github.com/argos-io/argos/plugin`）
+
+> 根模块 `plugin/go.mod` 仅依赖 `core` 与 `testing/argostest`，**0 第三方依赖**。
+
+| 能力域 | Import 路径 | 核心导出 |
+| :--- | :--- | :--- |
+| **Transport** | `plugin/transport/http` | `Listen`、`NewClientTransport`、`WithProtocols(http1, http2, h2c)`、`WithTLS`、`WithClientTLS`、`WithForceH2C` |
+| | `plugin/transport/tcp` | `Listen(network, addr)`、`NewClientTransport(defaultNetwork)`（支持 TCP 与 UDS） |
+| | `plugin/transport/stdio` | `NewServer(r, w)`、`NewClient(r, w)` |
+| **Codec** | `plugin/codec/grpc` | `NewProtocol(opts...)`（原生支持 gRPC + gRPC-Web；`WithRegistry`、`WithWebMode`、`WithCodecName`、`WithCompressor`、`WithForceH2C`） |
+| | `plugin/codec/connect` | `NewProtocol(opts...)`（Connect Unary POST/GET + Connect Streaming） |
+| | `plugin/codec/httpjson` | `NewProtocol(opts...)`（HTTP/REST `ParamBinder` + `WithClientSSE()`） |
+| | `plugin/codec/mcp` | `NewStdioProtocol`、`NewStreamableHTTPProtocol`、`BindServer`、`WithServerInfo`、`WithToolLookup` |
+| | `plugin/codec/binary` | `NewProtocol(opts...)`、`WithMuxClient`、`NewMuxClientTransport` |
+| | `plugin/codec/cloudevents` | `NewProtocol(source, reg)`、`NewRequestReplyClient` |
+| | `plugin/codec/json` / `gzip` | `jsoncodec.Serializer{}` / `gzipcodec.Compressor{}`（含 `MaxDecompressedSize` 防护） |
+| **Framer** | `plugin/framer/{lengthprefixed,ndjson,sse,wholebody}` | 各协议帧切分器（统一强制执行 `MaxRecvMsgSize` / `MaxSendMsgSize`） |
+| **Governance** | `plugin/governance/recovery` | `New(logger)` |
+| | `plugin/governance/timeout` | `ClientInterceptor(defaultTimeout)`、`ServerInterceptor(defaultTimeout, maxTimeout)` |
+| | `plugin/governance/retry` | `ClientInterceptor(Policy{...})` |
+| | `plugin/governance/hedging` | `ClientInterceptor(Policy{...})` |
+| | `plugin/governance/breaker` | `New(Policy{...})`、`Descriptor()`、`(*Breaker).Interceptor()`、`(*Breaker).StateOf` |
+| | `plugin/governance/ratelimit` | `New(Policy{...})`、`Descriptor()`、`(*Limiter).UpdatePolicy`、`(*Limiter).Reload` |
+| | `plugin/governance/errmap` | `Is`、`As[T]`、`Func`、`New(rules...)`、`(*Mapper).WithFallback`、`Map`、`Interceptor`、`Filters` |
+| **Naming** | `plugin/naming/static` | `NewRegistry`、`RoundRobin{}`、`NewP2CEWMA()`、`NewMetadataRouter(rules...)`、`NewConsistentHash(metaKey, replicas)` |
+| | `plugin/naming/dns` | `NewRegistry(opts...)` |
+| **Security** | `plugin/security/apikey` | `NewAuthenticator(opts...)`、`ServerInterceptor(auth)` |
+| | `plugin/security/mtls` | `NewReloader(cert, cas)` |
+| | `plugin/security/rbac` | `NewAuthorizer(opts...)`、`WithRules`、`WithAgentApprovalHook`、`ServerInterceptor` |
+| | `plugin/security/redact` | `Mask`、`NewRedactor(extraFields...)` |
+| **Admin** | `plugin/admin` | `NewServer(Options{ListenAddr, App, GovernanceProviders, EnablePprof})` |
+
+---
+
+## 3. 按依赖隔离的嵌套扩展子模块
+
+| 模块目录 & Import 前缀 | 外部依赖约束 | 核心导出 |
+| :--- | :--- | :--- |
+| `plugin/codec/proto` | 仅 `google.golang.org/protobuf` | `Serializer{}`、`JSONSerializer{}`、`NewRegistry()`、`NewGRPCProtocol`、`NewGRPCWebProtocol`、`NewConnectProtocol`、Detail/Any 编解码助手 |
+| `plugin/config/yaml` | 仅 `gopkg.in/yaml.v3` | `Parser{}`（`config.Parser`）、`ReloadFile(ctx, target, path)` |
+| `plugin/telemetry/otel` | OpenTelemetry SDK (`v1.48.0`) | `NewProvider(Options{...})`、`ServerInterceptor(tp, redactor)`、`ClientInterceptor(tp, redactor)` |
+| `plugin/transport/ws` | `github.com/coder/websocket` | `Listen`、`NewClientTransport`、`Descriptor()`、`NewConnectProtocol`（RFC 008 `connectrpc.1+proto`/`+json`） |
+| `plugin/transport/nats` | `nats.go`（测试用 `nats-server/v2`） | `NewServerTransport`、`NewClientTransport`、`Descriptor()`（Core NATS + JetStream `Delivery`） |
+| `plugin/transport/kafka` | `franz-go`（测试用 `kfake`） | `NewServerTransport`、`NewClientTransport`、`Descriptor()`（Consumer Group `CommitRecords` `Delivery`） |
+| `plugin/naming/k8s` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`NewInCluster(opts...)`、`Descriptor()`（K8s `EndpointSlice` List + Watch） |
+| `plugin/naming/etcd` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`Descriptor()`（etcd v3 HTTP/JSON KV/Lease/Watch） |
+| `plugin/security/jwt` | 仅 `github.com/golang-jwt/jwt/v5` | `NewAuthenticator`、`NewFromConfig`、`ServerInterceptor`、`Descriptor()`、`(*Authenticator).RefreshJWKS`、`(*Authenticator).Filters` |
+
+---
+
+## 4. 测试基础设施（`github.com/argos-io/argos/testing/argostest`，0 第三方依赖）
+
+| 能力类别 | 核心导出 | 用途说明 |
+| :--- | :--- | :--- |
+| 内存传输 | `NewMemPipeTransport(WithPipeLatency(d))` | 纯内存双向 `ByteStream`，兼容 `t.Parallel()` 与 `testing/synctest` |
+| 内存 Broker | `NewMemBusBroker()` | 支持 Pub/Sub、Consumer Group、`Ack`/`Nack(Requeue,DelayMS)`/`Extend`/`DeadLetter` 与 `WaitSubscriber` |
+| 故障注入 | `NewFaultInterceptor(rules ...FaultRule)` | 按 Service/Method 注入固定延迟、可重试错误或 `FailFirst` 次数故障 |
+| 录制回放 | `NewRecordInterceptor(out, redactor, sensitiveByMethod)`、`LoadRecordings(r)`、`ReplayHandler(entries)` | 自动执行 PII 脱敏的 NDJSON 流量录制与离线确定性回放 |
+| 一致性套件 | `VerifyByteTransport`、`VerifyPacketTransport`、`VerifyFramer`、`VerifyCodec` | 任何传输/帧/协议插件的自动化验收测试矩阵 |

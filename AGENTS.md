@@ -77,8 +77,12 @@
 
 ---
 
-## 5. 架构文档导航
+## 5. 架构与开发文档导航
 
+- 文档导航中心：[docs/README.md](docs/README.md)
+- 开发者实战手册（单端口多协议 / DDD / Filter / 扩展 / 避坑）：[docs/developer-guide.md](docs/developer-guide.md)
+- 核心接口与全模块速查：[docs/api-reference.md](docs/api-reference.md)
+- AI Agent 上下文与协作手册：[docs/agent-context.md](docs/agent-context.md)
 - 总体架构与核心接口：[docs/architecture.md](docs/architecture.md)
 - 协议组装、原生 gRPC/Connect/MCP/MQ 蓝图：[docs/protocol-composition.md](docs/protocol-composition.md)
 - 静态插件、DAG 生命周期与零配置体系：[docs/plugin-and-config.md](docs/plugin-and-config.md)

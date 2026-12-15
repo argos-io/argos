@@ -554,22 +554,25 @@ flowchart LR
 
 ## 5. 按依赖边界划分的多模块 Monorepo 结构
 
-为避免“每个小插件一个 `go.mod` 导致的版本维护爆炸”，采用 **高内聚、按依赖边界分仓** 的模块规划（统一受根目录 `go.work` 管理）：
+为避免“每个小插件一个 `go.mod` 导致的版本维护爆炸”，采用 **高内聚、按依赖边界分仓** 的模块组织（统一受根目录 `go.work` 管理）：
 
 ```text
 argos/
-├── go.work                         # Go 1.27+ 本地工作区
-├── go.mod                          # 可选根元模块或文档锚点
-├── AGENTS.md
-├── README.md
-├── docs/
+├── go.work                         # Go 1.27+ 本地工作区（17 个模块）
+├── AGENTS.md                       # 面向人类开发者与 Coding Agent 的工程约束
+├── README.md                       # 产品化首页 + 技术架构概览
+├── docs/                           # 文档中心、开发手册、API 速查、Agent 上下文与 ADR
+│   ├── README.md
+│   ├── developer-guide.md
+│   ├── api-reference.md
+│   ├── agent-context.md
 │   ├── architecture.md
 │   ├── protocol-composition.md
 │   ├── plugin-and-config.md
 │   ├── contract-and-agent-dx.md
 │   ├── governance-observability-security.md
 │   ├── testing-and-acceptance.md
-│   └── adr/                        # ADR-0001 ~ ADR-0007
+│   └── adr/                        # ADR-0001 ~ ADR-0008
 ├── core/                           # [go.mod] 0 第三方依赖（仅标准库）
 │   ├── errors/
 │   ├── message/
@@ -578,34 +581,30 @@ argos/
 │   ├── config/
 │   ├── telemetry/
 │   ├── naming/
-│   ├── transport/
+│   ├── transport/                  # ByteStream, PacketStream, Framer, PacketFilter
 │   ├── codec/
-│   ├── pipeline/
+│   ├── pipeline/                   # Interceptor, FilterSpec, FilterChain, HookFilter
 │   ├── protocol/                   # Negotiator, Correlator, Session, envelope5, binmeta
 │   ├── peer/
 │   ├── server/
 │   ├── client/
 │   ├── plugin/
 │   └── app/
-├── plugin/
-│   ├── std/                        # [go.mod] 0 第三方依赖（仅标准库）
-│   │   ├── transport/{tcp,tls,uds,stdio,http}/
-│   │   ├── codec/{json,gzip,httpjson,sse,binary,mcp,cloudevents,grpc,connect}/
-│   │   ├── governance/{recovery,timeout,retry,breaker,ratelimit,hedging}/
-│   │   ├── naming/{static,dns}/
-│   │   ├── security/{mtls,apikey,rbac,redact}/
-│   │   └── admin/
-│   ├── codec/proto/                # [go.mod] 仅依赖 google.golang.org/protobuf (proto + protojson + Detail + RPC Preset)
+├── plugin/                         # [go.mod] 0 第三方依赖根模块 + 嵌套重依赖子 go.mod
+│   ├── transport/{tcp,stdio,http}/ # 内置零依赖传输（嵌套子模块：ws, nats, kafka）
+│   ├── codec/{json,gzip,httpjson,binary,mcp,cloudevents,grpc,connect}/ #（嵌套子模块：proto）
+│   ├── framer/{lengthprefixed,ndjson,sse,wholebody}/
+│   ├── governance/{recovery,timeout,retry,breaker,ratelimit,hedging,errmap}/
+│   ├── naming/{static,dns}/       #（嵌套子模块：k8s, etcd，均 0 外部依赖）
+│   ├── security/{mtls,apikey,rbac,redact}/ #（嵌套子模块：jwt）
+│   ├── admin/                      # /healthz, /readyz, /debug/pprof/*, /introspect/*
 │   ├── config/yaml/                # [go.mod] 唯一可选配置文件格式 YAML 解析器
-│   ├── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
-│   ├── transport/ws/               # [go.mod] WebSocket 传输（用于 Connect WS 等）
-│   ├── transport/nats/             # [go.mod] NATS / JetStream 插件
-│   ├── transport/kafka/            # [go.mod] Kafka 插件
-│   ├── security/jwt/               # [go.mod] JWT / JWKS 校验插件
-│   └── naming/{k8s,etcd}/          # [go.mod] 动态服务发现插件
+│   └── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
 ├── schema/                         # [go.mod] Canonical IR 解析、校验与 Go / Tool Schema 生成
-├── cmd/argos/                      # [go.mod] 确定性 CLI（支持 --json）
+├── cmd/argos/                      # [go.mod] 确定性 CLI（支持 --json 与 --layout=flat|ddd）
 ├── testing/argostest/              # [go.mod] 0 第三方依赖（In-Memory、Conformance Suite、Replay、Fault）
-├── test/interop/                   # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
-└── examples/                       # [go.mod] 一服务多协议暴露 & 参考栈演示
+├── test/
+│   ├── bench/                      # [go.mod] 性能微基准与 testing/synctest 混沌回归套件
+│   └── interop/                    # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
+└── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 示例工程
 ```
