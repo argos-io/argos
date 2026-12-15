@@ -9,7 +9,7 @@ import (
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	protocodec "github.com/argos-io/argos/plugin/codec/proto"
-	grpccodec "github.com/argos-io/argos/plugin/std/codec/grpc"
+	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
 	"github.com/argos-io/argos/testing/argostest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -23,11 +24,11 @@ import (
 	"github.com/argos-io/argos/core/naming"
 	"github.com/argos-io/argos/core/protocol"
 	"github.com/argos-io/argos/core/transport"
-	"github.com/argos-io/argos/plugin/std/codec/binary"
-	"github.com/argos-io/argos/plugin/std/codec/httpjson"
-	"github.com/argos-io/argos/plugin/std/codec/mcp"
-	httptransport "github.com/argos-io/argos/plugin/std/transport/http"
-	tcptransport "github.com/argos-io/argos/plugin/std/transport/tcp"
+	"github.com/argos-io/argos/plugin/codec/binary"
+	"github.com/argos-io/argos/plugin/codec/httpjson"
+	"github.com/argos-io/argos/plugin/codec/mcp"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
+	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
 	"github.com/argos-io/argos/schema/codegen"
 	jsonschemadsl "github.com/argos-io/argos/schema/dsl/jsonschema"
 	protoparser "github.com/argos-io/argos/schema/dsl/proto"
@@ -137,13 +138,17 @@ func runInit(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options
 	dir := firstNonEmpty(flags["dir"], opts.WorkDir)
 	name := firstNonEmpty(flags["name"], "argos-service")
 	mod := firstNonEmpty(flags["module"], "example.com/"+name)
-
-	if err := os.MkdirAll(filepath.Join(dir, "proto"), 0755); err != nil {
+	layout := strings.ToLower(firstNonEmpty(flags["layout"], "flat"))
+	if layout != "flat" && layout != "ddd" {
 		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
-			Severity: "error", Code: "IO_ERROR", Message: err.Error(),
+			Severity:    "error",
+			Code:        "INVALID_LAYOUT",
+			Message:     fmt.Sprintf("unsupported init layout %q (expected flat or ddd)", layout),
+			Remediation: "Pass --layout=flat or --layout=ddd.",
 		}})
 	}
 
+	pkg := strings.ReplaceAll(strings.ReplaceAll(name, "-", "_"), ".", "_")
 	goMod := fmt.Sprintf("module %s\n\ngo 1.27\n", mod)
 	protoSrc := fmt.Sprintf(`syntax = "proto3";
 package %s.v1;
@@ -163,9 +168,168 @@ service EchoService {
     option (argos.side_effect) = "read_only";
   }
 }
-`, strings.ReplaceAll(name, "-", "_"))
+`, pkg)
 
-	mainGo := `package main
+	var files map[string]string
+	if layout == "ddd" {
+		files = map[string]string{
+			filepath.Join(dir, "go.mod"):                                   goMod,
+			filepath.Join(dir, "api", "proto", pkg, "v1", name+".proto"): protoSrc,
+			filepath.Join(dir, "internal", "domain", pkg, "entity.go"): fmt.Sprintf(`// Package %s holds pure domain models, repository ports, and sentinel errors
+// with zero framework, transport, or persistence dependencies.
+package %s
+
+import (
+	"context"
+	"errors"
+	"strings"
+)
+
+var (
+	ErrInvalidInput = errors.New("message cannot be empty")
+	ErrNotFound     = errors.New("record not found")
+)
+
+type Message struct {
+	ID   string
+	Body string
+}
+
+func NewMessage(id, body string) (*Message, error) {
+	if strings.TrimSpace(body) == "" {
+		return nil, ErrInvalidInput
+	}
+	return &Message{ID: id, Body: body}, nil
+}
+
+type Repository interface {
+	Save(ctx context.Context, m *Message) error
+	FindByID(ctx context.Context, id string) (*Message, error)
+}
+`, pkg, pkg),
+			filepath.Join(dir, "internal", "application", pkg, "service.go"): fmt.Sprintf(`package %s
+
+import (
+	"context"
+
+	domain "%s/internal/domain/%s"
+)
+
+type Service struct {
+	repo domain.Repository
+}
+
+func NewService(repo domain.Repository) *Service {
+	return &Service{repo: repo}
+}
+
+func (s *Service) Ping(ctx context.Context, id, text string) (*domain.Message, error) {
+	msg, err := domain.NewMessage(id, text)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.Save(ctx, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+`, pkg, mod, pkg),
+			filepath.Join(dir, "internal", "interfaces", "rpc", "handler.go"): fmt.Sprintf(`package rpc
+
+import (
+	"context"
+
+	app "%s/internal/application/%s"
+)
+
+type PingRequestDTO struct {
+	Message string `+"`json:\"message\"`"+`
+}
+
+type PingResponseDTO struct {
+	Reply string `+"`json:\"reply\"`"+`
+}
+
+type Handler struct {
+	svc *app.Service
+}
+
+func NewHandler(svc *app.Service) *Handler {
+	return &Handler{svc: svc}
+}
+
+func (h *Handler) Ping(ctx context.Context, req *PingRequestDTO) (*PingResponseDTO, error) {
+	msg, err := h.svc.Ping(ctx, "ping-1", req.Message)
+	if err != nil {
+		return nil, err
+	}
+	return &PingResponseDTO{Reply: "pong:" + msg.Body}, nil
+}
+`, mod, pkg),
+			filepath.Join(dir, "internal", "infrastructure", "persistence", "memory.go"): fmt.Sprintf(`package persistence
+
+import (
+	"context"
+	"sync"
+
+	domain "%s/internal/domain/%s"
+)
+
+type MemoryRepo struct {
+	mu    sync.RWMutex
+	items map[string]*domain.Message
+}
+
+func NewMemoryRepo() *MemoryRepo {
+	return &MemoryRepo{items: make(map[string]*domain.Message)}
+}
+
+func (r *MemoryRepo) Save(_ context.Context, m *domain.Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *m
+	r.items[m.ID] = &cp
+	return nil
+}
+
+func (r *MemoryRepo) FindByID(_ context.Context, id string) (*domain.Message, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.items[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := *m
+	return &cp, nil
+}
+`, mod, pkg),
+			filepath.Join(dir, "cmd", "server", "main.go"): fmt.Sprintf(`package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	app "%s/internal/application/%s"
+	"%s/internal/infrastructure/persistence"
+	"%s/internal/interfaces/rpc"
+)
+
+func main() {
+	repo := persistence.NewMemoryRepo()
+	svc := app.NewService(repo)
+	h := rpc.NewHandler(svc)
+	resp, err := h.Ping(context.Background(), &rpc.PingRequestDTO{Message: "hello-ddd"})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stdout, resp.Reply)
+}
+`, mod, pkg, mod, mod),
+		}
+	} else {
+		mainGo := `package main
 
 import (
 	"fmt"
@@ -176,13 +340,20 @@ func main() {
 	fmt.Fprintln(os.Stdout, "Argos service scaffold ready (zero-config mode).")
 }
 `
-	files := map[string]string{
-		filepath.Join(dir, "go.mod"):                goMod,
-		filepath.Join(dir, "proto", name+".proto"): protoSrc,
-		filepath.Join(dir, "main.go"):               mainGo,
+		files = map[string]string{
+			filepath.Join(dir, "go.mod"):                goMod,
+			filepath.Join(dir, "proto", name+".proto"): protoSrc,
+			filepath.Join(dir, "main.go"):               mainGo,
+		}
 	}
-	var created []string
+
+	created := make([]string, 0, len(files))
 	for p, content := range files {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+				Severity: "error", Code: "IO_ERROR", Path: p, Message: err.Error(),
+			}})
+		}
 		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
 			return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
 				Severity: "error", Code: "WRITE_ERROR", Path: p, Message: err.Error(),
@@ -190,9 +361,11 @@ func main() {
 		}
 		created = append(created, p)
 	}
+	sort.Strings(created)
 	return emit(stdout, stderr, jsonOut, "init", ExitOK, map[string]any{
 		"dir":    dir,
 		"module": mod,
+		"layout": layout,
 		"files":  created,
 	}, nil)
 }
@@ -482,7 +655,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	}
 
 	// 2. Zero external dependency gate for stdlib modules
-	stdlibMods := []string{"core", "plugin/std", "testing/argostest", "schema", "cmd/argos", "plugin/naming/k8s", "plugin/naming/etcd"}
+	stdlibMods := []string{"core", "plugin", "testing/argostest", "schema", "cmd/argos", "plugin/naming/k8s", "plugin/naming/etcd"}
 	depResults := make(map[string]string)
 	for _, mod := range stdlibMods {
 		goModPath := filepath.Join(root, mod, "go.mod")
@@ -499,7 +672,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 				Code:        "EXTERNAL_DEP_FORBIDDEN",
 				Path:        goModPath,
 				Message:     fmt.Sprintf("third-party dependencies forbidden in %s: %v", mod, thirdParty),
-				Remediation: "Keep stdlib core, plugin/std, testing/argostest, schema, cmd/argos, and plugin/naming/{k8s,etcd} free of third-party requires.",
+				Remediation: "Keep stdlib core, plugin, testing/argostest, schema, cmd/argos, and plugin/naming/{k8s,etcd} free of third-party requires.",
 			})
 		} else {
 			depResults[mod] = "pass"
@@ -610,6 +783,25 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 			})
 		} else {
 			checks["core_dag"] = "pass"
+		}
+	}
+
+	// 5. Optional DDD internal/domain boundary isolation check
+	if dddFound, violations := verifyDDDDomainBoundaries(root); dddFound {
+		if len(violations) > 0 {
+			failed = true
+			checks["ddd_domain_isolation"] = "fail"
+			for _, v := range violations {
+				diags = append(diags, Diag{
+					Severity:    "error",
+					Code:        "DDD_DOMAIN_BOUNDARY_VIOLATION",
+					Path:        v.path,
+					Message:     fmt.Sprintf("internal/domain must not import %s", v.imp),
+					Remediation: "Keep internal/domain free of Argos transport/plugin adapters and outer DDD layers (application/interfaces/infrastructure).",
+				})
+			}
+		} else {
+			checks["ddd_domain_isolation"] = "pass"
 		}
 	}
 
@@ -828,8 +1020,8 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 		"github.com/argos-io/argos/core/app->github.com/argos-io/argos/core/plugin":      true,
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "list", "-json", "./core/...")
-	cmd.Dir = root
+	cmd := exec.CommandContext(ctx, "go", "list", "-json", "./...")
+	cmd.Dir = filepath.Join(root, "core")
 	out, err := cmd.Output()
 	if err != nil {
 		return err
@@ -869,3 +1061,84 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 	}
 	return nil
 }
+
+type dddViolation struct {
+	path string
+	imp  string
+}
+
+func verifyDDDDomainBoundaries(root string) (bool, []dddViolation) {
+	found := false
+	var violations []dddViolation
+	fset := token.NewFileSet()
+
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		relSlash := filepath.ToSlash(rel)
+		if !strings.HasPrefix(relSlash, "internal/domain/") && !strings.Contains(relSlash, "/internal/domain/") {
+			return nil
+		}
+		found = true
+
+		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
+		if err != nil {
+			return nil
+		}
+		for _, imp := range f.Imports {
+			pathVal, unqErr := strconv.Unquote(imp.Path.Value)
+			if unqErr != nil {
+				continue
+			}
+			if isForbiddenDomainImport(pathVal) {
+				violations = append(violations, dddViolation{
+					path: relSlash,
+					imp:  pathVal,
+				})
+			}
+		}
+		return nil
+	})
+	sort.Slice(violations, func(i, j int) bool {
+		if violations[i].path != violations[j].path {
+			return violations[i].path < violations[j].path
+		}
+		return violations[i].imp < violations[j].imp
+	})
+	return found, violations
+}
+
+func isForbiddenDomainImport(imp string) bool {
+	if strings.Contains(imp, "/internal/application") ||
+		strings.Contains(imp, "/internal/interfaces") ||
+		strings.Contains(imp, "/internal/infrastructure") {
+		return true
+	}
+	if strings.HasPrefix(imp, "github.com/argos-io/argos/plugin") {
+		return true
+	}
+	for _, prefix := range []string{
+		"github.com/argos-io/argos/core/server",
+		"github.com/argos-io/argos/core/client",
+		"github.com/argos-io/argos/core/transport",
+		"github.com/argos-io/argos/core/app",
+		"github.com/argos-io/argos/core/protocol",
+	} {
+		if strings.HasPrefix(imp, prefix) {
+			return true
+		}
+	}
+	return false
+}
+

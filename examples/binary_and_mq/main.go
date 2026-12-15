@@ -18,9 +18,9 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
-	"github.com/argos-io/argos/plugin/std/codec/binary"
-	"github.com/argos-io/argos/plugin/std/codec/cloudevents"
-	tcptransport "github.com/argos-io/argos/plugin/std/transport/tcp"
+	"github.com/argos-io/argos/plugin/codec/binary"
+	"github.com/argos-io/argos/plugin/codec/cloudevents"
+	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
 	"github.com/argos-io/argos/testing/argostest"
 )
 

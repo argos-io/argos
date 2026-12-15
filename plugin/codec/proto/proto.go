@@ -9,9 +9,9 @@ import (
 
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/errors"
-	connectcodec "github.com/argos-io/argos/plugin/std/codec/connect"
-	grpccodec "github.com/argos-io/argos/plugin/std/codec/grpc"
-	gzipcodec "github.com/argos-io/argos/plugin/std/codec/gzip"
+	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
+	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
+	gzipcodec "github.com/argos-io/argos/plugin/codec/gzip"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"

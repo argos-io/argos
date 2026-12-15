@@ -10,10 +10,10 @@ import (
 
 	"github.com/argos-io/argos/core/client"
 	"github.com/argos-io/argos/core/naming"
-	connectcodec "github.com/argos-io/argos/plugin/std/codec/connect"
-	grpccodec "github.com/argos-io/argos/plugin/std/codec/grpc"
-	"github.com/argos-io/argos/plugin/std/codec/mcp"
-	httptransport "github.com/argos-io/argos/plugin/std/transport/http"
+	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
+	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
+	"github.com/argos-io/argos/plugin/codec/mcp"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
 )
 
 func TestMultiprotocolExampleSinglePortAllProtocolsAndAdmin(t *testing.T) {

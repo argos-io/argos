@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/argos-io/argos/core v0.0.0
-	github.com/argos-io/argos/plugin/std v0.0.0
+	github.com/argos-io/argos/plugin v0.0.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
@@ -13,7 +13,6 @@ require (
 )
 
 require (
-	github.com/argos-io/argos/testing/argostest v0.0.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
@@ -25,6 +24,6 @@ require (
 
 replace (
 	github.com/argos-io/argos/core => ../../../core
-	github.com/argos-io/argos/plugin/std => ../../std
+	github.com/argos-io/argos/plugin => ../..
 	github.com/argos-io/argos/testing/argostest => ../../../testing/argostest
 )

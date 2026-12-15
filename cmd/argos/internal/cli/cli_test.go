@@ -12,8 +12,8 @@ import (
 	"github.com/argos-io/argos/cmd/argos/internal/cli"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/server"
-	"github.com/argos-io/argos/plugin/std/codec/httpjson"
-	httptransport "github.com/argos-io/argos/plugin/std/transport/http"
+	"github.com/argos-io/argos/plugin/codec/httpjson"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
 )
 
 func runJSON(t *testing.T, args []string, opts cli.Options) (int, cli.Envelope) {
@@ -152,5 +152,55 @@ func TestCLIAllSubcommandsJSONContract(t *testing.T) {
 	code, env = runJSON(t, []string{"doctor", "--root", repoRoot, "--json"}, cli.Options{})
 	if code != cli.ExitOK || !env.OK {
 		t.Fatalf("doctor failed: code=%d env=%+v", code, env)
+	}
+}
+
+func TestCLIInitDDDLayoutAndDoctorDomainBoundaryGate(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+
+	// 1. Unsupported --layout rejects with ExitUsageOrConfig
+	code, env := runJSON(t, []string{"init", "--dir", tmp, "--layout", "unknown", "--json"}, cli.Options{})
+	if code != cli.ExitUsageOrConfig || env.OK {
+		t.Fatalf("expected ExitUsageOrConfig on unknown layout, got code=%d env=%+v", code, env)
+	}
+
+	// 2. init --layout=ddd creates layered directories & valid proto contract
+	code, env = runJSON(t, []string{"init", "--dir", tmp, "--name", "orders", "--layout", "ddd", "--json"}, cli.Options{})
+	if code != cli.ExitOK || !env.OK {
+		t.Fatalf("init --layout=ddd failed: code=%d env=%+v", code, env)
+	}
+	rawInit, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(rawInit), `"layout":"ddd"`) {
+		t.Fatalf("expected layout=ddd in output: %s", string(rawInit))
+	}
+
+	protoPath := filepath.Join(tmp, "api", "proto", "orders", "v1", "orders.proto")
+	code, env = runJSON(t, []string{"validate", "--input", protoPath, "--json"}, cli.Options{})
+	if code != cli.ExitOK || !env.OK {
+		t.Fatalf("generated DDD proto validation failed: code=%d env=%+v", code, env)
+	}
+
+	// 3. doctor on clean DDD skeleton reports ddd_domain_isolation = pass
+	code, env = runJSON(t, []string{"doctor", "--root", tmp, "--json"}, cli.Options{})
+	if code != cli.ExitOK || !env.OK {
+		t.Fatalf("doctor on clean DDD layout failed: code=%d env=%+v", code, env)
+	}
+	rawDoc, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(rawDoc), `"ddd_domain_isolation":"pass"`) {
+		t.Fatalf("expected ddd_domain_isolation=pass in %s", string(rawDoc))
+	}
+
+	// 4. Introducing a plugin transport import into internal/domain fails doctor
+	badFile := filepath.Join(tmp, "internal", "domain", "orders", "leak.go")
+	_ = os.WriteFile(badFile, []byte("package orders\nimport _ \"github.com/argos-io/argos/plugin/transport/http\"\n"), 0644)
+	code, env = runJSON(t, []string{"doctor", "--root", tmp, "--json"}, cli.Options{})
+	if code != cli.ExitDoctorFailed || env.OK {
+		t.Fatalf("expected ExitDoctorFailed on domain boundary violation, got code=%d env=%+v", code, env)
+	}
+	rawDiag, _ := json.Marshal(env.Diagnostics)
+	if !strings.Contains(string(rawDiag), "DDD_DOMAIN_BOUNDARY_VIOLATION") {
+		t.Fatalf("expected DDD_DOMAIN_BOUNDARY_VIOLATION diag, got %s", string(rawDiag))
 	}
 }

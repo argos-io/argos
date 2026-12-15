@@ -18,8 +18,8 @@
    - 静态注册只保存无状态 `plugin.Descriptor` 工厂与元数据，**禁止运行时可变全局单例**。
    - 所有运行时组件归属独立的 `app.App` 容器，通过依赖拓扑排序（DAG）启动并按逆序优雅停机；同进程可并行运行多个隔离实例，原生支持 `t.Parallel()` 与精确静态分析。
 4. **轻量标准库内核 + 依赖边界分仓（Monorepo）**：
-   - `core/`、`plugin/std/`、`testing/argostest/` **100% 仅依赖 Go 标准库（0 第三方依赖）**。
-   - 重依赖组件（Protobuf、`protojson`、YAML、OpenTelemetry、WebSocket、NATS、Kafka、JWT、K8s/Etcd）隔离在独立子 `go.mod` 中，通过根目录 `go.work` 统一协作。
+   - `core/`、`plugin/`（根模块 `plugin/go.mod`）、`testing/argostest/` **100% 仅依赖 Go 标准库（0 第三方依赖）**。
+   - 重依赖组件（Protobuf、`protojson`、YAML、OpenTelemetry、WebSocket、NATS、Kafka、JWT 等）通过嵌套子 `go.mod` 按相同能力目录隔离，并通过根目录 `go.work` 统一协作。
 5. **零配置文件一等公民 + 单一可选 YAML 格式**：
    - 任何服务与客户端均可**不带任何配置文件**直接运行；同一份强类型配置 Struct 自动派生 Go Options、CLI 执行参数（含 `--set key.path=val`）、`ARGOS_*` 环境变量及唯一可选配置文件格式 **YAML**（由 `plugin/config/yaml` 提供）。
 6. **人与 Agent 双一等公民**：
@@ -93,21 +93,23 @@ argos/
 ├── README.md
 ├── docs/                           # 完整架构设计与 ADR 文档
 ├── core/                           # [go.mod] 0 第三方依赖（仅 Go 标准库）
-├── plugin/
-│   ├── std/                        # [go.mod] 0 第三方依赖（标准库传输/协议/治理/安全/Admin）
-│   ├── codec/proto/                # [go.mod] 仅依赖 google.golang.org/protobuf (含 protojson)
+├── plugin/                         # [go.mod] 0 第三方依赖根模块（内置传输/编解码/帧/治理/安全/Admin）
+│   ├── transport/{http,tcp,stdio}/ # 零依赖内置传输（嵌套子模块：ws/nats/kafka）
+│   ├── codec/{binary,cloudevents,connect,grpc,gzip,httpjson,json,mcp}/ #（嵌套子模块：proto）
+│   ├── framer/{lengthprefixed,ndjson,sse,wholebody}/
+│   ├── governance/{breaker,errmap,hedging,ratelimit,recovery,retry,timeout}/
+│   ├── naming/{dns,static}/       #（嵌套子模块：k8s/etcd，均 0 外部依赖）
+│   ├── security/{apikey,mtls,rbac,redact}/ #（嵌套子模块：jwt）
+│   ├── admin/                      # 运行时自省与探针
 │   ├── config/yaml/                # [go.mod] 唯一可选配置文件格式 YAML 解析器
-│   ├── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
-│   ├── transport/{ws,nats,kafka}/  # [go.mod] 按重依赖隔离的外部传输插件
-│   ├── security/jwt/               # [go.mod] JWT/JWKS 鉴权与 RFC 8693 委托插件
-│   └── naming/{k8s,etcd}/          # [go.mod] 0 外部依赖 Kubernetes EndpointSlice / Etcd v3 发现
+│   └── telemetry/otel/             # [go.mod] OpenTelemetry Traces / Metrics / Logs
 ├── schema/                         # [go.mod] Canonical IR 解析与双端代码/Schema 生成器
-├── cmd/argos/                      # [go.mod] 确定性 CLI（全命令支持 --json）
+├── cmd/argos/                      # [go.mod] 确定性 CLI（全命令支持 --json 与 --layout=flat|ddd）
 ├── testing/argostest/              # [go.mod] 0 第三方依赖（In-Memory、一致性套件、Replay、Fault）
 ├── test/
 │   ├── bench/                      # [go.mod] 核心微基准与 testing/synctest 混沌回归套件
 │   └── interop/                    # [go.mod] 唯一允许引入官方 grpc/connect 做黑盒互通测试的模块
-├── examples/                       # [go.mod] multiprotocol 单端口多协议 & binary_and_mq 参考栈示例
+├── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 参考示例
 └── .github/workflows/ci.yml        # GitHub Actions CI（门禁 + vet + race + 独立模块测试 + 基准）
 ```
 
@@ -118,25 +120,28 @@ argos/
 要求：**Go 1.27+**（见 [go.work](go.work) 中 `toolchain go1.27.5`）。
 
 ```bash
-# 1. 运行架构与依赖门禁自检
+# 1. 运行架构、依赖边界与 DDD 领域隔离门禁自检
 go run ./cmd/argos doctor --json
 
-# 2. 运行 Stack 1 (TCP Binary 多路复用) + Stack 6 (CloudEvents MemBus Delivery) 示例
+# 2. 初始化 DDD 分层脚手架（可选，默认 --layout=flat）
+go run ./cmd/argos init --dir /tmp/my-order-svc --name orders --layout=ddd --json
+
+# 3. 运行 DDD + Hexagonal 黄金示例 & Stack 1/6 参考示例
+go run ./examples/ddd_order
 go run ./examples/binary_and_mq
 
-# 3. 启动单端口多协议示例（Connect + 原生 gRPC h2c + HTTP/REST + MCP + Admin）
+# 4. 启动单端口多协议示例（Connect + 原生 gRPC h2c + HTTP/REST + MCP + Admin）
 go run ./examples/multiprotocol --listen=127.0.0.1:8080 --admin-listen=127.0.0.1:9090
 
-# 4. 运行全工作区竞态测试（17 个模块）
+# 5. 运行全工作区竞态测试（17 个模块）
 go test -race -timeout=180s -count=1 \
   ./cmd/argos/... ./core/... ./examples/... \
-  ./plugin/codec/proto/... ./plugin/config/yaml/... \
-  ./plugin/naming/etcd/... ./plugin/naming/k8s/... \
-  ./plugin/security/jwt/... ./plugin/std/... ./plugin/telemetry/otel/... \
-  ./plugin/transport/kafka/... ./plugin/transport/nats/... ./plugin/transport/ws/... \
+  ./plugin/... ./plugin/codec/proto/... ./plugin/config/yaml/... \
+  ./plugin/naming/etcd/... ./plugin/naming/k8s/... ./plugin/security/jwt/... \
+  ./plugin/telemetry/otel/... ./plugin/transport/kafka/... ./plugin/transport/nats/... ./plugin/transport/ws/... \
   ./schema/... ./test/bench/... ./test/interop/... ./testing/argostest/...
 
-# 5. 运行性能基准测试
+# 6. 运行性能基准测试
 go test -run=^$ -bench=. -benchmem -benchtime=200ms ./test/bench/...
 ```
 
@@ -147,9 +152,9 @@ go test -run=^$ -bench=. -benchmem -benchtime=200ms ./test/bench/...
 | 验收栈 | DSL / IR | Codec Pipeline + Session | Transport / Wire | 重点验证目标 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 自定义二进制 RPC** | Protobuf | `BinaryCodec` + `LengthPrefixed` + `ID Correlator` + 心跳控制帧 | TCP / TLS / UDS / In-Memory | 乱序多路复用、控制帧隔离、正交替换 |
-| **2. Web API + SSE** | 同一份 IR | `HTTP-REST` + `ParamBinder` + `SSE` + `JSON` | `plugin/std/transport/http` (H1/H2) | 多源参数绑定、流式推送、HTTP 错误映射 |
+| **2. Web API + SSE** | 同一份 IR | `HTTP-REST` + `ParamBinder` + `SSE` + `JSON` | `plugin/transport/http` (H1/H2) | 多源参数绑定、流式推送、HTTP 错误映射 |
 | **3. Agent 双向协议 (MCP)** | 同一份 IR → Tool Schema | `MCP (JSON-RPC 2.0)` + `Handshaker` + `Peer` | `Stdio (NDJSON)` & `Streamable HTTP` | 双向契约投影、Server→Client 反向调用、会话管理 |
-| **4. 原生 gRPC & gRPC-Web** | 同一份 IR | `gRPC / gRPC-Web` + `envelope5` + `proto`/`protojson` + `gzip` | `plugin/std/transport/http` (H2/h2c) | 4 种流模式、Trailers-Only、与官方 grpc-go 黑盒互通 |
+| **4. 原生 gRPC & gRPC-Web** | 同一份 IR | `gRPC / gRPC-Web` + `envelope5` + `proto`/`protojson` + `gzip` | `plugin/transport/http` (H2/h2c) | 4 种流模式、Trailers-Only、与官方 grpc-go 黑盒互通 |
 | **5. 原生 Connect RPC** | 同一份 IR | `Connect` (Unary POST/GET + `envelope5` Stream) + `proto`/`protojson` | `http` (H1/H2) & `ws` | GET 幂等校验、`EndStreamResponse`、与官方 connect-go 黑盒互通 |
 | **6. 异步事件与队列 (MQ)** | Protobuf / JSON Schema | `CloudEvents` + `Delivery` + MQ Request-Reply | In-Memory Broker & NATS / Kafka | `OneWay` Pub/Sub、`Ack/Nack/Extend/DeadLetter`、停机排空 |
 
@@ -158,10 +163,10 @@ go test -run=^$ -bench=. -benchmem -benchtime=200ms ./test/bench/...
 ## 演进路线图（Milestones）
 
 - **M0（已完成）**：完整架构设计文档、`AGENTS.md` 与 ADR-0001 ~ ADR-0008（含可配置 `Filter` / `PacketFilter` 机制）落盘与审校。
-- **M1（已完成）**：升级工具链至 Go 1.27；落地 0 外部依赖 `core/`、`testing/argostest/`（In-Memory + 一致性套件 + `testing/synctest` 确定性测试）、`plugin/std` 核心传输与标准库组件。
+- **M1（已完成）**：升级工具链至 Go 1.27；落地 0 外部依赖 `core/`、`testing/argostest/`（In-Memory + 一致性套件 + `testing/synctest` 确定性测试）、`plugin/` 核心传输与标准库组件。
 - **M2（已完成）**：落地 `schema/`、`cmd/argos`（`--json`）、原生自定义二进制 TCP、HTTP/REST+SSE、MCP（Stdio + Streamable HTTP）及内存 MQ 栈，验证同一服务多协议暴露与正交替换矩阵。
-- **M3（已完成）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/codec/proto`（`proto` + `protojson` + RPC Preset）、`plugin/telemetry/otel`、`plugin/std/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 四向官方黑盒互通。
-- **M4（已完成）**：落地 NATS / Kafka / WebSocket（含 RFC 008 Connect WebSocket 与官方对端互通）、零外部依赖 K8s/Etcd Naming、JWT/JWKS 安全插件、端到端性能基准与混沌验证，以及 [examples/](examples/) 和 GitHub Actions CI。
+- **M3（已完成）**：落地原生 gRPC、gRPC-Web、Connect RPC、`plugin/codec/proto`（`proto` + `protojson` + RPC Preset）、`plugin/telemetry/otel`、`plugin/admin` 自省、全套治理/安全插件、YAML 可选配置与 `test/interop/` 四向官方黑盒互通。
+- **M4（已完成）**：落地 NATS / Kafka / WebSocket（含 RFC 008 Connect WebSocket 与官方对端互通）、零外部依赖 K8s/Etcd Naming、JWT/JWKS 安全插件、端到端性能基准与混沌验证、统一 `plugin/` 模块与 DDD 工程化套件（`plugin/governance/errmap`、`--layout=ddd`、`examples/ddd_order`）及 CI。
 
 ---
 

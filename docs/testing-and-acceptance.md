@@ -30,7 +30,7 @@
 
 在每个 PR 与里程碑验收时必须 100% 自动化通过：
 
-1. **零外部依赖门禁**：检查 `core/go.mod`、`plugin/std/go.mod`、`testing/argostest/go.mod`，严禁出现任何第三方依赖（`require` 块必须为空）。
+1. **零外部依赖门禁**：检查 `core/go.mod`、`plugin/go.mod`、`testing/argostest/go.mod`，严禁出现任何第三方依赖（`require` 块必须为空）。
 2. **零框架包装门禁**：全仓静态扫描 `go.mod` 与 `.go` 导入（仅排除 `test/interop/`），确认 `google.golang.org/grpc` 与 `connectrpc.com/connect` 出现次数严格为 **0**。
 3. **无环导入与零全局状态门禁**：静态检测 `core/` 内部依赖严格满足 Level 0 → Level 5 单向无环 DAG；多 `*app.App` 实例在同一测试进程 `t.Parallel()` 并发运行且 `go test -race ./...` 零数据竞争。
 4. **安全边界门禁**：Framer 越界截断、Compressor 解压炸弹拦截（`MaxDecompressedSize`）、`sensitive` 字段在日志/Trace/录制样本零泄漏。
@@ -55,7 +55,7 @@
 | 阶段 | 核心交付范围 | 关键验收准出条件（Exit Criteria） |
 | :--- | :--- | :--- |
 | **M0（已完成）** | 完整架构设计与决策文档 | `README.md`、`AGENTS.md`、`docs/` 与 `ADR-0001`~`0007` 审校定稿且内部逻辑完全一致 |
-| **M1（已完成：内核与测试闭环）** | 升级工具链至 Go 1.27 latest；完成 `core/` 全套 L0–L5 包、`testing/argostest/` 与基础 `plugin/std/` | ① 零外部依赖门禁通过；② 插件 DAG 拓扑启停与 `synctest` 优雅停机全通过；③ 零配置文件（仅参数/Go Options）成功启动并支持 `--set` 与来源溯源；④ `argostest` 四大 Conformance Suite 可运行 |
+| **M1（已完成：内核与测试闭环）** | 升级工具链至 Go 1.27 latest；完成 `core/` 全套 L0–L5 包、`testing/argostest/` 与基础 `plugin/` | ① 零外部依赖门禁通过；② 插件 DAG 拓扑启停与 `synctest` 优雅停机全通过；③ 零配置文件（仅参数/Go Options）成功启动并支持 `--set` 与来源溯源；④ `argostest` 四大 Conformance Suite 可运行 |
 | **M2（已完成：DSL/IR + 协议自由组装）** | 完成 `schema/`、CLI `cmd/argos`（`--json`），落地 **栈 1（TCP Binary）**、**栈 2（HTTP/REST+SSE）**、**栈 3（MCP Stdio & Streamable HTTP 双向 Peer）** 与 **栈 6 内存版（MemBus CloudEvents）** | ① 1 份 `.proto` 生成 Go Stub / `ParamBinder` / `Validator` / MCP Tool Schema；② **正交替换矩阵测试**（换 Transport / Serializer / Compressor 0 业务修改）全部通过；③ MCP Server→Client 反向调用通过；④ CLI 全部子命令 `--json` 黄金测试通过 |
-| **M3（已完成：原生 gRPC/Connect + 治理与观测）** | 落地 **栈 4（原生 gRPC / gRPC-Web）**、**栈 5（原生 Connect RPC）**、`plugin/codec/proto`、`plugin/telemetry/otel`、`plugin/std/admin`、`plugin/std/governance`、`plugin/std/security`、`plugin/config/yaml` | ① **“一服务多协议单端口同暴露”** 端到端通过（单端口同时响应 Connect、gRPC、gRPC-Web、HTTP/REST、MCP Streamable HTTP）；② `test/interop/` 四向官方黑盒互通测试 100% 通过；③ 跨异构协议 2 跳 OTel Trace 不断链与 PII 100% 脱敏；④ `synctest` 验证重试/熔断/限流/超时全通过；⑤ `/introspect/*` 与 YAML 热更 `dynamic/static` 策略通过 |
+| **M3（已完成：原生 gRPC/Connect + 治理与观测）** | 落地 **栈 4（原生 gRPC / gRPC-Web）**、**栈 5（原生 Connect RPC）**、`plugin/codec/proto`、`plugin/telemetry/otel`、`plugin/admin`、`plugin/governance`、`plugin/security`、`plugin/config/yaml` | ① **“一服务多协议单端口同暴露”** 端到端通过（单端口同时响应 Connect、gRPC、gRPC-Web、HTTP/REST、MCP Streamable HTTP）；② `test/interop/` 四向官方黑盒互通测试 100% 通过；③ 跨异构协议 2 跳 OTel Trace 不断链与 PII 100% 脱敏；④ `synctest` 验证重试/熔断/限流/超时全通过；⑤ `/introspect/*` 与 YAML 热更 `dynamic/static` 策略通过 |
 | **M4（已完成：真实 MQ + 性能压测）** | 落地 `plugin/transport/{nats,kafka,ws}`、`plugin/naming/{k8s,etcd}`、`plugin/security/jwt` 与压测套件 | ① 真实 Broker 上验证 CloudEvents `Delivery`（`Ack`/`Nack`/`DeadLetter`）与异步 Request-Reply 关联及停机零丢消息；② Connect WebSocket 流式与官方对端互通；③ 建立标准性能基准与混沌回归基线 |

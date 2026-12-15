@@ -13,7 +13,7 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
-	"github.com/argos-io/argos/plugin/std/codec/cloudevents"
+	"github.com/argos-io/argos/plugin/codec/cloudevents"
 	kafkatransport "github.com/argos-io/argos/plugin/transport/kafka"
 	"github.com/argos-io/argos/testing/argostest"
 	"github.com/twmb/franz-go/pkg/kfake"

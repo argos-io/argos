@@ -13,12 +13,12 @@
 
 2. **依赖边界隔离（Dependency Gates）**
    - `core/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库）**，不得引入任何外部库（含 YAML、Protobuf、OTel、gRPC 等）。
-   - `plugin/std/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库）**，承担标准 TCP/TLS/UDS/Stdio/HTTP 传输、JSON/Gzip/HTTP-REST/SSE/Binary/MCP/CloudEvents/gRPC/Connect 协议编解码、标准治理与安全插件以及 Admin 自省。
+   - `plugin/` 根模块（`plugin/go.mod`）：**必须保持 0 个第三方依赖（100% Go 标准库）**，按能力域统一承担内置 HTTP/TCP/Stdio 传输（`plugin/transport/*`）、JSON/Gzip/HTTP-REST/SSE/Binary/MCP/CloudEvents/gRPC/Connect 编解码（`plugin/codec/*`）、帧（`plugin/framer/*`）、治理含领域错误映射 `errmap`（`plugin/governance/*`）、基础安全（`plugin/security/*`）、基础命名（`plugin/naming/*`）及 Admin 自省（`plugin/admin`）；含外部重依赖的扩展则通过嵌套子 `go.mod` 隔离（如 `plugin/transport/{ws,nats,kafka}`、`plugin/codec/proto`、`plugin/config/yaml`、`plugin/security/jwt`、`plugin/telemetry/otel`）。
    - `testing/argostest/` 模块：**必须保持 0 个第三方依赖（100% Go 标准库 + `testing/synctest`）**。
    - `plugin/codec/proto/` 模块：仅允许依赖 `google.golang.org/protobuf`，**严禁**引入任何 RPC 框架。
 
 3. **禁止包装第三方 RPC 框架（Native Protocol Assembly Only）**
-   - 所有运行时模块与插件（包括 `core/`、`plugin/std/`、`plugin/codec/proto/` 及所有其他 `plugin/*`）的 `go.mod` 与源码中，**严禁直接或间接引入 `google.golang.org/grpc` 或 `connectrpc.com/connect`**。
+   - 所有运行时模块与插件（包括 `core/`、`plugin/`、`plugin/codec/proto/` 及所有其他 `plugin/*` 子模块）的 `go.mod` 与源码中，**严禁直接或间接引入 `google.golang.org/grpc` 或 `connectrpc.com/connect`**。
    - gRPC、gRPC-Web、Connect RPC 必须完全基于 `core/` 原语与标准库 `net/http`（+ `plugin/codec/proto` 的序列化器）原生组装实现。
    - 唯一允许引入官方 `google.golang.org/grpc` 与 `connectrpc.com/connect` 的模块是 **`test/interop/`**，且仅作为外部黑盒客户端/服务端测试对端使用。
 
@@ -70,7 +70,7 @@
 
 ### 每次提交/PR 必须执行的检查（实施代码阶段起生效）
 
-1. **依赖守卫**：校验 `core/`、`plugin/std/`、`testing/argostest/` 的 `go.mod` 不包含任何第三方 require；校验除 `test/interop/` 外的全仓模块不存在 `google.golang.org/grpc` 或 `connectrpc.com/connect`。
+1. **依赖守卫**：校验 `core/`、`plugin/`（根 `plugin/go.mod`）、`testing/argostest/` 的 `go.mod` 不包含任何第三方 require；校验除 `test/interop/` 外的全仓模块不存在 `google.golang.org/grpc` 或 `connectrpc.com/connect`。
 2. **工作区构建与竞态测试**：对受影响模块及全仓运行 `go vet ./...` 与 `go test -race ./...`。
 3. **协议一致性套件**：凡新增或修改 `Transport`、`Framer`、`EnvelopeCodec`、`Serializer`、`Compressor`，必须接入 `testing/argostest` 一致性测试套件并通过全部断言。
 4. **文档与 ADR 同步**：任何改动 `core/` 公开接口、协议装配边界或配置优先级的变更，必须同步更新 `docs/` 对应文档并追加或更新 `docs/adr/`。

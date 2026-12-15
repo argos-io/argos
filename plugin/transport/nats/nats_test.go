@@ -13,7 +13,7 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
-	"github.com/argos-io/argos/plugin/std/codec/cloudevents"
+	"github.com/argos-io/argos/plugin/codec/cloudevents"
 	natstransport "github.com/argos-io/argos/plugin/transport/nats"
 	"github.com/argos-io/argos/testing/argostest"
 	natsserver "github.com/nats-io/nats-server/v2/server"

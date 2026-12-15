@@ -30,12 +30,12 @@ jobs:
             ./cmd/argos/... \
             ./core/... \
             ./examples/... \
+            ./plugin/... \
             ./plugin/codec/proto/... \
             ./plugin/config/yaml/... \
             ./plugin/naming/etcd/... \
             ./plugin/naming/k8s/... \
             ./plugin/security/jwt/... \
-            ./plugin/std/... \
             ./plugin/telemetry/otel/... \
             ./plugin/transport/kafka/... \
             ./plugin/transport/nats/... \
@@ -51,12 +51,12 @@ jobs:
             ./cmd/argos/... \
             ./core/... \
             ./examples/... \
+            ./plugin/... \
             ./plugin/codec/proto/... \
             ./plugin/config/yaml/... \
             ./plugin/naming/etcd/... \
             ./plugin/naming/k8s/... \
             ./plugin/security/jwt/... \
-            ./plugin/std/... \
             ./plugin/telemetry/otel/... \
             ./plugin/transport/kafka/... \
             ./plugin/transport/nats/... \
@@ -69,9 +69,9 @@ jobs:
       - name: Standalone module isolation tests (GOWORK=off)
         run: |
           for d in \
-            cmd/argos core examples \
+            cmd/argos core examples plugin \
             plugin/codec/proto plugin/config/yaml plugin/naming/etcd plugin/naming/k8s \
-            plugin/security/jwt plugin/std plugin/telemetry/otel \
+            plugin/security/jwt plugin/telemetry/otel \
             plugin/transport/kafka plugin/transport/nats plugin/transport/ws \
             schema test/bench test/interop testing/argostest; do
             echo "=== standalone $d ==="

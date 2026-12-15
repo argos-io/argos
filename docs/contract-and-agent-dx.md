@@ -37,7 +37,7 @@ flowchart LR
 | `description` / `examples` | 生成 Go Doc 注释与 OpenAPI 文档 | 直接投影为 Tool Description 与 Few-shot 示例，提升模型调用准确率 |
 | `side_effect` (`read_only` / `mutating` / `destructive`) | 驱动 AuthZ 审计策略与高危操作审批钩子 | 精确映射为 MCP Tool Annotations (`readOnlyHint`, `destructiveHint`) |
 | `idempotent` (`bool`) | 决定 Retry/Hedging 是否安全自动重试，以及是否允许 Connect HTTP GET | 映射为 MCP `idempotentHint`，告知 Agent 重试是否安全 |
-| `sensitive` (`bool`) | 触发 `plugin/std/security/redact` 在日志、OTel、流量录制中自动脱敏 | 阻止敏感凭证/PII 在 Agent 调试摘要与诊断返回中明文回显 |
+| `sensitive` (`bool`) | 触发 `plugin/security/redact` 在日志、OTel、流量录制中自动脱敏 | 阻止敏感凭证/PII 在 Agent 调试摘要与诊断返回中明文回显 |
 | `validate`（长度、正则、枚举、数值范围） | 生成**零反射**强类型 `Validator` 在入口直接拦截非法参数 | 同步导出为 JSON Schema 的 `minLength` / `pattern` / `enum` / `minimum` 约束 |
 | `tool.exposed` / `tool.hidden` / `tool.name` | 无影响 | 控制是否投影为 Agent Tool 及别名覆盖 |
 
@@ -95,11 +95,11 @@ flowchart LR
 
 | 命令 | 核心功能 | 人与 Agent 典型用法 |
 | :--- | :--- | :--- |
-| `argos init` | 初始化标准 Go 1.27 多模块或单服务脚手架（默认零配置文件，按需生成可选示例） | 快速创建符合 Argos 约束的新服务 |
+| `argos init` | 初始化标准 Go 1.27 脚手架（支持 `--layout=flat\|ddd`：扁平单服务或 `domain/application/interfaces/infrastructure` DDD 分层） | 快速创建符合 Argos 约束（含可选 DDD 分层）的新服务 |
 | `argos gen` | 从 `.proto` / JSON Schema 生成 Canonical IR、Go Stub、`ParamBinder`、`Validator`、Typed Mock 与 `tools.manifest.json` | 修改 `.proto` 后一键重生成全套双端产物并校验 `--check` 幂等性 |
 | `argos validate` | 校验 DSL 契约兼容性、HTTP 绑定冲突、GET 幂等性规范及可选 YAML 配置 Schema | CI 与 Agent 修改契约后的静态门禁 |
 | `argos inspect` | 离线检查 IR/二进制包，或在线拉取 `/introspect/manifest` 展示插件 DAG、协议栈、路由表与 Tool Schema | Agent 无需阅读全仓库源码即可获取系统全貌 |
 | `argos call` | 通过动态调用路径直接向目标服务发起任意组装协议请求（Binary TCP / HTTP / Connect / gRPC / MCP） | 人类调试与 Agent 端到端冒烟验证（无需预编译专用客户端） |
 | `argos config schema` | 导出当前框架与已注册插件的完整配置 JSON Schema | 辅助 IDE 自动补全与 Agent 生成合法配置或 `--set` 参数 |
 | `argos config explain` | 合并并解析默认值、可选 YAML、`ARGOS_*` 环境变量与 `--set` 参数，输出生效配置及逐字段来源（自动脱敏） | 排查“为什么某个参数没有生效” |
-| `argos doctor` | 检查 Go 版本（1.27+）、依赖边界门禁（`core/` 零外部依赖、禁止引入 grpc/connect 框架）、`protoc` 等本地工具链健康状态 | 环境诊断与 CI 前置检查 |
+| `argos doctor` | 检查 Go 版本（1.27+）、依赖边界门禁（`core/`/`plugin/` 零外部依赖、禁止引入 grpc/connect 框架）及 DDD `internal/domain` 边界隔离 | 环境诊断与 CI 前置检查 |

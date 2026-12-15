@@ -4,7 +4,7 @@
 
 | 编号 | 决策主题 | 状态 | 核心结论 |
 | :--- | :--- | :--- | :--- |
-| [ADR-0001](0001-stdlib-core-and-module-boundaries.md) | 零依赖标准库内核与按依赖边界分仓 | Accepted | `core/`、`plugin/std/`、`testing/argostest/` 仅依赖 Go 标准库；重依赖按边界拆子 `go.mod` 并由 `go.work` 统一协作 |
+| [ADR-0001](0001-stdlib-core-and-module-boundaries.md) | 零依赖标准库内核与按依赖边界分仓 | Accepted | `core/`、`plugin/`（根 `go.mod`）、`testing/argostest/` 仅依赖 Go 标准库；重依赖按嵌套子 `go.mod` 边界隔离并由 `go.work` 统一协作 |
 | [ADR-0002](0002-protocol-composition-and-two-tier-streams.md) | 协议自由组装模型、两级流与两阶段解码 | Accepted | 显式区分 `ByteStream` 与 `PacketStream`；`Framer` 归属协议层；通过 `OperationLookup`、`ParamBinder`、`Negotiator`、`Correlator` 与 `Peer` 实现全覆盖 |
 | [ADR-0003](0003-native-grpc-and-connect-without-framework-wrappers.md) | 原生组装 gRPC 与 Connect RPC（零框架包装） | Accepted | 基于 Go 1.27 `net/http` 与 Argos 原语原生组装 gRPC/gRPC-Web/Connect RPC，禁止运行时引入 `grpc-go` / `connect-go` |
 | [ADR-0004](0004-static-plugins-and-zero-global-singletons.md) | 纯编译期静态插件与零运行时全局单例 | Accepted | 仅允许无状态 `Descriptor` 静态注册；运行时状态严格隔离在 `*app.App` 并按 DAG 启停与逆序排空 |

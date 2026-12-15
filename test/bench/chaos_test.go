@@ -15,11 +15,11 @@ import (
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/server"
-	"github.com/argos-io/argos/plugin/std/codec/binary"
-	"github.com/argos-io/argos/plugin/std/governance/breaker"
-	"github.com/argos-io/argos/plugin/std/governance/hedging"
-	"github.com/argos-io/argos/plugin/std/governance/retry"
-	"github.com/argos-io/argos/plugin/std/security/redact"
+	"github.com/argos-io/argos/plugin/codec/binary"
+	"github.com/argos-io/argos/plugin/governance/breaker"
+	"github.com/argos-io/argos/plugin/governance/hedging"
+	"github.com/argos-io/argos/plugin/governance/retry"
+	"github.com/argos-io/argos/plugin/security/redact"
 	"github.com/argos-io/argos/testing/argostest"
 )
 

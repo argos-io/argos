@@ -20,10 +20,10 @@ import (
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
 	protocodec "github.com/argos-io/argos/plugin/codec/proto"
-	"github.com/argos-io/argos/plugin/std/codec/binary"
-	"github.com/argos-io/argos/plugin/std/codec/cloudevents"
-	httptransport "github.com/argos-io/argos/plugin/std/transport/http"
-	tcptransport "github.com/argos-io/argos/plugin/std/transport/tcp"
+	"github.com/argos-io/argos/plugin/codec/binary"
+	"github.com/argos-io/argos/plugin/codec/cloudevents"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
+	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
 	"github.com/argos-io/argos/testing/argostest"
 )
 

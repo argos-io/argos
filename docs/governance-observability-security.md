@@ -6,7 +6,7 @@
 
 ## 1. 服务治理与韧性（Governance & Resilience）
 
-所有核心治理能力均首先在 `plugin/std/governance/` 以 **0 第三方依赖**方式提供标准实现，并通过 `core/pipeline.Interceptor` 挂载到 Client/Server/Peer 对称管道中。
+所有核心治理能力均首先在 `plugin/governance/` 以 **0 第三方依赖**方式提供标准实现，并通过 `core/pipeline.Interceptor` 挂载到 Client/Server/Peer 对称管道中。
 
 ### 1.1 命名发现、路由与负载均衡（Client Per-Attempt 层）
 
@@ -27,7 +27,8 @@
   4. `AuthN & AuthZ`：验证凭据注入 `security.Identity` 至 `context.Context`，结合 RBAC/ABAC 与 IR `side_effect` 执行权限检查；
   5. `RateLimit / ConcurrencyLimit`：基于令牌桶 / 并发度 / 自适应背压限流（超限返回 `CodeResourceExhausted` + `RetryAfter`）；
   6. `Validate`：执行零反射 DSL 规则校验（失败返回 `CodeInvalidArgument` + `Remediation`）；
-  7. `Redact(out)`：在日志/Trace/录制出口前脱敏标记 `sensitive` 的字段。
+  7. `ErrorMapper (plugin/governance/errmap)`：对采用 DDD 分层的业务应用，在边界集中将纯 Domain 哨兵/类型错误映射为规范 `*errors.Error`（含 `WithFallback` 内部错误脱敏），保持 `internal/domain` 零框架耦合；
+  8. `Redact(out)`：在日志/Trace/录制出口前脱敏标记 `sensitive` 的字段。
 - **Client 出站链（Logical Call vs Per-Attempt）**：
   - **外层 Logical Call（每次业务调用执行 1 次）**：`OTel Logical Span → DeadlinePropagate → Service RateLimit / Breaker → Retry / Hedging`；
   - **内层 Per-Attempt（每次重试/对冲尝试执行 1 次）**：`Selector (Registry→Router→LB) → CallInfo Inject(Endpoint, Attempt) → Instance Breaker → Validate → OTel Attempt Span + Trace Inject → Codec + Transport → Selector Feedback`。
@@ -61,7 +62,7 @@
 
 ---
 
-## 3. 运行时自省平面（`plugin/std/admin`）
+## 3. 运行时自省平面（`plugin/admin`）
 
 `admin` 插件默认绑定独立隔离端口或 UDS 监听（不与业务流量混用，避免意外公网暴露），为人类运维与 AI Agent 提供机器可读自省能力：
 
@@ -79,11 +80,11 @@
 ## 4. 安全与数据保护（Security）
 
 1. **传输加密与证书热轮转**：
-   - `plugin/std/security/mtls` 提供统一 TLS 1.3 配置与基于 `GetCertificate` / `GetConfigForClient` 的证书无感热轮转，供 `tcp/tls`、`http`、`ws` 等全部传输插件共享。
+   - `plugin/security/mtls` 提供统一 TLS 1.3 配置与基于 `GetCertificate` / `GetConfigForClient` 的证书无感热轮转，供 `tcp/tls`、`http`、`ws` 等全部传输插件共享。
 2. **主体模型（`security.Identity`）**：
    - 严格通过 `context.Context` 传递，区分 **`PrincipalType`：`Human` / `Service` / `Agent`**，并携带 `SubjectID`、`Scopes`、`DelegatedBy`（当 Agent 代表某个人类用户发起委托调用时保留双主体审计上下文）。
 3. **插件化认证（AuthN）与细粒度授权（AuthZ）**：
-   - 认证插件：`plugin/std/security/apikey`、mTLS Peer Cert 映射、`plugin/security/jwt`（独立 `go.mod` 支持 JWKS 自动刷新）。
-   - 授权插件：`plugin/std/security/rbac` 支持基于路径/角色及 IR 语义注解（例如拦截无授权的 `Agent` 主体执行 `side_effect == destructive` 操作，并预留人工审批确认钩子接口）。
+   - 认证插件：`plugin/security/apikey`、mTLS Peer Cert 映射、`plugin/security/jwt`（独立 `go.mod` 支持 JWKS 自动刷新）。
+   - 授权插件：`plugin/security/rbac` 支持基于路径/角色及 IR 语义注解（例如拦截无授权的 `Agent` 主体执行 `side_effect == destructive` 操作，并预留人工审批确认钩子接口）。
 4. **基于 DSL 的自动脱敏（PII Redaction）**：
-   - 凡在 DSL/IR 中标注 `sensitive = true` 的字段（如密码、Token、身份证号、卡号），`plugin/std/security/redact` 确保其在 **结构化日志、OTel Span 属性、错误 `Detail.Debug`、以及 `argostest` 流量录制文件中 100% 脱敏掩码**，绝不依赖开发者手写零散脱敏代码。
+   - 凡在 DSL/IR 中标注 `sensitive = true` 的字段（如密码、Token、身份证号、卡号），`plugin/security/redact` 确保其在 **结构化日志、OTel Span 属性、错误 `Detail.Debug`、以及 `argostest` 流量录制文件中 100% 脱敏掩码**，绝不依赖开发者手写零散脱敏代码。

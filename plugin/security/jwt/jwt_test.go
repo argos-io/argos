@@ -24,7 +24,7 @@ import (
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/plugin/security/jwt"
-	"github.com/argos-io/argos/plugin/std/security/rbac"
+	"github.com/argos-io/argos/plugin/security/rbac"
 )
 
 func padBytes(b []byte, size int) []byte {

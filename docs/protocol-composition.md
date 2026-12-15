@@ -74,7 +74,7 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 ### 3.1 栈 1：自定义二进制 RPC（TCP / TLS / UDS / In-Memory）
 
 - **DSL / IR**：`.proto`（`Service/Method` + `Pattern`）
-- **Transport**：`plugin/std/transport/{tcp,tls,uds}` 或内存 `BytePipe`
+- **Transport**：`plugin/transport/{tcp,tls,uds}` 或内存 `BytePipe`
 - **Framer**：`LengthPrefixedFramer`（4 字节魔数/长度 + FrameType 区分 `Control` / `Data` / `StreamChunk` / `EndStream`）
 - **Session & Correlator**：`ControlHandler` 处理心跳 `PING/PONG` 帧；`ID Correlator` 基于 uint64 `StreamID` 在单连接上支持 100+ 并发乱序 RPC 与多路全双工流
 - **Codec Pipeline**：`BinaryCodec` + 可热插拔 `Serializer`（`proto` ↔ `json`）+ 可热插拔 `Compressor`（`none` ↔ `gzip`）
@@ -82,7 +82,7 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 ### 3.2 栈 2：HTTP/REST + SSE
 
 - **DSL / IR**：同一份 `.proto`（附 HTTP Binding 注解：Method、Path 模板、Query/Header 映射）或 JSON Schema
-- **Transport**：`plugin/std/transport/http`（Go 1.27 `net/http`）
+- **Transport**：`plugin/transport/http`（Go 1.27 `net/http`）
 - **Framer**：Unary 使用 `WholeBodyFramer`（受 `MaxRecvMsgSize` 保护）；`ServerStream` 使用 `SSEFramer`（按 `event:` / `id:` / `data:` 帧切分并在每帧执行 `Flush()`）
 - **Codec Pipeline**：`HTTPJSONCodec` + `ParamBinder` + `json`/`protojson` Serializer；将 Argos 16 规范错误码映射为标准 HTTP Status（`400/401/403/404/409/429/499/500/501/503/504`）与结构化 JSON 错误体
 
@@ -90,8 +90,8 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 
 - **DSL / IR**：同一份业务 IR 按默认投影规则生成 MCP `tools/list` 清单（JSON Schema + Annotations + `Remediation` 错误说明）
 - **Transport 与 Framer 组合**：
-  - 本地进程模式：`plugin/std/transport/stdio` + `NDJSONFramer`（换行符分隔 JSON，Strict 禁用嵌入式裸换行）
-  - 远程 HTTP 模式：`plugin/std/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json` 或 `text/event-stream`；`GET /mcp` 打开长驻 SSE 推送通道；通过 `Mcp-Session-Id` 管理有状态会话）
+  - 本地进程模式：`plugin/transport/stdio` + `NDJSONFramer`（换行符分隔 JSON，Strict 禁用嵌入式裸换行）
+  - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json` 或 `text/event-stream`；`GET /mcp` 打开长驻 SSE 推送通道；通过 `Mcp-Session-Id` 管理有状态会话）
 - **Session & Peer**：`MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ 双向 `Peer`（支持 Server 反向发起 `sampling/createMessage` 或通知）
 
 ### 3.4 栈 4：原生 gRPC & gRPC-Web（零引入 `google.golang.org/grpc`）
@@ -108,13 +108,13 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
   - 二进制头（`-bin` 后缀）统一调用 `core/protocol/binmeta`（发射无填充 Base64，接收兼容有/无填充）；
   - `Grpc-Timeout` 按协议单位（`H`/`M`/`S`/`m`/`u`/`n`）双向无损换算 `context.Deadline()`。
 - **Go 1.27 `net/http` 关键工程坑点与标准解法**：
-  1. **Client 流式防死锁**：`http.Client.Do(req)` 会阻塞直到服务端发回响应头，但 BidiStream / ClientStream 下服务端可能先读请求消息再写头。`plugin/std/transport/http` 的 Client 实现**必须使用 `io.Pipe()` 作为 `req.Body` 并在独立 goroutine 异步调用 `http.Client.Do(req)`**，通过 `respReady` channel 懒等待响应头到达（在首条 `ReadPacket` 或 `CloseWrite` 之后触发）。
+  1. **Client 流式防死锁**：`http.Client.Do(req)` 会阻塞直到服务端发回响应头，但 BidiStream / ClientStream 下服务端可能先读请求消息再写头。`plugin/transport/http` 的 Client 实现**必须使用 `io.Pipe()` 作为 `req.Body` 并在独立 goroutine 异步调用 `http.Client.Do(req)`**，通过 `respReady` channel 懒等待响应头到达（在首条 `ReadPacket` 或 `CloseWrite` 之后触发）。
   2. **禁用隐式传输解压**：`http.Transport` **必须设置 `DisableCompression: true`**，确保由 `gRPCCodec` 依据 `Grpc-Encoding` 显式执行消息级解压，并严格避免对空响应体执行解压。
   3. **全双工与实时 Flush**：Server 端对流式响应通过 `http.NewResponseController(w).EnableFullDuplex()`（若支持）开启全双工，并在每写入一帧 `envelope5` 后立即调用 `Flush()`。
   4. **Trailers-Only 与普通 Trailers**：
      - 处理错误发生在尚未写任何响应 Body 之前时，gRPC Server 必须支持 **Trailers-Only** 响应：直接在响应 Header 中写入 `Grpc-Status`、`Grpc-Message`（Percent-Encoded）、`Grpc-Status-Details-Bin` 而不写任何 Body；
      - 正常响应之后发送 Trailers 时，Server 通过 `http.TrailerPrefix`（`"Trailer:"` 预声明）写入并在结束前 Flush。
-  5. **无损 Error Details（`google.rpc.Status`）**：`plugin/std/codec/grpc` 内置零依赖的最小 Protobuf Wire 编解码器处理 `google.rpc.Status`（`code=1, message=2, details=3`）与 `errors.Detail{Type, Value}` 互转；引入 `plugin/codec/proto` 后可进一步将标准 `google.rpc.*` Detail 自动解析填充到 `Detail.Debug`。
+  5. **无损 Error Details（`google.rpc.Status`）**：`plugin/codec/grpc` 内置零依赖的最小 Protobuf Wire 编解码器处理 `google.rpc.Status`（`code=1, message=2, details=3`）与 `errors.Detail{Type, Value}` 互转；引入 `plugin/codec/proto` 后可进一步将标准 `google.rpc.*` Detail 自动解析填充到 `Detail.Debug`。
 
 ### 3.5 栈 5：原生 Connect RPC（零引入 `connectrpc.com/connect`）
 

@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/argos-io/argos/core v0.0.0
-	github.com/argos-io/argos/plugin/std v0.0.0
+	github.com/argos-io/argos/plugin v0.0.0
 	github.com/argos-io/argos/testing/argostest v0.0.0
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
@@ -25,6 +25,6 @@ require (
 
 replace (
 	github.com/argos-io/argos/core => ../../../core
-	github.com/argos-io/argos/plugin/std => ../../std
+	github.com/argos-io/argos/plugin => ../..
 	github.com/argos-io/argos/testing/argostest => ../../../testing/argostest
 )

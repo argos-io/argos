@@ -20,7 +20,7 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/naming"
 	"github.com/argos-io/argos/plugin/naming/k8s"
-	"github.com/argos-io/argos/plugin/std/naming/static"
+	"github.com/argos-io/argos/plugin/naming/static"
 )
 
 func boolPtr(v bool) *bool    { return &v }

@@ -26,13 +26,13 @@ import (
 	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/server"
 	yamlconfig "github.com/argos-io/argos/plugin/config/yaml"
-	"github.com/argos-io/argos/plugin/std/admin"
-	connectcodec "github.com/argos-io/argos/plugin/std/codec/connect"
-	grpccodec "github.com/argos-io/argos/plugin/std/codec/grpc"
-	"github.com/argos-io/argos/plugin/std/codec/httpjson"
-	"github.com/argos-io/argos/plugin/std/codec/mcp"
-	"github.com/argos-io/argos/plugin/std/governance/recovery"
-	httptransport "github.com/argos-io/argos/plugin/std/transport/http"
+	"github.com/argos-io/argos/plugin/admin"
+	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
+	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
+	"github.com/argos-io/argos/plugin/codec/httpjson"
+	"github.com/argos-io/argos/plugin/codec/mcp"
+	"github.com/argos-io/argos/plugin/governance/recovery"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
 )
 
 // CreateOrderRequest demonstrates zero-reflection HTTP path binding and validation.

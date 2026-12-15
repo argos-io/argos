@@ -19,7 +19,7 @@ import (
 	"github.com/argos-io/argos/core/protocol"
 	"github.com/argos-io/argos/core/protocol/binmeta"
 	"github.com/argos-io/argos/core/transport"
-	jsoncodec "github.com/argos-io/argos/plugin/std/codec/json"
+	jsoncodec "github.com/argos-io/argos/plugin/codec/json"
 )
 
 const (
