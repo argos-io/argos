@@ -81,17 +81,21 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 
 ### 3.2 栈 2：HTTP/REST + SSE
 
-- **DSL / IR**：同一份 `.proto`（附 HTTP Binding 注解：Method、Path 模板、Query/Header 映射）或 JSON Schema
-- **Transport**：`plugin/transport/http`（Go 1.27 `net/http`）
+- **DSL / IR**：同一份 `.proto`（附 HTTP Binding 注解：Method、Path 模板、显式 `HTTP.Params` 映射）或 JSON Schema
+- **Transport**：`plugin/transport/http`（Go 1.27 `net/http`，默认配置安全 `ReadHeaderTimeout`/`IdleTimeout`/`MaxHeaderBytes`，可通过 `WithReadHeaderTimeout`/`WithIdleTimeout`/`WithMaxHeaderBytes` 调整）
 - **Framer**：Unary 使用 `WholeBodyFramer`（受 `MaxRecvMsgSize` 保护）；`ServerStream` 使用 `SSEFramer`（按 `event:` / `id:` / `data:` 帧切分并在每帧执行 `Flush()`）
-- **Codec Pipeline**：`HTTPJSONCodec` + `ParamBinder` + `json`/`protojson` Serializer；将 Argos 16 规范错误码映射为标准 HTTP Status（`400/401/403/404/409/429/499/500/501/503/504`）与结构化 JSON 错误体
+- **Codec Pipeline**：`HTTPJSONCodec` + 零反射 `ParamBinder` + `json`/`protojson` Serializer；将 Argos 16 规范错误码映射为标准 HTTP Status（`400/401/403/404/409/429/499/500/501/503/504`）与结构化 JSON 错误体，并屏蔽保留/逐跳响应头防止头注入。
+- **严格声明式参数绑定边界**：仅绑定在契约 `HTTP.Params` 中显式声明的参数（支持 `ParamPath` / `ParamQuery` / `ParamHeader` / `ParamCookie`），按两阶段顺序执行——先绑定 `header`/`cookie`/`query`，最后绑定 `path` 确保路径参数始终高于 Body/Query/Header 优先级；若契约未声明 `HTTP.Params`，仅绑定路由模板中的路径参数，**绝不允许未声明的 Query 或 HTTP Header 覆盖 JSON Body 字段**。
 
 ### 3.3 栈 3：Agent 双向协议（MCP）
 
-- **DSL / IR**：同一份业务 IR 按默认投影规则生成 MCP `tools/list` 清单（JSON Schema + Annotations + `Remediation` 错误说明）
+- **DSL / IR**：同一份业务 IR 按默认投影规则生成 MCP `tools/list` 清单（JSON Schema + Annotations + `Remediation` 错误说明；未声明 `side_effect` 且非幂等的操作保守标记 `destructiveHint: true`）
 - **Transport 与 Framer 组合**：
   - 本地进程模式：`plugin/transport/stdio` + `NDJSONFramer`（换行符分隔 JSON，Strict 禁用嵌入式裸换行）
-  - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json` 或 `text/event-stream`；`GET /mcp` 打开长驻 SSE 推送通道；通过 `Mcp-Session-Id` 管理有状态会话）
+  - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json` 或 `text/event-stream`；`GET /mcp` 打开长驻 SSE 推送通道；`DELETE /mcp` 终止指定会话并返回 `204 No Content`）
+- **Streamable HTTP 会话安全与 Origin 校验（实例自有，零全局单例）**：
+  - **有状态会话表**：`initialize` 创建会话并签发 `Mcp-Session-Id`，内置空闲过期 `WithSessionIdleTTL`（默认 `30m`）与容量上限 `WithMaxSessions`（默认 `10_000`，满额先驱逐过期会话，仍满则返回 HTTP `503`）；客户端携带未知或已过期 `Mcp-Session-Id` 时返回 HTTP `404`；可选 `WithRequireSession(true)` 强制后续请求必须携带有效会话 ID；`DELETE /mcp` 缺头返回 `400`、无效会话返回 `404`。
+  - **防 DNS Rebinding / CSRF 的 Origin 策略**：支持 `WithAllowedOrigins(...)` 显式白名单；未显式配置且监听在回环地址（通过 `plugin/transport/http` 写入 `StreamHead.Attrs["local_addr"]` 识别）时，自动拒绝非 loopback Origin 请求并返回 HTTP `403`。
 - **Session & Peer**：`MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ 双向 `Peer`（支持 Server 反向发起 `sampling/createMessage` 或通知）
 
 ### 3.4 栈 4：原生 gRPC & gRPC-Web（零引入 `google.golang.org/grpc`）
@@ -100,12 +104,12 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 
 - **HTTP/2 与明文 `h2c` 配置**：
   - Server 与 Client 传输层均使用 Go 1.27 原生 `http.Protocols` 配置 `SetHTTP1(true)`、`SetHTTP2(true)` 与 `SetUnencryptedHTTP2(true)`（仅在配置启用明文 h2c 时开启）。
-- **帧封装**：复用共享的 `core/protocol/envelope5`（1 字节标志位 + 4 字节大端长度）：
+- **帧封装**：复用共享的 `core/protocol/envelope5`（1 字节标志位 + 4 字节大端长度；默认强制 `DefaultMaxRecvMsgSize` 并采用增量扩容防伪造超大 length 前缀触发单次巨额内存分配）：
   - gRPC：`bit0`（`0x01`）表示负载由 `Grpc-Encoding` 压缩；
   - gRPC-Web：`bit7`（`0x80`）帧表示内嵌 HTTP Trailers 文本帧（解决浏览器/HTTP1.1 无法读取 HTTP Trailer 的限制）。
 - **编解码与元数据**：
   - `Content-Type` 动态识别 `application/grpc` / `application/grpc+proto` / `application/grpc+json` / `application/grpc-web*`；
-  - 二进制头（`-bin` 后缀）统一调用 `core/protocol/binmeta`（发射无填充 Base64，接收兼容有/无填充）；
+  - 二进制头（`-bin` 后缀）统一调用 `core/protocol/binmeta`（发射无填充 Base64，接收兼容有/无填充）；响应头导出遵循保留头黑名单过滤（不覆盖 `content-type`、`grpc-status` 等协议关键头）；
   - `Grpc-Timeout` 按协议单位（`H`/`M`/`S`/`m`/`u`/`n`）双向无损换算 `context.Deadline()`。
 - **Go 1.27 `net/http` 关键工程坑点与标准解法**：
   1. **Client 流式防死锁**：`http.Client.Do(req)` 会阻塞直到服务端发回响应头，但 BidiStream / ClientStream 下服务端可能先读请求消息再写头。`plugin/transport/http` 的 Client 实现**必须使用 `io.Pipe()` 作为 `req.Body` 并在独立 goroutine 异步调用 `http.Client.Do(req)`**，通过 `respReady` channel 懒等待响应头到达（在首条 `ReadPacket` 或 `CloseWrite` 之后触发）。
@@ -130,15 +134,17 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **JSON Fidelity（`protojson`）与 RPC Preset**：
   - 对 Protobuf 服务，JSON 模式默认选用 `plugin/codec/proto/protojson`（严格遵守 Proto3 JSON 规范：`camelCase` 字段名、`int64` 字符串化、`google.protobuf.Timestamp`/`Duration`/`Any`/`oneof` 规范格式），确保与官方 `connect-go` 客户端/服务端 100% 字节级语义互通；同时 `plugin/codec/proto` 提供一行式的 RPC Preset/Bundle 辅助函数，一键装配 gRPC/Connect + `proto`/`protojson`/`gzip` 栈，与 `protoc-gen-go` 生成的 `.pb.go` 无缝衔接。
 - **可选 WebSocket Streaming（`plugin/transport/ws`）**：
-  - 针对浏览器环境或仅有 HTTP/1.1 基础设施的 ClientStream / BidiStream，协议子协议协商 `connectrpc.1+proto` / `connectrpc.1+json`，单连接承载单次 RPC，支持单字节帧前缀（`M` Leading Metadata JSON 数组、`B` 业务帧［`+proto` 为 Binary 帧、`+json` 为 Text 帧］、`C` Client End-of-Stream、`S` Server `EndStreamResponse` JSON）。
+  - 针对浏览器环境或仅有 HTTP/1.1 基础设施的 ClientStream / BidiStream，协议子协议协商 `connectrpc.1+proto` / `connectrpc.1+json`，单连接承载单次 RPC，支持单字节帧前缀（`M` Leading Metadata JSON 数组、`B` 业务帧［`+proto` 为 Binary 帧、`+json` 为 Text 帧］、`C` Client End-of-Stream、`S` Server `EndStreamResponse` JSON）；服务端支持 `WithAllowedOrigins` 跨站 Origin 白名单控制。
 
 ### 3.6 栈 6：异步事件与消息队列（MQ / CloudEvents）
 
-- **Transport**：`testing/argostest` In-Memory Broker（M2）与 `plugin/transport/{nats,kafka}`（M4）
+- **Transport**：`testing/argostest` In-Memory Broker（M2）与 `plugin/transport/{nats,kafka}`（M4），入站帧统一受 `transport.LimitRecv` 大小边界保护。
 - **Codec Pipeline**：`CloudEventsCodec`（`structured` 或 `binary` 模式，规范映射 `ce_id`, `ce_source`, `ce_type`, `ce_traceparent`）+ `proto`/`json` Serializer
-- **投递与异步关联**：
-  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，默认由 `Server` 中间件或业务显式确认（未捕获错误按重试策略决定 `Nack` 或进死信）；
-  - 出站支持 `OneWay` Pub/Sub 与 MQ 异步 Request-Reply（附带 `ReplyTo` + `CorrelationID`，经由 `protocol.Correlator` 双通道回收响应）。
+- **投递语义、水位线提交与回复安全边界**：
+  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，并受 `WithMaxRedeliveries` 保护避免毒丸无限重投；
+  - **Kafka 分区连续水位线提交**：`plugin/transport/kafka` 内置按 `(Topic, Partition)` 追踪的 `watermarkTracker`，允许消息并发乱序处理，但**仅提交从最低未完成 offset 起连续已确认的前缀**（并在分区 Rebalance `OnPartitionsRevoked` 时清理状态），严格保证 At-Least-Once 不因乱序 `Ack` 跳过未处理消息；
+  - **NATS JetStream 校验不覆盖**：启动时若目标 Stream 已存在，默认仅校验其 `Subjects` 是否覆盖当前订阅主题（不覆盖则以 `CodeFailedPrecondition` + `Remediation` 快速失败），**绝不静默调用 `UpdateStream` 覆盖运维侧保留策略/副本数**（仅当显式配置 `WithStreamUpdate(true)` 时才自动更新）；
+  - **服务端 `reply_to` 目标前缀白名单（防消息重定向滥用）**：Request-Reply 模式下，服务端向 `mq.reply_to` 回包前强制校验目标主题是否命中 `WithAllowedReplyPrefixes`（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`），未命中目标将被拒绝并记告警日志，防止恶意生产者把响应重定向到任意内部命令主题。
 
 ---
 

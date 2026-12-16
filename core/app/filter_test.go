@@ -91,7 +91,9 @@ func (r *reloadableFilter) WrapUnary(next pipeline.Handler) pipeline.Handler {
 	}
 }
 
-func (r *reloadableFilter) WrapStream(next pipeline.StreamHandler) pipeline.StreamHandler { return next }
+func (r *reloadableFilter) WrapStream(next pipeline.StreamHandler) pipeline.StreamHandler {
+	return next
+}
 
 type counterFactoryPlugin struct {
 	created   atomic.Int32
@@ -292,7 +294,7 @@ func TestAppFilterProviderDecoupledDAGVsPriorityAndHotReload(t *testing.T) {
 	err := a.Reload(t.Context(), func(draft *config.Store) error {
 		draft.SetOverride("filters.server", []map[string]any{
 			{
-				"name": "rl-destructive",
+				"name":   "rl-destructive",
 				"plugin": "interceptor/ratelimit",
 				"match": map[string]any{
 					"side_effects":    []string{"destructive"},
@@ -505,4 +507,3 @@ func TestAppFilterIsolationPacketFilterFactoryAndRollback(t *testing.T) {
 		t.Fatalf("App 2 should remain isolated from App 1 rollback")
 	}
 }
-

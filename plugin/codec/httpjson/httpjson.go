@@ -4,13 +4,14 @@
 package httpjson
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"context"
 
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
@@ -88,9 +89,9 @@ func (p *Protocol) NewFramer() transport.Framer {
 	}
 }
 
-func (p *Protocol) Codec() codec.EnvelopeCodec        { return p.codec }
-func (p *Protocol) CodecRegistry() *codec.Registry    { return p.reg }
-func (p *Protocol) Handshaker() protocol.Handshaker   { return nil }
+func (p *Protocol) Codec() codec.EnvelopeCodec              { return p.codec }
+func (p *Protocol) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return nil }
 
 type httpStreamFramer struct {
@@ -161,9 +162,9 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 	}
 	if !found && lookup != nil {
 		return &message.Envelope{
-			Meta: head.Headers.Clone(),
-		}, nil, errors.Newf(errors.CodeNotFound, "no HTTP route matched %s %s", head.Method, head.Path).
-			WithDomain(errors.DomainProtocol)
+				Meta: head.Headers.Clone(),
+			}, nil, errors.Newf(errors.CodeNotFound, "no HTTP route matched %s %s", head.Method, head.Path).
+				WithDomain(errors.DomainProtocol)
 	}
 
 	payload := pkt.Payload
@@ -207,15 +208,8 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 				return nil, spec, err
 			}
 		}
-		for k, v := range pathParams {
-			m[k] = v
-		}
-		for k, vals := range head.Query {
-			if len(vals) == 1 {
-				m[k] = vals[0]
-			} else if len(vals) > 1 {
-				m[k] = vals
-			}
+		if err := bindHTTPParamsMap(m, spec, pathParams, head); err != nil {
+			return nil, spec, err
 		}
 		body = m
 	}
@@ -240,14 +234,33 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 	}, spec, nil
 }
 
-func (EnvelopeCodec) EncodeResponse(_ context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	ser := reg.DefaultSerializer
 	if ser == nil {
 		ser = jsoncodec.Serializer{}
 	}
 	headers := make(message.Metadata)
 	if env != nil {
+		var reqCookies []string
+		if ctx != nil {
+			if reqHead, ok := transport.StreamHeadFromContext(ctx); ok {
+				reqCookies = reqHead.Headers.Values("set-cookie")
+			}
+		}
 		for k, vals := range env.Meta {
+			// On error paths core passes the REQUEST envelope; never reflect
+			// framing, credential or request-only headers back to the client.
+			if isUnsafeResponseHeader(k) {
+				continue
+			}
+			if len(reqCookies) > 0 && strings.EqualFold(k, "set-cookie") {
+				// Clients never legitimately send Set-Cookie: drop values that
+				// came from the request, keep handler-set cookies.
+				vals = slices.DeleteFunc(slices.Clone(vals), func(v string) bool { return slices.Contains(reqCookies, v) })
+				if len(vals) == 0 {
+					continue
+				}
+			}
 			headers.Set(k, vals...)
 		}
 	}
@@ -264,7 +277,8 @@ func (EnvelopeCodec) EncodeResponse(_ context.Context, env *message.Envelope, re
 			Details:     ae.Details,
 		})
 		if err != nil {
-			return nil, err
+			return nil, errors.Wrap(errors.CodeInternal, "failed to marshal HTTP error body", err).
+				WithDomain(errors.DomainProtocol)
 		}
 		return &transport.Packet{
 			Headers: headers,
@@ -305,13 +319,16 @@ func (EnvelopeCodec) EncodeResponse(_ context.Context, env *message.Envelope, re
 	}
 
 	headers.Set("content-type", ser.ContentType())
-	if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 {
+	// Only compress when the client advertised support for the encoding via
+	// the request Accept-Encoding header (RFC 9110 §12.5.3).
+	if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 && clientAcceptsEncoding(ctx, comp.Name()) {
 		compressed, err := comp.Compress(payload)
 		if err != nil {
 			return nil, err
 		}
 		payload = compressed
 		headers.Set("content-encoding", comp.Name())
+		headers.Add("vary", "Accept-Encoding")
 	}
 
 	return &transport.Packet{
@@ -321,7 +338,86 @@ func (EnvelopeCodec) EncodeResponse(_ context.Context, env *message.Envelope, re
 	}, nil
 }
 
+// clientAcceptsEncoding reports whether the inbound request (from the
+// transport.StreamHead stored in ctx by core/server) accepts encoding name.
+func clientAcceptsEncoding(ctx context.Context, name string) bool {
+	if ctx == nil {
+		return false
+	}
+	head, ok := transport.StreamHeadFromContext(ctx)
+	if !ok {
+		return false
+	}
+	return acceptsEncoding(head.Headers.Values("accept-encoding"), name)
+}
+
+// acceptsEncoding parses Accept-Encoding values (comma separated, optional
+// ;q= weights; q=0 means "not acceptable") and reports whether name or "*"
+// is acceptable.
+func acceptsEncoding(values []string, name string) bool {
+	accepted := false
+	for _, v := range values {
+		for _, part := range strings.Split(v, ",") {
+			coding, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+			coding = strings.TrimSpace(coding)
+			if !strings.EqualFold(coding, name) && coding != "*" {
+				continue
+			}
+			q := 1.0
+			for _, p := range strings.Split(params, ";") {
+				k, val, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
+						q = f
+					}
+				}
+			}
+			if strings.EqualFold(coding, name) {
+				// An explicit entry for the coding overrides "*".
+				return q > 0
+			}
+			accepted = q > 0
+		}
+	}
+	return accepted
+}
+
+// isUnsafeResponseHeader reports whether a metadata key must never be copied
+// into HTTP response headers: hop-by-hop and framing headers (owned by the
+// transport/codec), credentials and request-only headers that would otherwise
+// be reflected when core encodes an error against the request envelope.
+func isUnsafeResponseHeader(k string) bool {
+	k = strings.ToLower(k)
+	switch k {
+	case "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+		"content-length", "content-encoding", "content-type",
+		"host", "authorization", "proxy-authorization", "cookie",
+		"forwarded", "user-agent",
+		"x-argos-caller", "x-argos-deadline-ms":
+		return true
+	}
+	return strings.HasPrefix(k, ":") ||
+		strings.HasPrefix(k, "proxy-") ||
+		strings.HasPrefix(k, "x-forwarded-") ||
+		strings.HasPrefix(k, "accept")
+}
+
+// isHopByHopOrFramingHeader reports headers that must never be copied from
+// metadata into an outbound request: hop-by-hop headers (RFC 9110 §7.6.1),
+// message framing and body encoding, which the codec/transport set themselves.
+func isHopByHopOrFramingHeader(k string) bool {
+	switch strings.ToLower(k) {
+	case "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+		"content-length", "content-encoding", "content-type", "host", "accept-encoding":
+		return true
+	}
+	return strings.HasPrefix(k, ":")
+}
+
 func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	if env == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "httpjson: nil request envelope").WithDomain(errors.DomainProtocol)
+	}
 	ser := reg.DefaultSerializer
 	if ser == nil {
 		ser = jsoncodec.Serializer{}
@@ -340,7 +436,16 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 
 	var query url.Values
 	var payload []byte
-	headers := env.Meta.Clone()
+	headers := make(message.Metadata, len(env.Meta))
+	for k, vals := range env.Meta {
+		// Framing/hop-by-hop headers are owned by the codec and transport; a
+		// stale value (e.g. content-encoding from a forwarded message) would
+		// otherwise mismatch the actual body encoding.
+		if isHopByHopOrFramingHeader(k) {
+			continue
+		}
+		headers.Set(k, vals...)
+	}
 	attrs := map[string]string{
 		attrHTTPMethod: method,
 		attrHTTPPath:   path,
@@ -390,6 +495,16 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 	if len(query) > 0 {
 		attrs[attrHTTPQuery] = query.Encode()
 	}
+
+	// The HTTP transport runs with DisableCompression: true, so the codec owns
+	// Accept-Encoding: advertise exactly the configured compressor (or
+	// identity), overriding any stale value carried in metadata (e.g. a
+	// forwarded inbound request) that this registry could not decode.
+	acceptEnc := "identity"
+	if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" {
+		acceptEnc = comp.Name()
+	}
+	headers.Set("accept-encoding", acceptEnc)
 
 	if attrs[attrHTTPNoBody] != "true" {
 		headers.Set("content-type", ser.ContentType())
@@ -456,8 +571,12 @@ func (EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStream
 				WithRemediation(eb.Remediation).
 				WithDetails(eb.Details...)
 		}
-		return nil, errors.Newf(HTTPStatusToCode(status), "HTTP error %d", status).
-			WithDomain(errors.DomainProtocol)
+		code := HTTPStatusToCode(status)
+		return nil, errors.Newf(code, "HTTP error %d", status).
+			WithDomain(errors.DomainProtocol).
+			// 502/503/504 mean the request likely never reached a healthy
+			// upstream: mark them retryable so governance may retry.
+			WithRetryable(code == errors.CodeUnavailable)
 	}
 
 	ct := head.Headers.Get("content-type")
@@ -557,10 +676,10 @@ func HTTPStatusToCode(status int) errors.Code {
 		return errors.CodeCanceled
 	case http.StatusNotImplemented:
 		return errors.CodeUnimplemented
-	case http.StatusServiceUnavailable:
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		// Per the gRPC HTTP-to-status mapping, gateway errors are transient
+		// availability failures (the request may not have reached the server).
 		return errors.CodeUnavailable
-	case http.StatusGatewayTimeout:
-		return errors.CodeDeadlineExceeded
 	default:
 		return errors.CodeInternal
 	}
@@ -568,18 +687,13 @@ func HTTPStatusToCode(status int) errors.Code {
 
 func bindHTTPParams(binder codec.ParamBinder, spec *contract.OperationSpec, pathParams map[string]string, head transport.StreamHead) error {
 	if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil && len(spec.Operation.HTTP.Params) > 0 {
+		// Pass 1: bind declared non-path parameters (header, cookie, query) so
+		// undeclared query/headers can never override body fields.
 		for _, pb := range spec.Operation.HTTP.Params {
-			var vals []string
-			switch pb.Source {
-			case contract.ParamPath:
-				if v, ok := pathParams[pb.Name]; ok {
-					vals = []string{v}
-				}
-			case contract.ParamQuery:
-				vals = head.Query[pb.Name]
-			case contract.ParamHeader:
-				vals = head.Headers.Values(pb.Name)
+			if pb.Source == contract.ParamPath {
+				continue
 			}
+			vals := extractParamValues(pb.Source, pb.Name, pathParams, head)
 			if len(vals) == 0 && pb.Required {
 				return errors.Newf(errors.CodeInvalidArgument, "missing required %s parameter %q", pb.Source.String(), pb.Name).
 					WithRemediation("Provide the required " + pb.Source.String() + " parameter " + pb.Name + ".")
@@ -590,26 +704,112 @@ func bindHTTPParams(binder codec.ParamBinder, spec *contract.OperationSpec, path
 				}
 			}
 		}
+		// Pass 2: bind declared path parameters last so path always wins on conflict.
+		for _, pb := range spec.Operation.HTTP.Params {
+			if pb.Source != contract.ParamPath {
+				continue
+			}
+			vals := extractParamValues(contract.ParamPath, pb.Name, pathParams, head)
+			if len(vals) == 0 && pb.Required {
+				return errors.Newf(errors.CodeInvalidArgument, "missing required %s parameter %q", pb.Source.String(), pb.Name).
+					WithRemediation("Provide the required " + pb.Source.String() + " parameter " + pb.Name + ".")
+			}
+			if len(vals) > 0 {
+				if err := binder.BindParam(contract.ParamPath, pb.Name, vals); err != nil {
+					return errors.Wrap(errors.CodeInvalidArgument, "invalid parameter "+pb.Name, err)
+				}
+			}
+		}
 		return nil
 	}
 
-	// Best-effort automatic binding when explicit Params metadata isn't listed.
+	// When HTTP.Params is omitted, bind only placeholders explicitly matched from
+	// the route path template; never let undeclared query/header parameters override
+	// fields decoded from the JSON body.
 	for k, v := range pathParams {
 		if err := binder.BindParam(contract.ParamPath, k, []string{v}); err != nil {
 			return errors.Wrap(errors.CodeInvalidArgument, "invalid path parameter "+k, err)
 		}
 	}
-	for k, vals := range head.Query {
-		if err := binder.BindParam(contract.ParamQuery, k, vals); err != nil {
-			return errors.Wrap(errors.CodeInvalidArgument, "invalid query parameter "+k, err)
+	return nil
+}
+
+func bindHTTPParamsMap(m map[string]any, spec *contract.OperationSpec, pathParams map[string]string, head transport.StreamHead) error {
+	setVals := func(name string, vals []string) {
+		if len(vals) == 1 {
+			m[name] = vals[0]
+		} else if len(vals) > 1 {
+			m[name] = vals
 		}
 	}
-	for k, vals := range head.Headers {
-		if err := binder.BindParam(contract.ParamHeader, k, vals); err != nil {
-			return errors.Wrap(errors.CodeInvalidArgument, "invalid header parameter "+k, err)
+	if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil && len(spec.Operation.HTTP.Params) > 0 {
+		for _, pb := range spec.Operation.HTTP.Params {
+			if pb.Source == contract.ParamPath {
+				continue
+			}
+			vals := extractParamValues(pb.Source, pb.Name, pathParams, head)
+			if len(vals) == 0 && pb.Required {
+				return errors.Newf(errors.CodeInvalidArgument, "missing required %s parameter %q", pb.Source.String(), pb.Name).
+					WithRemediation("Provide the required " + pb.Source.String() + " parameter " + pb.Name + ".")
+			}
+			if len(vals) > 0 {
+				setVals(pb.Name, vals)
+			}
 		}
+		for _, pb := range spec.Operation.HTTP.Params {
+			if pb.Source != contract.ParamPath {
+				continue
+			}
+			vals := extractParamValues(contract.ParamPath, pb.Name, pathParams, head)
+			if len(vals) == 0 && pb.Required {
+				return errors.Newf(errors.CodeInvalidArgument, "missing required %s parameter %q", pb.Source.String(), pb.Name).
+					WithRemediation("Provide the required " + pb.Source.String() + " parameter " + pb.Name + ".")
+			}
+			if len(vals) > 0 {
+				setVals(pb.Name, vals)
+			}
+		}
+		return nil
+	}
+	// No explicit Params list: bind only route template path parameters (path wins over body).
+	for k, v := range pathParams {
+		m[k] = v
 	}
 	return nil
+}
+
+func extractParamValues(src contract.ParamSource, name string, pathParams map[string]string, head transport.StreamHead) []string {
+	switch src {
+	case contract.ParamPath:
+		if v, ok := pathParams[name]; ok {
+			return []string{v}
+		}
+	case contract.ParamQuery:
+		return head.Query[name]
+	case contract.ParamHeader:
+		return head.Headers.Values(name)
+	case contract.ParamCookie:
+		return cookieValues(head.Headers.Values("cookie"), name)
+	}
+	return nil
+}
+
+func cookieValues(cookieHeaders []string, name string) []string {
+	if len(cookieHeaders) == 0 {
+		return nil
+	}
+	hdr := make(http.Header, 1)
+	for _, h := range cookieHeaders {
+		hdr.Add("Cookie", h)
+	}
+	req := http.Request{Header: hdr}
+	var out []string
+	for _, c := range req.Cookies() {
+		if c.Name == name {
+			out = append(out, c.Value)
+		}
+	}
+	return out
 }
 
 func expandPathTemplate(tmpl string, fields map[string]any) (string, []string) {

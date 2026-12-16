@@ -28,13 +28,13 @@ import (
 )
 
 type wireMsg struct {
-	Service string          `json:"service"`
-	Method  string          `json:"method"`
+	Service string           `json:"service"`
+	Method  string           `json:"method"`
 	Meta    message.Metadata `json:"meta,omitempty"`
-	ErrCode string          `json:"err_code,omitempty"`
-	ErrMsg  string          `json:"err_msg,omitempty"`
-	Retry   bool            `json:"retry,omitempty"`
-	Body    json.RawMessage `json:"body,omitempty"`
+	ErrCode string           `json:"err_code,omitempty"`
+	ErrMsg  string           `json:"err_msg,omitempty"`
+	Retry   bool             `json:"retry,omitempty"`
+	Body    json.RawMessage  `json:"body,omitempty"`
 }
 
 type simpleJSONProto struct {
@@ -49,12 +49,12 @@ func newSimpleJSONProto() *simpleJSONProto {
 	return &simpleJSONProto{reg: reg}
 }
 
-func (p *simpleJSONProto) Name() string                           { return "simple-json" }
-func (p *simpleJSONProto) Match(transport.StreamHead) bool        { return true }
-func (p *simpleJSONProto) NewFramer() transport.Framer            { return lengthprefixed.Framer{} }
-func (p *simpleJSONProto) Codec() codec.EnvelopeCodec             { return simpleJSONCodec{} }
-func (p *simpleJSONProto) CodecRegistry() *codec.Registry         { return p.reg }
-func (p *simpleJSONProto) Handshaker() protocol.Handshaker        { return nil }
+func (p *simpleJSONProto) Name() string                            { return "simple-json" }
+func (p *simpleJSONProto) Match(transport.StreamHead) bool         { return true }
+func (p *simpleJSONProto) NewFramer() transport.Framer             { return lengthprefixed.Framer{} }
+func (p *simpleJSONProto) Codec() codec.EnvelopeCodec              { return simpleJSONCodec{} }
+func (p *simpleJSONProto) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *simpleJSONProto) Handshaker() protocol.Handshaker         { return nil }
 func (p *simpleJSONProto) ControlHandler() protocol.ControlHandler { return nil }
 
 type simpleJSONCodec struct{}

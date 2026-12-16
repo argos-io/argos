@@ -88,10 +88,12 @@ func TestCLIAllSubcommandsJSONContract(t *testing.T) {
 		t.Fatalf("config schema failed: %+v", env)
 	}
 	code, env = runJSON(t, []string{
-		"config", "explain", "--set", "server.listen=:9191", "--json",
-	}, cli.Options{
-		Environ: []string{"ARGOS_SECURITY_API_KEY=plain-secret", "ARGOS_TELEMETRY_LOG_LEVEL=debug"},
-	})
+		"config", "explain",
+		"--set", "server.listen=:9191",
+		"--set", "security.api_key=plain-secret",
+		"--set", "telemetry.log_level=debug",
+		"--json",
+	}, cli.Options{})
 	if code != cli.ExitOK || !env.OK {
 		t.Fatalf("config explain failed: %+v", env)
 	}

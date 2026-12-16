@@ -145,7 +145,7 @@ func (a *App) reconcileFilters(ctx context.Context, cfgStore *config.Store) erro
 	for _, name := range clientNames {
 		cli := a.clients[name]
 		logicalPath := "filters.client.logical"
-		if _, hasNamed := extractFilterRuleMaps(cfgStore, "filters.client."+name+".logical"); hasNamed {
+		if _, hasNamed, _ := extractFilterRuleMaps(cfgStore, "filters.client."+name+".logical"); hasNamed { // errors resurface from buildStageFilters
 			logicalPath = "filters.client." + name + ".logical"
 		}
 		logicalBase, hasLogicalExp, err := a.buildStageFilters(
@@ -158,7 +158,7 @@ func (a *App) reconcileFilters(ctx context.Context, cfgStore *config.Store) erro
 		}
 
 		attemptPath := "filters.client.attempt"
-		if _, hasNamed := extractFilterRuleMaps(cfgStore, "filters.client."+name+".attempt"); hasNamed {
+		if _, hasNamed, _ := extractFilterRuleMaps(cfgStore, "filters.client."+name+".attempt"); hasNamed { // errors resurface from buildStageFilters
 			attemptPath = "filters.client." + name + ".attempt"
 		}
 		attemptBase, hasAttemptExp, err := a.buildStageFilters(
@@ -406,7 +406,10 @@ func (a *App) buildStageFilters(
 		}
 	}
 
-	rawRules, hasExplicit := extractFilterRuleMaps(cfgStore, cfgPath)
+	rawRules, hasExplicit, err := extractFilterRuleMaps(cfgStore, cfgPath)
+	if err != nil {
+		return nil, true, err
+	}
 	if !hasExplicit {
 		var enabled []pipeline.FilterSpec
 		for _, sp := range stageAuto {
@@ -431,6 +434,7 @@ func (a *App) buildStageFilters(
 
 	disabledKeys := make(map[string]struct{})
 	consumedKeys := make(map[string]struct{})
+	localFactoryKeys := make(map[string]struct{})
 	var explicitSpecs []pipeline.FilterSpec
 
 	for idx, rm := range rawRules {
@@ -468,18 +472,42 @@ func (a *App) buildStageFilters(
 			if ref, inst, ok := resolvePluginByName(order, instances, rule.Plugin); ok {
 				if ff, isFactory := inst.(plugin.FilterFactory); isFactory {
 					fp := canonicalJSON(rule.Config)
+					if _, dup := localFactoryKeys[trackKey]; dup {
+						return nil, true, errors.Newf(errors.CodeInvalidArgument,
+							"duplicate filter rule %q in %s", ruleID, cfgPath).
+							WithRemediation("Give every factory-backed filter rule in a list a unique name.")
+					}
+					localFactoryKeys[trackKey] = struct{}{}
 					var ic pipeline.Interceptor
-					var reused bool
-					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
-						if prev.fingerprint == fp {
-							ic = prev.interceptor
-							reused = true
-						} else if rl, canReload := prev.interceptor.(plugin.Reloader); canReload {
-							if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
-								return nil, true, err
+					if cur, shared := nextFactory[trackKey]; shared {
+						// The same config path was already materialized during this reconcile for another
+						// client/peer falling back to the shared rule list: share that instance instead of
+						// creating (and leaking) a new one per consumer.
+						if cur.pluginRef != ref.String() || cur.fingerprint != fp {
+							return nil, true, errors.Newf(errors.CodeInternal,
+								"filter rule %q in %s resolved inconsistently within one reconcile", ruleID, cfgPath)
+						}
+						ic = cur.interceptor
+					} else {
+						var reused bool
+						if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
+							if prev.fingerprint == fp {
+								ic = prev.interceptor
+								reused = true
+							} else if rl, canReload := prev.interceptor.(plugin.Reloader); canReload {
+								if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
+									return nil, true, err
+								}
+								ic = prev.interceptor
+								reused = true
+							} else {
+								var err error
+								ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
+								if err != nil {
+									return nil, true, err
+								}
+								*newlyCreated = append(*newlyCreated, ic)
 							}
-							ic = prev.interceptor
-							reused = true
 						} else {
 							var err error
 							ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
@@ -488,19 +516,12 @@ func (a *App) buildStageFilters(
 							}
 							*newlyCreated = append(*newlyCreated, ic)
 						}
-					} else {
-						var err error
-						ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
-						if err != nil {
-							return nil, true, err
+						nextFactory[trackKey] = &managedFilterInstance{
+							pluginRef:   ref.String(),
+							fingerprint: fp,
+							interceptor: ic,
+							reused:      reused,
 						}
-						*newlyCreated = append(*newlyCreated, ic)
-					}
-					nextFactory[trackKey] = &managedFilterInstance{
-						pluginRef:   ref.String(),
-						fingerprint: fp,
-						interceptor: ic,
-						reused:      reused,
 					}
 					prio := pipeline.PriorityBusiness
 					if rule.Priority != nil {
@@ -629,7 +650,10 @@ func (a *App) buildPacketFilters(
 	nextFactory map[string]*managedPacketFilterInstance,
 	newlyCreated *[]any,
 ) ([]transport.PacketFilterSpec, bool, error) {
-	rawRules, hasExplicit := extractFilterRuleMaps(cfgStore, cfgPath)
+	rawRules, hasExplicit, err := extractFilterRuleMaps(cfgStore, cfgPath)
+	if err != nil {
+		return nil, true, err
+	}
 	if !hasExplicit {
 		var enabled []transport.PacketFilterSpec
 		for _, sp := range autoPackets {
@@ -689,6 +713,13 @@ func (a *App) buildPacketFilters(
 			if ref, inst, ok := resolvePluginByName(order, instances, rule.Plugin); ok {
 				if pff, isFactory := inst.(plugin.PacketFilterFactory); isFactory {
 					fp := canonicalJSON(rule.Config)
+					if _, dup := nextFactory[trackKey]; dup {
+						// buildPacketFilters runs once per reconcile, so an existing key means two rules
+						// in this list share a name; overwriting would leak the earlier instance.
+						return nil, true, errors.Newf(errors.CodeInvalidArgument,
+							"duplicate packet filter rule %q in %s", ruleID, cfgPath).
+							WithRemediation("Give every factory-backed packet filter rule a unique name.")
+					}
 					var pf transport.PacketFilter
 					var reused bool
 					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
@@ -969,9 +1000,12 @@ func mergeMatcher(base, override pipeline.Matcher) pipeline.Matcher {
 	return cp
 }
 
-func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]any, bool) {
+// extractFilterRuleMaps materializes the filter rule list at path, merging numeric-indexed
+// overrides (e.g. filters.server.0.priority) into the base list. Malformed rule lists and
+// indexes above config.MaxListIndex are rejected with CodeInvalidArgument.
+func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]any, bool, error) {
 	if cfgStore == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	var base []map[string]any
 	var baseSource config.SourceKind
@@ -980,8 +1014,13 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 		hasBase = true
 		baseSource = src
 		b, err := json.Marshal(raw)
-		if err == nil {
-			_ = json.Unmarshal(b, &base)
+		if err != nil {
+			return nil, true, errors.Wrap(errors.CodeInvalidArgument, "invalid filter rule list at "+path, err).
+				WithRemediation("Configure " + path + " as a list of rule objects.")
+		}
+		if err := json.Unmarshal(b, &base); err != nil {
+			return nil, true, errors.Wrap(errors.CodeInvalidArgument, "invalid filter rule list at "+path, err).
+				WithRemediation("Configure " + path + " as a list of rule objects (name, plugin, priority, match, config).")
 		}
 	}
 
@@ -1003,6 +1042,11 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 		if err != nil || idx < 0 {
 			continue
 		}
+		if idx > config.MaxListIndex {
+			return nil, true, errors.Newf(errors.CodeInvalidArgument,
+				"filter rule index %d at %s.%s exceeds maximum %d", idx, path, head, config.MaxListIndex).
+				WithRemediation("Use contiguous, small rule indexes (e.g. " + path + ".0.name).")
+		}
 		if idx > maxIdx {
 			maxIdx = idx
 		}
@@ -1010,7 +1054,7 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 	}
 
 	if len(indexed) == 0 {
-		return base, hasBase
+		return base, hasBase, nil
 	}
 	if maxIdx >= len(base) {
 		grown := make([]map[string]any, maxIdx+1)
@@ -1035,7 +1079,7 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 			out = append(out, m)
 		}
 	}
-	return out, true
+	return out, true, nil
 }
 
 func setNestedMap(m map[string]any, parts []string, val any) {

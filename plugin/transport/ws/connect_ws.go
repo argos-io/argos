@@ -111,10 +111,10 @@ func (p *ConnectProtocol) Match(head transport.StreamHead) bool {
 	return strings.HasPrefix(head.Attrs[AttrSubprotocol], SubprotocolPrefix)
 }
 
-func (p *ConnectProtocol) NewFramer() transport.Framer          { return nil }
-func (p *ConnectProtocol) Codec() codec.EnvelopeCodec           { return p.codec }
-func (p *ConnectProtocol) CodecRegistry() *codec.Registry       { return p.reg }
-func (p *ConnectProtocol) Handshaker() protocol.Handshaker      { return connectWSHandshaker{p: p} }
+func (p *ConnectProtocol) NewFramer() transport.Framer             { return nil }
+func (p *ConnectProtocol) Codec() codec.EnvelopeCodec              { return p.codec }
+func (p *ConnectProtocol) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *ConnectProtocol) Handshaker() protocol.Handshaker         { return connectWSHandshaker{p: p} }
 func (p *ConnectProtocol) ControlHandler() protocol.ControlHandler { return nil }
 
 func (p *ConnectProtocol) outboundCodecName(reg *codec.Registry) string {

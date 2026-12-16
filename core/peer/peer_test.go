@@ -142,12 +142,12 @@ type peerTestProto struct {
 	ctrl *peerTestControl
 }
 
-func (p *peerTestProto) Name() string                           { return "test-peer" }
-func (p *peerTestProto) Match(transport.StreamHead) bool        { return true }
-func (p *peerTestProto) NewFramer() transport.Framer            { return envelope5.Framer{} }
-func (p *peerTestProto) Codec() codec.EnvelopeCodec             { return jsonTestCodec{} }
-func (p *peerTestProto) CodecRegistry() *codec.Registry         { return codec.NewRegistry() }
-func (p *peerTestProto) Handshaker() protocol.Handshaker        { return peerTestHandshaker{} }
+func (p *peerTestProto) Name() string                            { return "test-peer" }
+func (p *peerTestProto) Match(transport.StreamHead) bool         { return true }
+func (p *peerTestProto) NewFramer() transport.Framer             { return envelope5.Framer{} }
+func (p *peerTestProto) Codec() codec.EnvelopeCodec              { return jsonTestCodec{} }
+func (p *peerTestProto) CodecRegistry() *codec.Registry          { return codec.NewRegistry() }
+func (p *peerTestProto) Handshaker() protocol.Handshaker         { return peerTestHandshaker{} }
 func (p *peerTestProto) ControlHandler() protocol.ControlHandler { return p.ctrl }
 
 type pipePacketStream struct {
@@ -167,12 +167,12 @@ func newPipePacketPair(ctx context.Context) (*pipePacketStream, *pipePacketStrea
 		&pipePacketStream{ctx: ctx, in: a2b, out: b2a, done: doneB}
 }
 
-func (p *pipePacketStream) Context() context.Context               { return p.ctx }
-func (p *pipePacketStream) Head() transport.StreamHead             { return transport.StreamHead{Scheme: "pipe"} }
+func (p *pipePacketStream) Context() context.Context                              { return p.ctx }
+func (p *pipePacketStream) Head() transport.StreamHead                            { return transport.StreamHead{Scheme: "pipe"} }
 func (p *pipePacketStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (p *pipePacketStream) Trailers() message.Metadata             { return nil }
-func (p *pipePacketStream) WriteTrailers(message.Metadata) error   { return nil }
-func (p *pipePacketStream) CloseWrite() error                      { return nil }
+func (p *pipePacketStream) Trailers() message.Metadata                            { return nil }
+func (p *pipePacketStream) WriteTrailers(message.Metadata) error                  { return nil }
+func (p *pipePacketStream) CloseWrite() error                                     { return nil }
 func (p *pipePacketStream) Close() error {
 	p.once.Do(func() { close(p.done) })
 	return nil

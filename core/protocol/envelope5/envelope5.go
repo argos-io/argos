@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/transport"
@@ -37,23 +38,54 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	flags := hdr[0]
 	length := binary.BigEndian.Uint32(hdr[1:5])
 
-	if uint64(length) > uint64(math.MaxInt) || (maxBytes > 0 && int64(length) > int64(maxBytes)) {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxRecvMsgSize
+	}
+	if uint64(length) > uint64(math.MaxInt) || int64(length) > int64(maxBytes) {
 		return nil, errors.Newf(errors.CodeResourceExhausted,
 			"envelope5 frame size %d exceeds max allowed %d", length, maxBytes).
 			WithDomain(errors.DomainProtocol)
 	}
 
-	payload := make([]byte, int(length))
-	if length > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return nil, errors.Wrap(errors.CodeDataLoss, "truncated envelope5 payload", err).
-				WithDomain(errors.DomainProtocol)
-		}
+	payload, err := readPayload(r, int(length))
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeDataLoss, "truncated envelope5 payload", err).
+			WithDomain(errors.DomainProtocol)
 	}
 	return &transport.Packet{
 		Flags:   flags,
 		Payload: payload,
 	}, nil
+}
+
+// initialPayloadChunk bounds the up-front allocation for a frame; larger
+// payloads grow geometrically (capped at the declared length) only as bytes
+// actually arrive, so a header alone cannot pin a full-size buffer.
+const initialPayloadChunk = 64 << 10
+
+func readPayload(r io.Reader, length int) ([]byte, error) {
+	if length <= initialPayloadChunk {
+		payload := make([]byte, length)
+		if length > 0 {
+			if _, err := io.ReadFull(r, payload); err != nil {
+				return nil, err
+			}
+		}
+		return payload, nil
+	}
+	payload := make([]byte, 0, initialPayloadChunk)
+	for len(payload) < length {
+		if len(payload) == cap(payload) {
+			payload = slices.Grow(payload, min(cap(payload), length-len(payload)))
+		}
+		end := min(cap(payload), length)
+		n, err := io.ReadFull(r, payload[len(payload):end])
+		payload = payload[:len(payload)+n]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
 }
 
 func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {

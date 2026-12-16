@@ -36,10 +36,10 @@
    - 物理传输按能力显式区分 `transport.ByteStream` 与 `transport.PacketStream`；`Framer` 归属协议层而非 `http` 等底层传输插件。
    - 所有 `Framer` 与 `Compressor` 实现**必须强制校验并执行** `MaxRecvMsgSize`、`MaxSendMsgSize` 与 `MaxDecompressedSize`（超出必须返回规范错误码 `RESOURCE_EXHAUSTED`），严禁无界 `io.ReadAll` 或不受限解压导致 OOM。
 
-6. **零配置文件一等公民与单一 YAML 配置**
-   - 任何核心能力不得强制要求存在配置文件；必须可完全通过 Go Options、`--set` / CLI 执行参数与 `ARGOS_*` 环境变量运行。
-   - 仓库仅支持 **YAML** 作为唯一可选配置文件格式，解析逻辑严格隔离在 `plugin/config/yaml/`。
-   - 配置覆盖优先级严格固定为：`代码默认值 < 可选 YAML 文件 (--config) < 环境变量 (ARGOS_*) < CLI 参数 (--set / flags) < 代码显式 Override`。
+6. **零配置文件一等公民、零环境变量依赖与单一 YAML 配置**
+   - 任何核心能力不得强制要求存在配置文件，且全仓框架与插件**不得隐式读取进程环境变量**（含 `ARGOS_*`、`KUBERNETES_SERVICE_*`、`HTTP_PROXY`、`OTEL_*` 等）；必须完全通过 Go Options、`--set` / CLI 执行参数与可选 YAML 显式配置运行。
+   - 仓库仅支持 **YAML** 作为唯一可选配置文件格式，解析逻辑严格隔离在 `plugin/config/yaml/`（单文档、16 MiB 上限）。
+   - 配置覆盖优先级严格固定为：`代码默认值 < 可选 YAML 文件 (--config) < CLI 参数 (--set / flags) < 代码显式 Override`；时长配置必须使用带单位字符串（如 `"5s"`）或 `0`，非零裸数字返回 `INVALID_ARGUMENT`。
 
 ---
 

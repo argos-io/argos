@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -37,6 +38,32 @@ func WithProtocols(http1, http2, h2c bool) ServerOption {
 	}
 }
 
+// Default connection-level limits. ReadTimeout/WriteTimeout are deliberately
+// not set because they would sever long-lived full-duplex streams; per-call
+// deadlines are enforced by the protocol layer instead.
+const (
+	DefaultReadHeaderTimeout = 10 * time.Second
+	DefaultIdleTimeout       = 2 * time.Minute
+	DefaultMaxHeaderBytes    = 1 << 20
+)
+
+// WithReadHeaderTimeout bounds how long a client may take to send request
+// headers (slowloris protection). Zero or negative disables the limit.
+func WithReadHeaderTimeout(d time.Duration) ServerOption {
+	return func(s *ServerTransport) { s.readHeaderTimeout = d }
+}
+
+// WithIdleTimeout bounds keep-alive idle time between requests. Zero or
+// negative disables the limit.
+func WithIdleTimeout(d time.Duration) ServerOption {
+	return func(s *ServerTransport) { s.idleTimeout = d }
+}
+
+// WithMaxHeaderBytes bounds the total request header size.
+func WithMaxHeaderBytes(n int) ServerOption {
+	return func(s *ServerTransport) { s.maxHeaderBytes = n }
+}
+
 // ServerTransport accepts HTTP/1.1, HTTP/2, and h2c requests as transport.ByteStreams.
 type ServerTransport struct {
 	listener  net.Listener
@@ -45,17 +72,25 @@ type ServerTransport struct {
 	enableH2  bool
 	enableH2C bool
 
-	mu     sync.Mutex
-	srv    *http.Server
-	closed bool
+	readHeaderTimeout time.Duration
+	idleTimeout       time.Duration
+	maxHeaderBytes    int
+
+	mu         sync.Mutex
+	srv        *http.Server
+	cancelBase context.CancelFunc
+	closed     bool
 }
 
 // Listen binds an HTTP ServerTransport immediately to address (e.g. "127.0.0.1:0").
 func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
 	s := &ServerTransport{
-		enableH1:  true,
-		enableH2:  true,
-		enableH2C: true,
+		enableH1:          true,
+		enableH2:          true,
+		enableH2C:         true,
+		readHeaderTimeout: DefaultReadHeaderTimeout,
+		idleTimeout:       DefaultIdleTimeout,
+		maxHeaderBytes:    DefaultMaxHeaderBytes,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -67,7 +102,21 @@ func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed to listen HTTP address", err)
 	}
 	if s.tlsConfig != nil {
-		ln = tls.NewListener(ln, s.tlsConfig)
+		// Serve() over a raw tls.Listener does not configure ALPN the way
+		// ServeTLS does, so advertise the enabled protocols explicitly;
+		// otherwise HTTP/2 (and therefore gRPC) over TLS silently falls back
+		// to HTTP/1.1. A caller-provided NextProtos is respected verbatim.
+		cfg := s.tlsConfig.Clone()
+		if len(cfg.NextProtos) == 0 {
+			if s.enableH2 {
+				cfg.NextProtos = append(cfg.NextProtos, "h2")
+			}
+			if s.enableH1 {
+				cfg.NextProtos = append(cfg.NextProtos, "http/1.1")
+			}
+		}
+		s.tlsConfig = cfg
+		ln = tls.NewListener(ln, cfg)
 	}
 	s.listener = ln
 	return s, nil
@@ -116,53 +165,66 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 			Headers: headers,
 			Attrs: map[string]string{
 				"remote_addr": r.RemoteAddr,
+				"local_addr":  s.Addr(),
 				"proto":       r.Proto,
 			},
 		}
 
 		bs := &httpServerByteStream{
-			ctx:     r.Context(),
-			w:       w,
-			r:       r,
-			rc:      rc,
-			inHead:  inHead,
-			inTrl:   fromHTTPHeader(r.Trailer),
-			closeCh: make(chan struct{}),
+			ctx:    r.Context(),
+			w:      w,
+			r:      r,
+			rc:     rc,
+			inHead: inHead,
+			inTrl:  fromHTTPHeader(r.Trailer),
 		}
 		onStream(r.Context(), bs)
 		_ = bs.Close()
 	})
 
+	// Handler contexts derive from a transport-owned base context (keeping
+	// Serve ctx values but not its cancellation) so a hard stop can cancel
+	// long-lived streaming handlers that would otherwise pin Shutdown forever.
+	baseCtx, cancelBase := context.WithCancel(context.WithoutCancel(ctx))
 	srv := &http.Server{
-		Handler:   handler,
-		Protocols: &p,
-		TLSConfig: s.tlsConfig,
+		Handler:           handler,
+		Protocols:         &p,
+		TLSConfig:         s.tlsConfig,
+		ReadHeaderTimeout: max(s.readHeaderTimeout, 0),
+		IdleTimeout:       max(s.idleTimeout, 0),
+		MaxHeaderBytes:    s.maxHeaderBytes,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		cancelBase()
 		return nil
 	}
 	s.srv = srv
+	s.cancelBase = cancelBase
 	s.mu.Unlock()
 
-	stopWatch := context.AfterFunc(ctx, func() {
-		_ = s.Close(context.Background())
-	})
+	// Cancelling the Serve ctx is a hard stop: graceful draining is performed
+	// via Close(ctx) (core/server Drain) before the run context is cancelled.
+	stopWatch := context.AfterFunc(ctx, s.forceStop)
 	defer stopWatch()
 
 	err := srv.Serve(s.listener)
 	if stderrors.Is(err, http.ErrServerClosed) || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 		return nil
 	}
-	return err
+	return errors.Wrap(errors.CodeUnavailable, "HTTP server terminated", err)
 }
 
 func (s *ServerTransport) ServePackets(context.Context, func(context.Context, transport.PacketStream)) error {
 	return errors.New(errors.CodeUnimplemented, "httptransport is a native ByteStream transport")
 }
 
+// Close stops accepting new connections and gracefully waits for in-flight
+// requests until ctx expires; it then cancels handler contexts and force-closes
+// any remaining connections so shutdown is always bounded by ctx.
 func (s *ServerTransport) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closed {
@@ -171,16 +233,48 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 	}
 	s.closed = true
 	srv := s.srv
+	cancelBase := s.cancelBase
 	ln := s.listener
 	s.mu.Unlock()
 
-	if srv != nil {
-		return srv.Shutdown(ctx)
+	if srv == nil {
+		if ln != nil {
+			if err := ln.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+				return errors.Wrap(errors.CodeInternal, "failed to close HTTP listener", err)
+			}
+		}
+		return nil
 	}
-	if ln != nil {
-		return ln.Close()
+	if err := srv.Shutdown(ctx); err != nil {
+		s.forceStop()
+		return errors.From(err)
+	}
+	if cancelBase != nil {
+		cancelBase()
 	}
 	return nil
+}
+
+// forceStop cancels every handler context and closes the listener and all
+// connections without waiting for in-flight requests.
+func (s *ServerTransport) forceStop() {
+	s.mu.Lock()
+	s.closed = true
+	srv := s.srv
+	cancelBase := s.cancelBase
+	ln := s.listener
+	s.mu.Unlock()
+
+	if cancelBase != nil {
+		cancelBase()
+	}
+	if srv != nil {
+		_ = srv.Close()
+		return
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
 }
 
 type httpServerByteStream struct {
@@ -193,8 +287,6 @@ type httpServerByteStream struct {
 
 	mu          sync.Mutex
 	headWritten bool
-	closed      bool
-	closeCh     chan struct{}
 }
 
 func (s *httpServerByteStream) Context() context.Context   { return s.ctx }
@@ -257,15 +349,8 @@ func (s *httpServerByteStream) CloseWrite() error {
 	return s.Flush()
 }
 
-func (s *httpServerByteStream) Close() error {
-	s.mu.Lock()
-	if !s.closed {
-		s.closed = true
-		close(s.closeCh)
-	}
-	s.mu.Unlock()
-	return nil
-}
+// Close is a no-op: the response is completed when the HTTP handler returns.
+func (s *httpServerByteStream) Close() error { return nil }
 
 // ClientOption configures an HTTP ClientTransport.
 type ClientOption func(*ClientTransport)
@@ -287,6 +372,12 @@ type ClientTransport struct {
 	forceH2C  bool
 	stdClient *http.Client
 	h2cClient *http.Client
+
+	// mu guards active/closed: in-flight streams are tracked so Close can
+	// cancel their requests instead of leaving them pinned to the transport.
+	mu     sync.Mutex
+	active map[*httpClientByteStream]struct{}
+	closed bool
 }
 
 // NewClientTransport creates an HTTP ClientTransport obeying Argos streaming and compression invariants.
@@ -362,8 +453,14 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 		reqBody = pr
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), reqBody)
+	// Each stream owns a cancellable request context so Close can abort a
+	// round trip whose response headers never arrive (otherwise Close would
+	// wait on Do forever when ctx has no deadline).
+	reqCtx, cancel := context.WithCancel(ctx)
+
+	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), reqBody)
 	if err != nil {
+		cancel()
 		if pw != nil {
 			_ = pw.Close()
 		}
@@ -382,10 +479,27 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 
 	bs := &httpClientByteStream{
 		ctx:       ctx,
+		cancel:    cancel,
 		pw:        pw,
 		pr:        pr,
 		respReady: make(chan struct{}),
+		owner:     c,
 	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		cancel()
+		if pw != nil {
+			_ = pw.Close()
+		}
+		return nil, errors.New(errors.CodeFailedPrecondition, "HTTP client transport is closed")
+	}
+	if c.active == nil {
+		c.active = make(map[*httpClientByteStream]struct{})
+	}
+	c.active[bs] = struct{}{}
+	c.mu.Unlock()
 
 	go func() {
 		resp, doErr := httpCli.Do(req)
@@ -415,7 +529,18 @@ func (c *ClientTransport) OpenPacketStream(context.Context, transport.Target, tr
 	return nil, errors.New(errors.CodeUnimplemented, "httptransport is a native ByteStream transport")
 }
 
+// Close cancels every in-flight request opened through this transport (their
+// readers observe CANCELED), rejects new streams and releases idle
+// connections. It is idempotent.
 func (c *ClientTransport) Close(context.Context) error {
+	c.mu.Lock()
+	c.closed = true
+	active := c.active
+	c.active = nil
+	c.mu.Unlock()
+	for bs := range active {
+		bs.abort()
+	}
 	if tr, ok := c.stdClient.Transport.(*http.Transport); ok {
 		tr.CloseIdleConnections()
 	}
@@ -425,17 +550,26 @@ func (c *ClientTransport) Close(context.Context) error {
 	return nil
 }
 
+func (c *ClientTransport) untrack(bs *httpClientByteStream) {
+	c.mu.Lock()
+	delete(c.active, bs)
+	c.mu.Unlock()
+}
+
 type httpClientByteStream struct {
 	ctx       context.Context
+	cancel    context.CancelFunc
 	pw        *io.PipeWriter
 	pr        *io.PipeReader
 	respReady chan struct{}
+	owner     *ClientTransport
 
-	mu       sync.Mutex
-	resp     *http.Response
-	doErr    error
-	respHead transport.StreamHead
-	closed   bool
+	mu          sync.Mutex
+	resp        *http.Response
+	doErr       error
+	respHead    transport.StreamHead
+	closed      bool
+	writeClosed bool
 }
 
 func (s *httpClientByteStream) Context() context.Context { return s.ctx }
@@ -482,12 +616,21 @@ func (s *httpClientByteStream) Trailers() message.Metadata {
 }
 
 func (s *httpClientByteStream) CloseWrite() error {
+	s.mu.Lock()
+	s.writeClosed = true
+	s.mu.Unlock()
 	if s.pw != nil {
 		return s.pw.Close()
 	}
 	return nil
 }
 
+// Close releases the stream. If the request was committed (CloseWrite was
+// called, or the request has no body) Close waits for the response headers,
+// bounded by the stream ctx, so the server is not torn down mid-delivery
+// (e.g. OneWay). Otherwise Close is an abort: the per-stream request context
+// is cancelled before waiting, so Close never blocks on an unresponsive
+// server while a stream is still open.
 func (s *httpClientByteStream) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -495,19 +638,45 @@ func (s *httpClientByteStream) Close() error {
 		return nil
 	}
 	s.closed = true
+	committed := s.writeClosed || s.pw == nil
 	s.mu.Unlock()
 
 	if s.pw != nil {
-		_ = s.pw.Close()
+		_ = s.pw.CloseWithError(errors.New(errors.CodeCanceled, "HTTP client stream closed"))
 	}
-	<-s.respReady
+	if committed {
+		select {
+		case <-s.respReady:
+		case <-s.ctx.Done():
+		}
+	}
+	select {
+	case <-s.respReady:
+	default:
+		s.cancel()
+		<-s.respReady
+	}
 	s.mu.Lock()
 	resp := s.resp
 	s.mu.Unlock()
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
+	s.cancel()
+	if s.owner != nil {
+		s.owner.untrack(s)
+	}
 	return nil
+}
+
+// abort cancels the in-flight request without waiting (used by
+// ClientTransport.Close). Readers observe CANCELED; a later Close still
+// releases the response body.
+func (s *httpClientByteStream) abort() {
+	if s.pw != nil {
+		_ = s.pw.CloseWithError(errors.New(errors.CodeCanceled, "HTTP client transport closed"))
+	}
+	s.cancel()
 }
 
 type lazyRespReader struct {
@@ -517,12 +686,33 @@ type lazyRespReader struct {
 func (l *lazyRespReader) Read(p []byte) (int, error) {
 	resp, err := l.bs.waitResp()
 	if err != nil {
-		return 0, errors.Wrap(errors.CodeUnavailable, "HTTP request failed", err).WithRetryable(true)
+		return 0, mapClientErr("HTTP request failed", err)
 	}
 	if resp == nil || resp.Body == nil {
 		return 0, io.EOF
 	}
-	return resp.Body.Read(p)
+	n, err := resp.Body.Read(p)
+	if err != nil && (stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded)) {
+		return n, mapClientErr("HTTP response read failed", err)
+	}
+	return n, err
+}
+
+// mapClientErr converts a net/http client error into a canonical *errors.Error:
+// caller cancellation / deadline map to CANCELED / DEADLINE_EXCEEDED (never a
+// retryable outage); everything else is a retryable UNAVAILABLE.
+func mapClientErr(msg string, err error) error {
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return ae
+	}
+	switch {
+	case stderrors.Is(err, context.Canceled):
+		return errors.Wrap(errors.CodeCanceled, msg, err)
+	case stderrors.Is(err, context.DeadlineExceeded):
+		return errors.Wrap(errors.CodeDeadlineExceeded, msg, err)
+	}
+	return errors.Wrap(errors.CodeUnavailable, msg, err).WithRetryable(true)
 }
 
 func fromHTTPHeader(h http.Header) message.Metadata {

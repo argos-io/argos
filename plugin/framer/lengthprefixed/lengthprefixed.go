@@ -15,7 +15,13 @@ type Framer struct{}
 
 func (Framer) Name() string { return "lengthprefixed" }
 
+// ReadPacket reads one frame. maxBytes <= 0 selects
+// transport.DefaultMaxRecvMsgSize so a peer can never force an unbounded
+// allocation.
 func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxRecvMsgSize
+	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		if err == io.EOF {
@@ -25,7 +31,7 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 			WithDomain(errors.DomainProtocol)
 	}
 	length := binary.BigEndian.Uint32(hdr[:])
-	if uint64(length) > uint64(math.MaxInt) || (maxBytes > 0 && int64(length) > int64(maxBytes)) {
+	if uint64(length) > uint64(math.MaxInt) || int64(length) > int64(maxBytes) {
 		return nil, errors.Newf(errors.CodeResourceExhausted,
 			"frame length %d exceeds max allowed %d", length, maxBytes).
 			WithDomain(errors.DomainProtocol)
@@ -40,12 +46,17 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	return &transport.Packet{Payload: payload}, nil
 }
 
+// WritePacket writes one frame. maxBytes <= 0 selects
+// transport.DefaultMaxSendMsgSize.
 func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
 	if pkt == nil {
 		return errors.New(errors.CodeInvalidArgument, "cannot write nil packet").WithDomain(errors.DomainProtocol)
 	}
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxSendMsgSize
+	}
 	n := len(pkt.Payload)
-	if maxBytes > 0 && n > maxBytes {
+	if n > maxBytes {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"outgoing frame size %d exceeds max allowed %d", n, maxBytes).
 			WithDomain(errors.DomainProtocol)

@@ -8,11 +8,12 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/argos-io/argos/core/config"
@@ -46,6 +47,138 @@ type Options struct {
 	AckWait        time.Duration
 	TLSConfig      *tls.Config
 	NATSOptions    []nats.Option
+	// MaxRedeliveries bounds redeliveries per message: core NATS
+	// Nack(Requeue) republishes and JetStream broker redeliveries (Nak or
+	// AckWait expiry, counted via NumDelivered). Once exceeded the message is
+	// dead-lettered instead (JetStream without a DLQ subject: terminated).
+	// Default 5.
+	MaxRedeliveries int
+	// AllowedReplyPrefixes restricts server-side reply_to destination subjects.
+	// When empty, defaults to "_INBOX." plus "<Subject>.reply". Replies to
+	// disallowed subjects are dropped with a warning log.
+	AllowedReplyPrefixes []string
+	// AllowStreamUpdate permits ServePackets to update an existing JetStream
+	// stream when its configured subjects do not cover Options.Subject.
+	// When false (default), an existing stream is validated without modification
+	// and a subject mismatch returns CodeFailedPrecondition.
+	AllowStreamUpdate bool
+	// Logger receives operational warnings such as dropped oversized messages
+	// (defaults to slog.Default()).
+	Logger *slog.Logger
+}
+
+const defaultMaxRedeliveries = 5
+
+// WithMaxRedeliveries bounds core NATS and JetStream redeliveries per message
+// before the message is dead-lettered (default 5).
+func WithMaxRedeliveries(n int) Option {
+	return func(o *Options) { o.MaxRedeliveries = n }
+}
+
+// WithAllowedReplyPrefixes configures the subject prefixes a ServerTransport is
+// allowed to publish reply_to responses to (pass "*" to permit any subject).
+// Defaults to "_INBOX." plus "<Subject>.reply".
+func WithAllowedReplyPrefixes(prefixes ...string) Option {
+	return func(o *Options) {
+		o.AllowedReplyPrefixes = append([]string(nil), prefixes...)
+	}
+}
+
+// WithStreamUpdate controls whether an existing JetStream stream may be updated
+// if its configured subjects do not cover Options.Subject (default false: validate only).
+func WithStreamUpdate(allow bool) Option {
+	return func(o *Options) { o.AllowStreamUpdate = allow }
+}
+
+// WithLogger sets the logger used for operational warnings.
+func WithLogger(l *slog.Logger) Option {
+	return func(o *Options) { o.Logger = l }
+}
+
+func (o Options) logger() *slog.Logger {
+	if o.Logger != nil {
+		return o.Logger
+	}
+	return slog.Default()
+}
+
+func (o Options) effectiveReplyPrefixes() []string {
+	if len(o.AllowedReplyPrefixes) > 0 {
+		return slices.Clone(o.AllowedReplyPrefixes)
+	}
+	prefixes := []string{"_INBOX."}
+	base := strings.TrimRight(o.Subject, ".*>")
+	if base != "" {
+		prefixes = append(prefixes, base+".reply")
+	}
+	return prefixes
+}
+
+func isAllowedReplyTarget(target string, prefixes []string) bool {
+	if target == "" {
+		return false
+	}
+	for _, p := range prefixes {
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return true
+		}
+		if strings.HasSuffix(p, ".") || strings.HasSuffix(p, "-") || strings.HasSuffix(p, "_") || strings.HasSuffix(p, "/") {
+			if strings.HasPrefix(target, p) {
+				return true
+			}
+			continue
+		}
+		if target == p ||
+			strings.HasPrefix(target, p+".") ||
+			strings.HasPrefix(target, p+"-") ||
+			strings.HasPrefix(target, p+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// natsSubjectCovered reports whether at least one NATS subject pattern in streamSubjects
+// covers want (including exact matches, single-token "*" and tail ">" wildcards).
+func natsSubjectCovered(streamSubjects []string, want string) bool {
+	for _, pat := range streamSubjects {
+		if natsPatternCovers(pat, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func natsPatternCovers(pattern, want string) bool {
+	if pattern == want {
+		return true
+	}
+	if pattern == "" || want == "" {
+		return false
+	}
+	pToks := strings.Split(pattern, ".")
+	wToks := strings.Split(want, ".")
+	for i, pt := range pToks {
+		if pt == ">" {
+			return i == len(pToks)-1 && len(wToks) > i
+		}
+		if i >= len(wToks) {
+			return false
+		}
+		if pt == "*" {
+			if wToks[i] == ">" {
+				return false
+			}
+			continue
+		}
+		if pt != wToks[i] {
+			return false
+		}
+	}
+	return len(pToks) == len(wToks)
 }
 
 // Option customizes NATS transport behavior.
@@ -129,6 +262,9 @@ func defaultOptions(opts ...Option) Options {
 	}
 	if o.AckWait <= 0 {
 		o.AckWait = 30 * time.Second
+	}
+	if o.MaxRedeliveries <= 0 {
+		o.MaxRedeliveries = defaultMaxRedeliveries
 	}
 	if o.DLQSubject == "" && o.Subject != "" {
 		base := strings.TrimSuffix(strings.TrimSuffix(o.Subject, ".>"), ".*")
@@ -328,17 +464,17 @@ func (s *ServerTransport) serveCore(
 					return
 				}
 				if len(msg.Data) > opts.MaxRecvMsgSize {
-					select {
-					case errCh <- errors.Newf(errors.CodeResourceExhausted, "NATS message size %d exceeds limit %d", len(msg.Data), opts.MaxRecvMsgSize).WithDomain(errors.DomainProtocol):
-					default:
-					}
-					return
+					// Core NATS has no ack/redelivery: drop the poison message and keep consuming.
+					opts.logger().Warn("argos/nats: dropping oversized message",
+						"code", errors.CodeResourceExhausted.String(), "subject", msg.Subject, "size", len(msg.Data), "limit", opts.MaxRecvMsgSize)
+					continue
 				}
 				pkt := packetFromNATSMsg(msg, opts.Subject, nil)
 				pkt.Delivery = &coreDelivery{
-					nc:         nc,
-					dlqSubject: opts.DLQSubject,
-					msg:        msg,
+					nc:              nc,
+					dlqSubject:      opts.DLQSubject,
+					msg:             msg,
+					maxRedeliveries: opts.MaxRedeliveries,
 				}
 				select {
 				case pktCh <- pkt:
@@ -350,10 +486,12 @@ func (s *ServerTransport) serveCore(
 	}()
 
 	ps := &natsPacketStream{
-		ctx:      ctx,
-		nc:       nc,
-		subject:  opts.Subject,
-		isServer: true,
+		ctx:                  ctx,
+		nc:                   nc,
+		subject:              opts.Subject,
+		isServer:             true,
+		allowedReplyPrefixes: opts.effectiveReplyPrefixes(),
+		logger:               opts.logger(),
 		head: transport.StreamHead{
 			Scheme: "nats",
 			Path:   subj,
@@ -381,11 +519,8 @@ func (s *ServerTransport) serveJetStream(
 	if streamName == "" {
 		streamName = "ARGOS"
 	}
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:     streamName,
-		Subjects: []string{subj},
-	}); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "JetStream CreateOrUpdateStream failed", err)
+	if err := ensureJetStreamStream(ctx, js, streamName, subj, opts.AllowStreamUpdate); err != nil {
+		return err
 	}
 
 	consCfg := jetstream.ConsumerConfig{
@@ -416,14 +551,24 @@ func (s *ServerTransport) serveJetStream(
 				break
 			}
 			if len(msg.Data()) > opts.MaxRecvMsgSize {
-				_ = msg.Term()
-				select {
-				case errCh <- errors.Newf(errors.CodeResourceExhausted, "JetStream message size %d exceeds limit %d", len(msg.Data()), opts.MaxRecvMsgSize).WithDomain(errors.DomainProtocol):
-				default:
-				}
-				break
+				// Dead-letter (when configured) and terminate the poison message so
+				// it is never redelivered, then keep consuming.
+				dlqErr := settleOversizedJSMsg(msg, nc, opts)
+				opts.logger().Warn("argos/nats: oversized JetStream message removed from stream",
+					"code", errors.CodeResourceExhausted.String(), "subject", msg.Subject(),
+					"size", len(msg.Data()), "limit", opts.MaxRecvMsgSize, "error", dlqErr)
+				continue
 			}
-			pkt := packetFromJSMsg(msg, opts.DLQSubject, nc, js)
+			pkt := packetFromJSMsg(msg, opts.DLQSubject, nc, js, opts.MaxRedeliveries)
+			if n := numDelivered(msg); n > uint64(opts.MaxRedeliveries)+1 {
+				// Redelivered by AckWait expiry beyond the budget (the handler
+				// never settled it): dead-letter instead of dispatching again.
+				err := pkt.Delivery.(*jsDelivery).DeadLetterExceeded(opts.MaxRedeliveries)
+				opts.logger().Warn("argos/nats: JetStream redelivery limit exceeded",
+					"code", errors.CodeResourceExhausted.String(), "subject", msg.Subject(),
+					"num_delivered", n, "limit", opts.MaxRedeliveries, "error", err)
+				continue
+			}
 			select {
 			case pktCh <- pkt:
 			case <-acceptCtx.Done():
@@ -446,11 +591,13 @@ func (s *ServerTransport) serveJetStream(
 	}()
 
 	ps := &natsPacketStream{
-		ctx:      ctx,
-		nc:       nc,
-		js:       js,
-		subject:  opts.Subject,
-		isServer: true,
+		ctx:                  ctx,
+		nc:                   nc,
+		js:                   js,
+		subject:              opts.Subject,
+		isServer:             true,
+		allowedReplyPrefixes: opts.effectiveReplyPrefixes(),
+		logger:               opts.logger(),
 		head: transport.StreamHead{
 			Scheme: "nats",
 			Path:   subj,
@@ -460,6 +607,42 @@ func (s *ServerTransport) serveJetStream(
 	}
 	onPacketStream(ctx, ps)
 	<-pumpDone
+	return nil
+}
+
+// ensureJetStreamStream creates streamName if absent, or validates that an existing
+// stream already covers subj without overwriting its configuration. Updating an
+// existing stream's subjects requires AllowStreamUpdate (WithStreamUpdate(true)).
+func ensureJetStreamStream(ctx context.Context, js jetstream.JetStream, streamName, subj string, allowUpdate bool) error {
+	existing, err := js.Stream(ctx, streamName)
+	if err != nil {
+		if stderrors.Is(err, jetstream.ErrStreamNotFound) {
+			if _, cerr := js.CreateStream(ctx, jetstream.StreamConfig{
+				Name:     streamName,
+				Subjects: []string{subj},
+			}); cerr != nil {
+				return errors.Wrap(errors.CodeUnavailable, "JetStream CreateStream failed", cerr)
+			}
+			return nil
+		}
+		return errors.Wrap(errors.CodeUnavailable, "JetStream Stream lookup failed", err)
+	}
+
+	cfg := existing.CachedInfo().Config
+	if natsSubjectCovered(cfg.Subjects, subj) {
+		return nil
+	}
+	if !allowUpdate {
+		return errors.Newf(errors.CodeFailedPrecondition,
+			"JetStream stream %q already exists with subjects %v which do not cover %q",
+			streamName, cfg.Subjects, subj).
+			WithDomain(errors.DomainFramework).
+			WithRemediation("Use a subject covered by the existing stream, update the stream out-of-band, or pass natstransport.WithStreamUpdate(true).")
+	}
+	cfg.Subjects = append(slices.Clone(cfg.Subjects), subj)
+	if _, uerr := js.UpdateStream(ctx, cfg); uerr != nil {
+		return errors.Wrap(errors.CodeUnavailable, "JetStream UpdateStream failed", uerr)
+	}
 	return nil
 }
 
@@ -624,7 +807,7 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 						return
 					}
 					pkt := packetFromNATSMsg(msg, replySubj, nil)
-					pkt.Delivery = &coreDelivery{nc: nc, dlqSubject: opts.DLQSubject, msg: msg}
+					pkt.Delivery = &coreDelivery{nc: nc, dlqSubject: opts.DLQSubject, msg: msg, maxRedeliveries: opts.MaxRedeliveries}
 					select {
 					case pktCh <- pkt:
 					case <-subCtx.Done():
@@ -689,14 +872,12 @@ func (c *ClientTransport) Subscribe(ctx context.Context, subject, queueGroup str
 					return
 				}
 				if len(msg.Data) > opts.MaxRecvMsgSize {
-					select {
-					case errCh <- errors.Newf(errors.CodeResourceExhausted, "NATS message size %d exceeds limit %d", len(msg.Data), opts.MaxRecvMsgSize):
-					default:
-					}
-					return
+					opts.logger().Warn("argos/nats: dropping oversized message",
+						"code", errors.CodeResourceExhausted.String(), "subject", msg.Subject, "size", len(msg.Data), "limit", opts.MaxRecvMsgSize)
+					continue
 				}
 				pkt := packetFromNATSMsg(msg, subject, nil)
-				pkt.Delivery = &coreDelivery{nc: nc, dlqSubject: opts.DLQSubject, msg: msg}
+				pkt.Delivery = &coreDelivery{nc: nc, dlqSubject: opts.DLQSubject, msg: msg, maxRedeliveries: opts.MaxRedeliveries}
 				select {
 				case pktCh <- pkt:
 				case <-subCtx.Done():
@@ -767,6 +948,12 @@ func Descriptor() *plugin.Descriptor {
 				if dlq := cfg.String("dlq_subject", ""); dlq != "" {
 					opts = append(opts, WithDLQSubject(dlq))
 				}
+				if n := cfg.Int("max_recv_msg_size", 0); n > 0 {
+					opts = append(opts, WithMaxRecvMsgSize(n))
+				}
+				if n := cfg.Int("max_redeliveries", 0); n > 0 {
+					opts = append(opts, WithMaxRedeliveries(n))
+				}
 			}
 			st := &ServerTransport{
 				opts:    defaultOptions(opts...),
@@ -778,22 +965,24 @@ func Descriptor() *plugin.Descriptor {
 }
 
 type natsPacketStream struct {
-	ctx      context.Context
-	nc       *nats.Conn
-	js       jetstream.JetStream
-	subject  string
-	isServer bool
-	maxSend  int
-	head     transport.StreamHead
-	trailers message.Metadata
-	pktCh    <-chan *transport.Packet
-	errCh    <-chan error
-	closeFun func()
-	mu       sync.Mutex
-	closed   bool
+	ctx                  context.Context
+	nc                   *nats.Conn
+	js                   jetstream.JetStream
+	subject              string
+	isServer             bool
+	allowedReplyPrefixes []string
+	logger               *slog.Logger
+	maxSend              int
+	head                 transport.StreamHead
+	trailers             message.Metadata
+	pktCh                <-chan *transport.Packet
+	errCh                <-chan error
+	closeFun             func()
+	mu                   sync.Mutex
+	closed               bool
 }
 
-func (s *natsPacketStream) Context() context.Context { return s.ctx }
+func (s *natsPacketStream) Context() context.Context   { return s.ctx }
 func (s *natsPacketStream) Head() transport.StreamHead { return s.head.Clone() }
 func (s *natsPacketStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.mu.Lock()
@@ -853,6 +1042,15 @@ func (s *natsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packe
 		if subj == "" && pkt.Headers != nil {
 			subj = pkt.Headers.Get(headerReplyTo)
 		}
+		if subj != "" && !isAllowedReplyTarget(subj, s.allowedReplyPrefixes) {
+			logger := s.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("argos/nats: dropping reply to disallowed reply_to subject",
+				"reply_to", subj, "allowed_prefixes", s.allowedReplyPrefixes)
+			return nil
+		}
 	}
 	if subj == "" && s.subject != "" && !s.isServer {
 		subj = s.subject
@@ -888,12 +1086,20 @@ func (s *natsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packe
 	}
 
 	if s.js != nil && (pkt == nil || pkt.Attrs["mq.reply_to"] == "" || pkt.Attrs["mq.reply_to"] != subj) {
-		if _, err := s.js.PublishMsg(ctx, msg); err == nil {
-			return nil
-		} else if !stderrors.Is(err, nats.ErrNoResponders) && !strings.Contains(err.Error(), "no stream matches") {
-			return errors.Wrap(errors.CodeUnavailable, "JetStream PublishMsg failed", err).
-				WithRetryable(true)
+		// Never silently downgrade a durable JetStream publish to fire-and-forget
+		// core NATS: a missing stream or no responders is a real failure.
+		if _, err := s.js.PublishMsg(ctx, msg); err != nil {
+			code := errors.CodeUnavailable
+			retryable := true
+			if stderrors.Is(err, jetstream.ErrNoStreamResponse) || stderrors.Is(err, nats.ErrNoResponders) ||
+				strings.Contains(err.Error(), "no stream matches") {
+				code = errors.CodeFailedPrecondition
+				retryable = false
+			}
+			return errors.Wrap(code, fmt.Sprintf("JetStream PublishMsg to %q failed", subj), err).
+				WithRetryable(retryable)
 		}
+		return nil
 	}
 	if err := s.nc.PublishMsg(msg); err != nil {
 		return errors.Wrap(errors.CodeUnavailable, "NATS PublishMsg failed", err).
@@ -924,20 +1130,57 @@ func (s *natsPacketStream) Close() error {
 }
 
 type coreDelivery struct {
-	nc         *nats.Conn
-	dlqSubject string
-	msg        *nats.Msg
-	acked      atomic.Bool
+	nc              *nats.Conn
+	dlqSubject      string
+	msg             *nats.Msg
+	maxRedeliveries int
+	// mu serializes settlement; done is set only once a settlement succeeded
+	// (Ack, drop, successful requeue or dead-letter), after which further
+	// settlement calls are no-ops so a message is never requeued or
+	// dead-lettered twice.
+	mu   sync.Mutex
+	done bool
 }
 
 func (d *coreDelivery) Ack(context.Context) error {
-	d.acked.Store(true)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.done = true
 	return nil
 }
 
+// redeliveryCount returns the number of times this message was already requeued.
+func redeliveryCount(h nats.Header) int {
+	if h == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(h.Get(headerRedeliveryCount)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 func (d *coreDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
-	if !opts.Requeue || d.nc == nil || d.msg == nil {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
 		return nil
+	}
+	if !opts.Requeue || d.nc == nil || d.msg == nil {
+		d.done = true
+		return nil
+	}
+	maxRedeliveries := d.maxRedeliveries
+	if maxRedeliveries <= 0 {
+		maxRedeliveries = defaultMaxRedeliveries
+	}
+	count := redeliveryCount(d.msg.Header) + 1
+	if count > maxRedeliveries {
+		// Bounded redelivery: a persistently failing message goes to the DLQ
+		// instead of being republished forever.
+		return d.deadLetterLocked(errors.Newf(errors.CodeResourceExhausted,
+			"NATS redelivery limit %d exceeded", maxRedeliveries))
 	}
 	if opts.DelayMS > 0 {
 		timer := time.NewTimer(time.Duration(opts.DelayMS) * time.Millisecond)
@@ -954,74 +1197,125 @@ func (d *coreDelivery) Nack(ctx context.Context, opts message.NackOptions) error
 	if repub.Header == nil {
 		repub.Header = make(nats.Header)
 	}
-	repub.Header.Set(headerRedeliveryCount, "1")
+	repub.Header.Set(headerRedeliveryCount, strconv.Itoa(count))
 	if err := d.nc.PublishMsg(repub); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "NATS requeue publish failed", err)
+		return errors.Wrap(errors.CodeUnavailable, "NATS requeue publish failed", err).
+			WithRetryable(true)
 	}
-	return d.nc.Flush()
+	if err := d.nc.Flush(); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "NATS requeue flush failed", err).
+			WithRetryable(true)
+	}
+	d.done = true
+	return nil
 }
 
 func (d *coreDelivery) Extend(context.Context, int64) error { return nil }
 
 func (d *coreDelivery) DeadLetter(_ context.Context, reason error) error {
-	if d.nc == nil || d.msg == nil {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deadLetterLocked(reason)
+}
+
+func (d *coreDelivery) deadLetterLocked(reason error) error {
+	if d.done || d.nc == nil || d.msg == nil {
 		return nil
 	}
-	dlq := nats.NewMsg(d.dlqSubject)
-	dlq.Data = slices.Clone(d.msg.Data)
-	dlq.Header = cloneNATSHeader(d.msg.Header)
+	if d.dlqSubject == "" {
+		return errors.New(errors.CodeFailedPrecondition, "NATS DeadLetter requires a DLQ subject")
+	}
+	if err := publishDLQ(d.nc, d.dlqSubject, d.msg.Subject, d.msg.Data, d.msg.Header, reason); err != nil {
+		return err
+	}
+	d.done = true
+	return nil
+}
+
+func publishDLQ(nc *nats.Conn, dlqSubject, origin string, data []byte, hdr nats.Header, reason error) error {
+	dlq := nats.NewMsg(dlqSubject)
+	dlq.Data = slices.Clone(data)
+	dlq.Header = cloneNATSHeader(hdr)
 	if dlq.Header == nil {
 		dlq.Header = make(nats.Header)
 	}
-	dlq.Header.Set(headerDLQOriginSubject, d.msg.Subject)
+	dlq.Header.Set(headerDLQOriginSubject, origin)
 	if reason != nil {
 		dlq.Header.Set(headerDLQReason, reason.Error())
 	}
-	if err := d.nc.PublishMsg(dlq); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "NATS DLQ publish failed", err)
+	if err := nc.PublishMsg(dlq); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "NATS DLQ publish failed", err).
+			WithRetryable(true)
 	}
-	return d.nc.Flush()
+	if err := nc.Flush(); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "NATS DLQ flush failed", err).
+			WithRetryable(true)
+	}
+	return nil
 }
 
+// jsDelivery settles a JetStream message exactly once. mu serializes settlement
+// attempts and done is only set after the broker operation succeeded, so a
+// failed Ack/Nack/DeadLetter can be retried (or settled differently) later.
 type jsDelivery struct {
 	nc         *nats.Conn
 	js         jetstream.JetStream
 	dlqSubject string
 	msg        jetstream.Msg
-	done       atomic.Bool
+	mu         sync.Mutex
+	done       bool
+	// dlqPublished records that a DLQ copy exists, so a retry after a failed
+	// Term does not publish a duplicate dead letter.
+	dlqPublished bool
+	// maxRedeliveries bounds broker redeliveries; a Nack(Requeue) of a
+	// message already delivered more than maxRedeliveries times dead-letters
+	// it instead.
+	maxRedeliveries int
 }
 
 func (d *jsDelivery) Ack(ctx context.Context) error {
-	if !d.done.CompareAndSwap(false, true) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
 		return nil
 	}
 	if err := d.msg.DoubleAck(ctx); err != nil {
 		return errors.Wrap(errors.CodeUnavailable, "JetStream Ack failed", err).
 			WithRetryable(true)
 	}
+	d.done = true
 	return nil
 }
 
 func (d *jsDelivery) Nack(_ context.Context, opts message.NackOptions) error {
-	if d.done.Load() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
 		return nil
 	}
 	if !opts.Requeue {
-		d.done.Store(true)
 		if err := d.msg.Term(); err != nil {
 			return errors.Wrap(errors.CodeUnavailable, "JetStream Term failed", err)
 		}
+		d.done = true
 		return nil
+	}
+	if limit := d.redeliveryLimit(); numDelivered(d.msg) > uint64(limit) {
+		// Bounded redelivery: NumDelivered counts the first delivery, so
+		// limit redeliveries have already happened.
+		return d.exceededLimitLocked(limit)
 	}
 	if opts.DelayMS > 0 {
 		if err := d.msg.NakWithDelay(time.Duration(opts.DelayMS) * time.Millisecond); err != nil {
 			return errors.Wrap(errors.CodeUnavailable, "JetStream NakWithDelay failed", err)
 		}
+		d.done = true
 		return nil
 	}
 	if err := d.msg.Nak(); err != nil {
 		return errors.Wrap(errors.CodeUnavailable, "JetStream Nak failed", err)
 	}
+	d.done = true
 	return nil
 }
 
@@ -1033,27 +1327,114 @@ func (d *jsDelivery) Extend(context.Context, int64) error {
 }
 
 func (d *jsDelivery) DeadLetter(_ context.Context, reason error) error {
-	if !d.done.CompareAndSwap(false, true) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deadLetterLocked(reason)
+}
+
+func (d *jsDelivery) deadLetterLocked(reason error) error {
+	if d.done {
 		return nil
 	}
-	dlq := nats.NewMsg(d.dlqSubject)
-	dlq.Data = slices.Clone(d.msg.Data())
-	dlq.Header = cloneNATSHeader(d.msg.Headers())
-	if dlq.Header == nil {
-		dlq.Header = make(nats.Header)
+	if !d.dlqPublished {
+		if d.dlqSubject == "" {
+			return errors.New(errors.CodeFailedPrecondition, "JetStream DeadLetter requires a DLQ subject")
+		}
+		if err := publishDLQ(d.nc, d.dlqSubject, d.msg.Subject(), d.msg.Data(), d.msg.Headers(), reason); err != nil {
+			return err
+		}
+		d.dlqPublished = true
 	}
-	dlq.Header.Set(headerDLQOriginSubject, d.msg.Subject())
-	if reason != nil {
-		dlq.Header.Set(headerDLQReason, reason.Error())
-	}
-	if err := d.nc.PublishMsg(dlq); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "JetStream DLQ publish failed", err)
-	}
-	_ = d.nc.Flush()
 	if err := d.msg.Term(); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "JetStream Term after DLQ failed", err)
+		return errors.Wrap(errors.CodeUnavailable, "JetStream Term after DLQ failed", err).
+			WithRetryable(true)
 	}
+	d.done = true
 	return nil
+}
+
+func (d *jsDelivery) redeliveryLimit() int {
+	if d.maxRedeliveries <= 0 {
+		return defaultMaxRedeliveries
+	}
+	return d.maxRedeliveries
+}
+
+// exceededLimitLocked settles a message that exhausted its redelivery budget:
+// it is dead-lettered when a DLQ subject is configured, otherwise terminated
+// so it is not redelivered forever.
+func (d *jsDelivery) exceededLimitLocked(limit int) error {
+	reason := errors.Newf(errors.CodeResourceExhausted, "JetStream redelivery limit %d exceeded", limit)
+	if d.dlqSubject != "" || d.dlqPublished {
+		return d.deadLetterLocked(reason)
+	}
+	if err := d.msg.Term(); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "JetStream Term after redelivery limit failed", err).
+			WithRetryable(true)
+	}
+	d.done = true
+	return nil
+}
+
+// DeadLetterExceeded settles a message whose redelivery budget is exhausted
+// (DLQ when configured, otherwise Term).
+func (d *jsDelivery) DeadLetterExceeded(limit int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
+		return nil
+	}
+	return d.exceededLimitLocked(limit)
+}
+
+// settleOversizedJSMsg dead-letters an oversized JetStream message (when a
+// DLQ subject is configured and the message is not itself a dead letter, to
+// avoid loops) and always terminates it so consumption can continue.
+func settleOversizedJSMsg(msg jetstream.Msg, nc *nats.Conn, opts Options) error {
+	var dlqErr error
+	if opts.DLQSubject != "" && msg.Subject() != opts.DLQSubject {
+		dlqErr = publishDLQ(nc, opts.DLQSubject, msg.Subject(), msg.Data(), msg.Headers(),
+			errors.Newf(errors.CodeResourceExhausted, "message size %d exceeds limit %d", len(msg.Data()), opts.MaxRecvMsgSize))
+	}
+	if err := msg.Term(); err != nil {
+		return stderrors.Join(dlqErr, err)
+	}
+	return dlqErr
+}
+
+// numDelivered reports how many times the broker delivered this message
+// (1 on first delivery), or 0 when the metadata is unavailable.
+func numDelivered(msg jetstream.Msg) uint64 {
+	meta, err := msg.Metadata()
+	if err != nil || meta == nil {
+		return 0
+	}
+	return meta.NumDelivered
+}
+
+func packetFromJSMsg(msg jetstream.Msg, dlqSubj string, nc *nats.Conn, js jetstream.JetStream, maxRedeliveries int) *transport.Packet {
+	hdrs := natsHeaderToMeta(msg.Headers())
+	attrs := map[string]string{
+		"mq.topic": msg.Subject(),
+	}
+	if meta, err := msg.Metadata(); err == nil {
+		attrs["mq.sequence"] = fmt.Sprintf("%d", meta.Sequence.Stream)
+	}
+	if rt := hdrs.Get(headerReplyTo); rt != "" {
+		attrs["mq.reply_to"] = rt
+	}
+	return &transport.Packet{
+		Headers: hdrs,
+		Attrs:   attrs,
+		Payload: slices.Clone(msg.Data()),
+		Delivery: &jsDelivery{
+			nc:              nc,
+			js:              js,
+			dlqSubject:      dlqSubj,
+			msg:             msg,
+			maxRedeliveries: maxRedeliveries,
+		},
+	}
 }
 
 func packetFromNATSMsg(msg *nats.Msg, defaultSubj string, dlv message.Delivery) *transport.Packet {
@@ -1078,30 +1459,6 @@ func packetFromNATSMsg(msg *nats.Msg, defaultSubj string, dlv message.Delivery) 
 		Attrs:    attrs,
 		Payload:  slices.Clone(msg.Data),
 		Delivery: dlv,
-	}
-}
-
-func packetFromJSMsg(msg jetstream.Msg, dlqSubj string, nc *nats.Conn, js jetstream.JetStream) *transport.Packet {
-	hdrs := natsHeaderToMeta(msg.Headers())
-	attrs := map[string]string{
-		"mq.topic": msg.Subject(),
-	}
-	if meta, err := msg.Metadata(); err == nil {
-		attrs["mq.sequence"] = fmt.Sprintf("%d", meta.Sequence.Stream)
-	}
-	if rt := hdrs.Get(headerReplyTo); rt != "" {
-		attrs["mq.reply_to"] = rt
-	}
-	return &transport.Packet{
-		Headers: hdrs,
-		Attrs:   attrs,
-		Payload: slices.Clone(msg.Data()),
-		Delivery: &jsDelivery{
-			nc:         nc,
-			js:         js,
-			dlqSubject: dlqSubj,
-			msg:        msg,
-		},
 	}
 }
 

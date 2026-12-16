@@ -8,24 +8,26 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/argos-io/argos/core/errors"
 )
 
-// SourceKind orders configuration precedence from lowest to highest.
+// SourceKind orders configuration precedence from lowest to highest:
+// SourceDefault < SourceFile < SourceFlag < SourceOverride.
 type SourceKind uint8
 
 const (
 	SourceDefault SourceKind = iota + 1
 	SourceFile
-	SourceEnv
 	SourceFlag
 	SourceOverride
 )
@@ -36,8 +38,6 @@ func (s SourceKind) String() string {
 		return "default"
 	case SourceFile:
 		return "file"
-	case SourceEnv:
-		return "env"
 	case SourceFlag:
 		return "flag"
 	case SourceOverride:
@@ -83,6 +83,8 @@ type Parser interface {
 }
 
 // Decoder reads scoped configuration values into plugin types.
+// Decoders obtained from Store.Sub (including Reload draft views once Reload completes)
+// are live views over the Store's currently committed snapshot.
 type Decoder interface {
 	Decode(target any) error
 	Sub(prefix string) Decoder
@@ -90,7 +92,7 @@ type Decoder interface {
 	String(key, def string) string
 	Int(key string, def int) int
 	Bool(key string, def bool) bool
-	Duration(key string, def time.Duration) time.Duration
+	Duration(key string, def time.Duration) (time.Duration, error)
 	Keys() []string
 }
 
@@ -118,25 +120,36 @@ type layerValue struct {
 
 // Store holds layered configuration values with thread-safe lookup and atomic hot reload.
 type Store struct {
+	// reloadMu serializes Reload calls end-to-end (Clone -> prepare -> guard -> onApply -> commit)
+	// so concurrent reloads cannot interleave and silently drop each other's changes.
+	reloadMu sync.Mutex
 	mu       sync.RWMutex
 	schema   map[string]FieldMeta
 	defaults map[string]layerValue
 	file     map[string]layerValue
-	env      map[string]layerValue
 	flags    map[string]layerValue
 	override map[string]layerValue
 	flagDefs map[string]string // maps flag names like "--listen" to "server.listen"
+	// sensitive holds paths (and subtrees) marked secret via MarkSensitive,
+	// independently of schema metadata so marking never alters mutability or defaults.
+	sensitive map[string]bool
+	// liveParent, set only on Reload draft snapshots, points back to the owning Store.
+	// Once draftDone becomes true (after Reload commits or aborts), Decoders created
+	// from the draft delegate reads to liveParent so saved handles stay live views of
+	// the latest committed snapshot.
+	liveParent *Store
+	draftDone  atomic.Bool
 }
 
 // NewStore creates a new isolated configuration Store with standard core flag aliases.
 func NewStore() *Store {
 	return &Store{
-		schema:   make(map[string]FieldMeta),
-		defaults: make(map[string]layerValue),
-		file:     make(map[string]layerValue),
-		env:      make(map[string]layerValue),
-		flags:    make(map[string]layerValue),
-		override: make(map[string]layerValue),
+		schema:    make(map[string]FieldMeta),
+		defaults:  make(map[string]layerValue),
+		file:      make(map[string]layerValue),
+		flags:     make(map[string]layerValue),
+		override:  make(map[string]layerValue),
+		sensitive: make(map[string]bool),
 		flagDefs: map[string]string{
 			"listen":        "server.listen",
 			"log-level":     "telemetry.log_level",
@@ -152,15 +165,47 @@ func (s *Store) Clone() *Store {
 	defer s.mu.RUnlock()
 
 	cp := &Store{
-		schema:   maps.Clone(s.schema),
-		defaults: maps.Clone(s.defaults),
-		file:     maps.Clone(s.file),
-		env:      maps.Clone(s.env),
-		flags:    maps.Clone(s.flags),
-		override: maps.Clone(s.override),
-		flagDefs: maps.Clone(s.flagDefs),
+		schema:    maps.Clone(s.schema),
+		defaults:  maps.Clone(s.defaults),
+		file:      maps.Clone(s.file),
+		flags:     maps.Clone(s.flags),
+		override:  maps.Clone(s.override),
+		flagDefs:  maps.Clone(s.flagDefs),
+		sensitive: maps.Clone(s.sensitive),
 	}
 	return cp
+}
+
+// MarkSensitive marks configuration paths as secrets so Explain redacts them.
+// A marked path also covers every descendant path ("a.b" redacts "a.b.c").
+// Unlike RegisterSchema it does not touch mutability, defaults or JSON Schema.
+func (s *Store) MarkSensitive(paths ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sensitive == nil {
+		s.sensitive = make(map[string]bool)
+	}
+	for _, p := range paths {
+		if p = normalizePath(p); p != "" {
+			s.sensitive[p] = true
+		}
+	}
+}
+
+// isMarkedSensitiveLocked reports whether path or one of its ancestors was
+// passed to MarkSensitive. Callers must hold s.mu.
+func (s *Store) isMarkedSensitiveLocked(path string) bool {
+	for p := path; p != ""; {
+		if s.sensitive[p] {
+			return true
+		}
+		i := strings.LastIndexByte(p, '.')
+		if i < 0 {
+			break
+		}
+		p = p[:i]
+	}
+	return false
 }
 
 // RegisterFlagAlias binds a top-level CLI flag name (without leading "--") to a dotted path.
@@ -238,50 +283,6 @@ func (s *Store) LoadFile(parser Parser, path string) error {
 			WithRemediation("Omit --config to run with zero-config defaults and --set flags, or supply a readable YAML path.")
 	}
 	return s.LoadBytes(parser, data, path)
-}
-
-// LoadEnv loads environment variables sharing prefix (default "ARGOS") into the env layer.
-// Registered schema paths are matched accurately even when keys contain underscores (e.g. log_level).
-func (s *Store) LoadEnv(prefix string, environ []string) {
-	if prefix == "" {
-		prefix = "ARGOS"
-	}
-	wantPrefix := strings.ToUpper(strings.TrimSuffix(prefix, "_")) + "_"
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	envIndex := make(map[string]string, len(s.schema))
-	for p := range s.schema {
-		envKey := strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(p))
-		envIndex[envKey] = p
-	}
-	for p := range s.defaults {
-		envKey := strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(p))
-		if _, exists := envIndex[envKey]; !exists {
-			envIndex[envKey] = p
-		}
-	}
-
-	for _, kv := range environ {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		upperK := strings.ToUpper(k)
-		if !strings.HasPrefix(upperK, wantPrefix) {
-			continue
-		}
-		rest := strings.TrimPrefix(upperK, wantPrefix)
-		if rest == "" {
-			continue
-		}
-		path, matched := envIndex[rest]
-		if !matched {
-			path = strings.ToLower(strings.ReplaceAll(rest, "_", "."))
-		}
-		parsed := s.coerceForPathLocked(path, v)
-		s.env[path] = layerValue{value: parsed, source: SourceEnv, location: k}
-	}
 }
 
 // LoadFlags parses CLI arguments supporting repeatable `--set key.path=val` and registered flag aliases.
@@ -382,7 +383,33 @@ func (s *Store) Decode(target any) error {
 	return s.Sub("").Decode(target)
 }
 
-// Explain returns a sorted provenance report of all effective fields with Sensitive values redacted.
+// sensitiveNameParts are key-name fragments treated as secrets by Explain even
+// when no schema marks them Sensitive.
+var sensitiveNameParts = [...]string{"token", "password", "passwd", "secret", "credential", "private_key", "privatekey", "api_key", "apikey", "access_key", "hmac"}
+
+// IsSensitiveName reports whether the last segment of a config path looks like
+// a secret (token/password/secret/credential/…/key). Matching is
+// case-insensitive; a segment named exactly "key" or ending in "_key"/"-key"
+// also matches.
+func IsSensitiveName(path string) bool {
+	seg := strings.ToLower(path)
+	if i := strings.LastIndexByte(seg, '.'); i >= 0 {
+		seg = seg[i+1:]
+	}
+	if seg == "key" || strings.HasSuffix(seg, "_key") || strings.HasSuffix(seg, "-key") {
+		return true
+	}
+	for _, part := range sensitiveNameParts {
+		if strings.Contains(seg, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// Explain returns a sorted provenance report of all effective fields with
+// Sensitive values redacted. A field is redacted when its schema marks it
+// Sensitive, its name matches IsSensitiveName, or it was marked via MarkSensitive.
 func (s *Store) Explain() []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -400,7 +427,8 @@ func (s *Store) Explain() []Entry {
 			mut = MutabilityStatic
 		}
 		val := lv.value
-		if meta.Sensitive {
+		sensitive := meta.Sensitive || IsSensitiveName(p) || s.isMarkedSensitiveLocked(p)
+		if sensitive {
 			val = "***REDACTED***"
 		}
 		entries = append(entries, Entry{
@@ -410,7 +438,7 @@ func (s *Store) Explain() []Entry {
 			SourceName: lv.source.String(),
 			Location:   lv.location,
 			Mutability: mut,
-			Sensitive:  meta.Sensitive,
+			Sensitive:  sensitive,
 		})
 	}
 	return entries
@@ -473,34 +501,52 @@ func (s *Store) JSONSchema() ([]byte, error) {
 	return json.MarshalIndent(root, "", "  ")
 }
 
-// Reload atomically prepares an updated configuration using prepare(draft).
+// Reload prepares an updated configuration using prepare(draft), validates mutability,
+// invokes onApply, and commits the new snapshot to the Store.
+//
 // Any change to a field marked MutabilityStatic is rejected with CodeFailedPrecondition,
-// leaving the active Store untouched. If onApply fails, the Store also rolls back cleanly.
+// leaving the active Store untouched. If prepare or onApply returns an error, the Store
+// itself is NOT updated (best-effort semantics: any plugin whose Reload hook ran earlier
+// inside onApply is not automatically rolled back).
+//
+// Decoders obtained from next.Sub(...) inside onApply read the candidate draft while
+// Reload is running and transparently switch to the owning Store once Reload finishes
+// (whether committed or aborted), so saved Decoder handles always act as live views of
+// the latest committed snapshot.
+//
+// Concurrent Reload calls are serialized. Mutability is always evaluated against the
+// active Store's schema: schema registrations performed on the draft inside prepare are
+// neither committed nor able to relax the static-field guard. prepare and onApply must
+// not call Reload on the same Store (that would deadlock).
 func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, onApply func(ctx context.Context, changedPaths []string, next *Store) error) error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	draft := s.Clone()
+	draft.liveParent = s
+	defer draft.draftDone.Store(true)
+
 	if prepare != nil {
 		if err := prepare(draft); err != nil {
 			return err
 		}
 	}
 
+	draft.mu.RLock()
 	s.mu.RLock()
 	changed := diffStores(s, draft)
+	var staticViolations []string
+	for _, p := range changed {
+		if !s.isDynamicPathLocked(p) {
+			staticViolations = append(staticViolations, p)
+		}
+	}
 	s.mu.RUnlock()
+	draft.mu.RUnlock()
 
 	if len(changed) == 0 {
 		return nil
 	}
-
-	var staticViolations []string
-	draft.mu.RLock()
-	for _, p := range changed {
-		if !draft.isDynamicPathLocked(p) {
-			staticViolations = append(staticViolations, p)
-		}
-	}
-	draft.mu.RUnlock()
-
 	if len(staticViolations) > 0 {
 		return errors.Newf(errors.CodeFailedPrecondition,
 			"cannot hot-reload static configuration field(s): %s", strings.Join(staticViolations, ", ")).
@@ -516,7 +562,6 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 	s.mu.Lock()
 	s.defaults = draft.defaults
 	s.file = draft.file
-	s.env = draft.env
 	s.flags = draft.flags
 	s.override = draft.override
 	s.mu.Unlock()
@@ -544,7 +589,7 @@ func (s *Store) isDynamicPathLocked(p string) bool {
 }
 
 func (s *Store) resolveLocked(path string) (layerValue, bool) {
-	for _, layer := range []map[string]layerValue{s.override, s.flags, s.env, s.file, s.defaults} {
+	for _, layer := range []map[string]layerValue{s.override, s.flags, s.file, s.defaults} {
 		if lv, ok := layer[path]; ok {
 			return lv, true
 		}
@@ -554,7 +599,7 @@ func (s *Store) resolveLocked(path string) (layerValue, bool) {
 
 func (s *Store) allPathsLocked() []string {
 	seen := make(map[string]struct{})
-	for _, m := range []map[string]layerValue{s.defaults, s.file, s.env, s.flags, s.override} {
+	for _, m := range []map[string]layerValue{s.defaults, s.file, s.flags, s.override} {
 		for k := range m {
 			seen[k] = struct{}{}
 		}
@@ -582,13 +627,39 @@ func (s *Store) coerceForPathLocked(path, raw string) any {
 			return raw
 		}
 	}
-	if b, err := strconv.ParseBool(raw); err == nil {
-		return b
+	// Schema-less fallback is deliberately conservative: strconv.ParseBool would turn
+	// "1"/"0"/"t"/"f" into booleans (so --set x.max_attempts=1 became true), and
+	// strconv.ParseInt would turn identifiers such as "007" into numbers.
+	switch strings.ToLower(raw) {
+	case "true":
+		return true
+	case "false":
+		return false
 	}
-	if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		return n
+	if isCanonicalInt(raw) {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n
+		}
 	}
 	return raw
+}
+
+// isCanonicalInt reports whether raw is a plain base-10 integer without sign prefix "+",
+// leading zeros, whitespace, or digit separators (e.g. "0", "42", "-7"; not "007", "+1", "1_000").
+func isCanonicalInt(raw string) bool {
+	digits := strings.TrimPrefix(raw, "-")
+	if digits == "" || len(digits) > 19 {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	return !(digits == "0" && raw != "0") // reject "-0"
 }
 
 func diffStores(cur, next *Store) []string {
@@ -644,6 +715,13 @@ type storeDecoder struct {
 	prefix string
 }
 
+func (d *storeDecoder) activeStore() *Store {
+	if d.store.liveParent != nil && d.store.draftDone.Load() {
+		return d.store.liveParent
+	}
+	return d.store
+}
+
 func (d *storeDecoder) fullKey(key string) string {
 	k := normalizePath(key)
 	if d.prefix == "" {
@@ -657,13 +735,13 @@ func (d *storeDecoder) fullKey(key string) string {
 
 func (d *storeDecoder) Sub(prefix string) Decoder {
 	return &storeDecoder{
-		store:  d.store,
+		store:  d.activeStore(),
 		prefix: d.fullKey(prefix),
 	}
 }
 
 func (d *storeDecoder) Get(key string) (any, bool) {
-	return d.store.Get(d.fullKey(key))
+	return d.activeStore().Get(d.fullKey(key))
 }
 
 func (d *storeDecoder) String(key, def string) string {
@@ -687,13 +765,35 @@ func (d *storeDecoder) Int(key string, def int) int {
 	switch n := v.(type) {
 	case int:
 		return n
+	case int8:
+		return int(n)
+	case int16:
+		return int(n)
+	case int32:
+		return int(n)
 	case int64:
+		return int(n)
+	case uint:
+		return int(n)
+	case uint8:
+		return int(n)
+	case uint16:
+		return int(n)
+	case uint32:
+		return int(n)
+	case uint64:
+		return int(n)
+	case float32:
 		return int(n)
 	case float64:
 		return int(n)
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil {
+			return int(parsed)
+		}
 	case string:
-		if parsed, err := strconv.Atoi(n); err == nil {
-			return parsed
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 0); err == nil {
+			return int(parsed)
 		}
 	}
 	return def
@@ -707,38 +807,165 @@ func (d *storeDecoder) Bool(key string, def bool) bool {
 	switch b := v.(type) {
 	case bool:
 		return b
+	case int:
+		return intToBool(int64(b), def)
+	case int64:
+		return intToBool(b, def)
+	case float64:
+		if b == 0 || b == 1 {
+			return b == 1
+		}
 	case string:
-		if parsed, err := strconv.ParseBool(b); err == nil {
+		// Accepts true/false (any case) plus 1/0/t/f as produced by strconv.FormatBool & shells.
+		if parsed, err := strconv.ParseBool(strings.TrimSpace(b)); err == nil {
 			return parsed
 		}
 	}
 	return def
 }
 
-func (d *storeDecoder) Duration(key string, def time.Duration) time.Duration {
-	v, ok := d.Get(key)
-	if !ok || v == nil {
+func intToBool(n int64, def bool) bool {
+	switch n {
+	case 0:
+		return false
+	case 1:
+		return true
+	default:
 		return def
 	}
-	switch dur := v.(type) {
-	case time.Duration:
-		return dur
-	case int64:
-		return time.Duration(dur)
-	case int:
-		return time.Duration(dur)
-	case string:
-		if parsed, err := time.ParseDuration(dur); err == nil {
-			return parsed
-		}
+}
+
+// ParseDuration parses a configuration value into a time.Duration.
+// Accepted inputs are time.Duration values, Go duration strings with explicit units
+// (e.g. "500ms", "5s", "0"), and numeric zero (0 means disabled/zero).
+// Non-zero bare integers and floats are rejected with CodeInvalidArgument because
+// their unit (ns vs ms vs s) is ambiguous.
+func ParseDuration(key string, raw any) (time.Duration, error) {
+	if raw == nil {
+		return 0, nil
 	}
-	return def
+	switch v := raw.(type) {
+	case time.Duration:
+		return v, nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, invalidDurationErr(key, raw)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return 0, invalidDurationErr(key, raw)
+		}
+		return d, nil
+	case int:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case int8:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case int16:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case int32:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case int64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case uint:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case uint8:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case uint16:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case uint32:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case uint64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case float32:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case float64:
+		if v == 0 {
+			return 0, nil
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, invalidDurationErr(key, raw)
+		}
+		return 0, ambiguousDurationErr(key, raw)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			if n == 0 {
+				return 0, nil
+			}
+			return 0, ambiguousDurationErr(key, raw)
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f == 0 {
+				return 0, nil
+			}
+			return 0, ambiguousDurationErr(key, raw)
+		}
+		return 0, invalidDurationErr(key, raw)
+	default:
+		return 0, invalidDurationErr(key, raw)
+	}
+}
+
+func ambiguousDurationErr(key string, raw any) error {
+	return errors.Newf(errors.CodeInvalidArgument,
+		"invalid duration for %q: bare number %v has no unit", key, raw).
+		WithDomain(errors.DomainFramework).
+		WithRemediation(`Use a duration string with an explicit unit such as "5s" or "500ms" (or 0 to disable).`)
+}
+
+func invalidDurationErr(key string, raw any) error {
+	return errors.Newf(errors.CodeInvalidArgument,
+		"invalid duration for %q: %v", key, raw).
+		WithDomain(errors.DomainFramework).
+		WithRemediation(`Use a duration string with an explicit unit such as "5s" or "500ms" (or 0 to disable).`)
+}
+
+func (d *storeDecoder) Duration(key string, def time.Duration) (time.Duration, error) {
+	v, ok := d.Get(key)
+	if !ok || v == nil {
+		return def, nil
+	}
+	return ParseDuration(d.fullKey(key), v)
 }
 
 func (d *storeDecoder) Keys() []string {
-	d.store.mu.RLock()
-	defer d.store.mu.RUnlock()
-	all := d.store.allPathsLocked()
+	st := d.activeStore()
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	all := st.allPathsLocked()
 	var keys []string
 	prefixDot := ""
 	if d.prefix != "" {
@@ -758,13 +985,23 @@ func (d *storeDecoder) Decode(target any) error {
 	if target == nil {
 		return errors.New(errors.CodeInvalidArgument, "decode target cannot be nil")
 	}
-	d.store.mu.RLock()
-	nested := make(map[string]any)
+	st := d.activeStore()
+	st.mu.RLock()
+	b := &nestedBuilder{listSrc: make(map[string]SourceKind)}
+	var root any = map[string]any{}
 	prefixDot := ""
 	if d.prefix != "" {
 		prefixDot = d.prefix + "."
+		// A scoped decoder may point directly at a list value (e.g. Sub("filters.server")).
+		if lv, ok := st.resolveLocked(d.prefix); ok {
+			if _, isList := lv.value.([]any); isList {
+				root = cloneConfigValue(lv.value)
+				b.listSrc[""] = lv.source
+			}
+		}
 	}
-	for _, p := range d.store.allPathsLocked() {
+	var buildErr error
+	for _, p := range st.allPathsLocked() {
 		var rel string
 		if prefixDot == "" {
 			rel = p
@@ -773,15 +1010,23 @@ func (d *storeDecoder) Decode(target any) error {
 		} else {
 			continue
 		}
-		lv, ok := d.store.resolveLocked(p)
+		lv, ok := st.resolveLocked(p)
 		if !ok {
 			continue
 		}
-		insertNested(nested, strings.Split(rel, "."), lv.value)
+		// allPathsLocked is sorted, so a list-valued parent is always inserted before its
+		// numeric-indexed children and they can be merged into it.
+		root, buildErr = b.set(root, "", strings.Split(rel, "."), lv.value, lv.source)
+		if buildErr != nil {
+			break
+		}
 	}
-	d.store.mu.RUnlock()
+	st.mu.RUnlock()
+	if buildErr != nil {
+		return buildErr
+	}
 
-	raw, err := json.Marshal(nested)
+	raw, err := json.Marshal(root)
 	if err != nil {
 		return errors.Wrap(errors.CodeInternal, "failed to encode config snapshot", err)
 	}
@@ -791,18 +1036,93 @@ func (d *storeDecoder) Decode(target any) error {
 	return nil
 }
 
-func insertNested(m map[string]any, parts []string, val any) {
-	cur := m
-	for i, part := range parts {
-		if i == len(parts)-1 {
-			cur[part] = val
-			return
+// MaxListIndex bounds numeric path segments (e.g. filters.server.<idx>.name) that are merged
+// into list values, preventing a single override from allocating an arbitrarily large slice.
+const MaxListIndex = 1024
+
+// nestedBuilder assembles a JSON-compatible tree from flattened dotted paths.
+type nestedBuilder struct {
+	// listSrc records the winning SourceKind of each list-valued relative path so that
+	// lower-precedence indexed children cannot override a higher-precedence list.
+	listSrc map[string]SourceKind
+}
+
+func (b *nestedBuilder) set(node any, path string, parts []string, val any, src SourceKind) (any, error) {
+	if len(parts) == 0 {
+		if _, isList := val.([]any); isList {
+			b.listSrc[path] = src
 		}
-		child, ok := cur[part].(map[string]any)
-		if !ok {
-			child = make(map[string]any)
-			cur[part] = child
+		return cloneConfigValue(val), nil
+	}
+	part := parts[0]
+	childPath := part
+	if path != "" {
+		childPath = path + "." + part
+	}
+	switch n := node.(type) {
+	case []any:
+		idx, err := strconv.Atoi(part)
+		if err != nil || idx < 0 {
+			// Non-index key on a list: fall back to an object (previous behavior).
+			m := map[string]any{}
+			child, err := b.set(nil, childPath, parts[1:], val, src)
+			if err != nil {
+				return nil, err
+			}
+			m[part] = child
+			return m, nil
 		}
-		cur = child
+		if idx > MaxListIndex {
+			return nil, errors.Newf(errors.CodeInvalidArgument,
+				"config list index %d at %q exceeds maximum %d", idx, childPath, MaxListIndex).
+				WithRemediation("Use list indexes within the existing list bounds.")
+		}
+		if listSrc, ok := b.listSrc[path]; ok && src < listSrc {
+			return n, nil // lower-precedence indexed override loses to the list itself
+		}
+		for len(n) <= idx {
+			n = append(n, nil)
+		}
+		child, err := b.set(n[idx], childPath, parts[1:], val, src)
+		if err != nil {
+			return nil, err
+		}
+		n[idx] = child
+		return n, nil
+	case map[string]any:
+		child, err := b.set(n[part], childPath, parts[1:], val, src)
+		if err != nil {
+			return nil, err
+		}
+		n[part] = child
+		return n, nil
+	default:
+		m := map[string]any{}
+		child, err := b.set(nil, childPath, parts[1:], val, src)
+		if err != nil {
+			return nil, err
+		}
+		m[part] = child
+		return m, nil
+	}
+}
+
+// cloneConfigValue deep-copies generic maps/lists so Decode never mutates values held by the Store.
+func cloneConfigValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = cloneConfigValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, val := range tv {
+			out[i] = cloneConfigValue(val)
+		}
+		return out
+	default:
+		return v
 	}
 }

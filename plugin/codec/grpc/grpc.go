@@ -125,7 +125,34 @@ func (p *Protocol) Match(head transport.StreamHead) bool {
 		strings.HasPrefix(ct, "application/grpc-web+")
 }
 
-func (p *Protocol) NewFramer() transport.Framer { return envelope5.Framer{} }
+// NewFramer returns a per-stream envelope5 framer that stamps each inbound
+// data message with its 1-based ordinal (attrMsgSeq) so the codec can reject
+// a second request message on non-client-streaming RPCs.
+func (p *Protocol) NewFramer() transport.Framer { return &seqFramer{} }
+
+// attrMsgSeq carries the 1-based ordinal of a data message within its stream.
+const attrMsgSeq = "grpc.msg_seq"
+
+// seqFramer wraps envelope5.Framer, counting data (non-trailer) frames. Reads
+// are serialized by transport.Frame, so the counter needs no locking.
+type seqFramer struct {
+	envelope5.Framer
+	n int
+}
+
+func (f *seqFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
+	pkt, err := f.Framer.ReadPacket(r, maxBytes)
+	if err != nil || pkt == nil || pkt.Flags&envelope5.FlagGRPCWebTrailer != 0 {
+		return pkt, err
+	}
+	f.n++
+	if pkt.Attrs == nil {
+		pkt.Attrs = make(map[string]string, 1)
+	}
+	pkt.Attrs[attrMsgSeq] = strconv.Itoa(f.n)
+	return pkt, nil
+}
+
 func (p *Protocol) Codec() codec.EnvelopeCodec { return p.codec }
 func (p *Protocol) CodecRegistry() *codec.Registry {
 	return p.reg
@@ -255,6 +282,15 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 	if err := applyInboundTimeout(head.Headers, meta); err != nil {
 		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
 	}
+	if pkt != nil && pkt.Attrs[attrMsgSeq] != "" && pkt.Attrs[attrMsgSeq] != "1" && !acceptsMultipleRequests(spec) {
+		// Unary and server-streaming RPCs carry exactly one request message;
+		// a second data frame must not be dispatched as a new call (grpc-go
+		// reports this cardinality violation as INTERNAL).
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+			errors.New(errors.CodeInternal,
+				"cardinality violation: received more than one request message for a non-client-streaming gRPC method").
+				WithDomain(errors.DomainProtocol)
+	}
 
 	var payload []byte
 	var flags uint8
@@ -359,7 +395,9 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 	headers := make(message.Metadata)
 	headers.Set("content-type", respCT)
 	if env != nil {
-		copyUserHeaders(env.Meta, headers)
+		// On error paths core passes the REQUEST envelope; drop credentials
+		// and request-only headers so they are never reflected to the client.
+		copyResponseHeaders(env.Meta, headers, reqHead.Headers)
 	}
 
 	if respErr != nil {
@@ -673,9 +711,18 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 				if rErr != nil {
 					return nil, rErr
 				}
-				if extra != nil && extra.Flags&envelope5.FlagGRPCWebTrailer != 0 {
-					webTrl = parseGRPCWebTrailers(extra.Payload)
+				if extra == nil {
+					continue
 				}
+				if extra.Flags&envelope5.FlagGRPCWebTrailer != 0 {
+					webTrl = parseGRPCWebTrailers(extra.Payload)
+					continue
+				}
+				// A unary response carries exactly one message; a second data
+				// frame is a cardinality violation (matches grpc-go).
+				return nil, errors.New(errors.CodeInternal,
+					"cardinality violation: received more than one message for a unary gRPC response").
+					WithDomain(errors.DomainProtocol)
 			}
 			trl := ps.Trailers()
 			for k, vals := range trl {
@@ -944,15 +991,52 @@ func copyUserHeaders(src, dst message.Metadata) {
 	}
 }
 
+// copyResponseHeaders copies user metadata into response headers, dropping
+// reserved headers plus credentials and request-only headers. reqHeaders are
+// the inbound request headers: Set-Cookie values that came from the request
+// (clients never legitimately send them) are never echoed back, while
+// handler-set cookies still propagate.
+func copyResponseHeaders(src, dst, reqHeaders message.Metadata) {
+	reqCookies := reqHeaders.Values("set-cookie")
+	filtered := make(message.Metadata, len(src))
+	for k, vals := range src {
+		lk := strings.ToLower(k)
+		if isRequestOnlyHeader(lk) {
+			continue
+		}
+		if lk == "set-cookie" && len(reqCookies) > 0 {
+			vals = slices.DeleteFunc(slices.Clone(vals), func(v string) bool { return slices.Contains(reqCookies, v) })
+			if len(vals) == 0 {
+				continue
+			}
+		}
+		filtered[k] = vals
+	}
+	copyUserHeaders(filtered, dst)
+}
+
+// isReservedHeader reports protocol-owned, hop-by-hop and framing headers
+// that must never be copied from user metadata in either direction.
 func isReservedHeader(k string) bool {
-	if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || strings.HasPrefix(k, "x-argos-") {
+	if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || strings.HasPrefix(k, "x-argos-") || strings.HasPrefix(k, "proxy-") {
 		return true
 	}
 	switch k {
-	case "content-type", "content-length", "te", "host", "user-agent", "connection", "accept-encoding":
+	case "content-type", "content-length", "content-encoding", "te", "host", "user-agent",
+		"connection", "keep-alive", "trailer", "transfer-encoding", "upgrade", "accept-encoding":
 		return true
 	}
 	return false
+}
+
+// isRequestOnlyHeader reports request credentials and proxy/negotiation
+// headers that must not be reflected into responses.
+func isRequestOnlyHeader(k string) bool {
+	switch k {
+	case "authorization", "proxy-authorization", "cookie", "forwarded":
+		return true
+	}
+	return strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "accept")
 }
 
 func applyInboundTimeout(hdrs, target message.Metadata) error {
@@ -1019,6 +1103,11 @@ func statusErrorFromMeta(md message.Metadata, httpStatus int) error {
 		return errors.Newf(errors.CodeUnknown, "invalid grpc-status %q", rawCode).
 			WithDomain(errors.DomainProtocol)
 	}
+	if codeInt < int(errors.CodeOK) || codeInt > int(errors.CodeUnauthenticated) {
+		// Out-of-range status codes map to UNKNOWN per the gRPC spec.
+		return errors.Newf(errors.CodeUnknown, "invalid grpc-status %q", rawCode).
+			WithDomain(errors.DomainProtocol)
+	}
 	code := errors.Code(codeInt)
 	if code == errors.CodeOK {
 		return nil
@@ -1029,7 +1118,7 @@ func statusErrorFromMeta(md message.Metadata, httpStatus int) error {
 	if detBin := md.Get("grpc-status-details-bin"); detBin != "" {
 		if raw, err := binmeta.DecodeValue(detBin); err == nil {
 			if stCode, stMsg, stDetails, decErr := decodeStatusDetails(raw); decErr == nil {
-				if stCode != 0 {
+				if stCode > errors.CodeOK && stCode <= errors.CodeUnauthenticated {
 					code = stCode
 				}
 				if msg == "" && stMsg != "" {
@@ -1073,4 +1162,14 @@ func httpStatusToGRPCCode(status int) errors.Code {
 
 func isStreamingPattern(p contract.Pattern) bool {
 	return p == contract.PatternServerStream || p == contract.PatternClientStream || p == contract.PatternBidiStream
+}
+
+// acceptsMultipleRequests reports whether the RPC may carry more than one
+// request message (client/bidi streaming). Unknown specs are not restricted.
+func acceptsMultipleRequests(spec *contract.OperationSpec) bool {
+	if spec == nil || spec.Operation == nil {
+		return true
+	}
+	p := spec.Operation.Pattern
+	return p == contract.PatternClientStream || p == contract.PatternBidiStream
 }

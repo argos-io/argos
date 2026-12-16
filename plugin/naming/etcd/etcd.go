@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type Options struct {
 	AuthToken         string
 	TLSConfig         *tls.Config
 	HTTPClient        *http.Client
+	Proxy             func(*http.Request) (*url.URL, error)
 	LeaseTTLSeconds   int64
 	KeepAliveInterval time.Duration
 	MinBackoff        time.Duration
@@ -79,6 +81,12 @@ func WithTLSConfig(cfg *tls.Config) Option {
 // WithHTTPClient provides a custom *http.Client for etcd API calls.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(o *Options) { o.HTTPClient = hc }
+}
+
+// WithProxy configures an explicit HTTP proxy function for the default transport.
+// By default no proxy is used (HTTP_PROXY/HTTPS_PROXY environment variables are ignored).
+func WithProxy(fn func(*http.Request) (*url.URL, error)) Option {
+	return func(o *Options) { o.Proxy = fn }
 }
 
 // WithLeaseTTL configures registration lease TTL in seconds (default 15s) and keepalive cadence.
@@ -132,6 +140,7 @@ func New(opts ...Option) (*Registry, error) {
 	hc := o.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = o.Proxy
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
@@ -233,50 +242,81 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 	go func() {
 		defer close(ch)
 		backoff := r.opts.MinBackoff
+		needRelist := false
+
+		onChange := func() {
+			next := sortedEndpointsFromMap(initList)
+			if !endpointsEqual(cur, next) {
+				cur = next
+				select {
+				case ch <- naming.Event{Endpoints: cloneEndpoints(cur)}:
+				case <-ctx.Done():
+				case <-r.stopCtx.Done():
+				}
+			}
+		}
+		// sleep waits for the current backoff and grows it; false means shutdown.
+		sleep := func() bool {
+			timer := time.NewTimer(backoff)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return false
+			case <-r.stopCtx.Done():
+				return false
+			}
+			backoff = min(backoff*2, r.opts.MaxBackoff)
+			return true
+		}
 
 		for {
 			if ctx.Err() != nil || r.stopCtx.Err() != nil {
 				return
 			}
 
+			if needRelist {
+				// The resume revision was compacted: rebuild state from a fresh
+				// snapshot and resume right after the snapshot revision.
+				fresh, rev, err := r.resolveMapWithRevision(ctx, svcPrefix)
+				if err != nil {
+					if !sleep() {
+						return
+					}
+					continue
+				}
+				clear(initList)
+				for k, v := range fresh {
+					initList[k] = v
+				}
+				startRev = rev + 1
+				needRelist = false
+				onChange()
+			}
+
 			wCtx, wCancel := context.WithCancel(ctx)
 			stopLink := context.AfterFunc(r.stopCtx, wCancel)
-
-			nextRev, wErr := r.streamWatch(wCtx, svcPrefix, startRev, initList, func() {
-				next := sortedEndpointsFromMap(initList)
-				if !endpointsEqual(cur, next) {
-					cur = next
-					select {
-					case ch <- naming.Event{Endpoints: cloneEndpoints(cur)}:
-					case <-ctx.Done():
-					case <-r.stopCtx.Done():
-					}
-				}
-			})
+			res := r.streamWatch(wCtx, svcPrefix, startRev, initList, onChange)
 			stopLink()
 			wCancel()
 
 			if ctx.Err() != nil || r.stopCtx.Err() != nil {
 				return
 			}
-			if nextRev > startRev {
-				startRev = nextRev
-				backoff = r.opts.MinBackoff
-				continue
+			if res.nextRev > startRev {
+				startRev = res.nextRev
 			}
-
-			if wErr != nil {
-				timer := time.NewTimer(backoff)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-r.stopCtx.Done():
-					timer.Stop()
-					return
-				}
-				backoff = min(backoff*2, r.opts.MaxBackoff)
+			if res.compacted {
+				needRelist = true
+			}
+			// Always pause before reconnecting (a server that ends streams
+			// cleanly must not cause a hot loop); only a stream that actually
+			// delivered valid frames resets the backoff.
+			if res.healthy {
+				backoff = r.opts.MinBackoff
+			}
+			if !sleep() {
+				return
 			}
 		}
 	}()
@@ -311,13 +351,26 @@ func (r *Registry) resolveMapWithRevision(ctx context.Context, svcPrefix string)
 	return m, out.Header.Revision.Int64(), nil
 }
 
+// watchResult summarizes one watch stream attempt.
+type watchResult struct {
+	// nextRev is the revision to resume from: one past the highest event
+	// mod_revision (or progress-notify revision) actually delivered.
+	nextRev int64
+	// compacted reports that startRev was compacted; the caller must relist.
+	compacted bool
+	// healthy reports the stream delivered at least one valid frame.
+	healthy bool
+	err     error
+}
+
 func (r *Registry) streamWatch(
 	ctx context.Context,
 	svcPrefix string,
 	startRev int64,
 	byKey map[string]naming.Endpoint,
 	onChange func(),
-) (nextRev int64, err error) {
+) (res watchResult) {
+	res.nextRev = startRev
 	reqPayload, err := json.Marshal(map[string]any{
 		"create_request": map[string]any{
 			"key":            base64.StdEncoding.EncodeToString([]byte(svcPrefix)),
@@ -326,7 +379,8 @@ func (r *Registry) streamWatch(
 		},
 	})
 	if err != nil {
-		return startRev, err
+		res.err = err
+		return res
 	}
 
 	var resp *http.Response
@@ -352,13 +406,13 @@ func (r *Registry) streamWatch(
 		}
 	}
 	if resp == nil {
-		return startRev, lastErr
+		res.err = lastErr
+		return res
 	}
 	defer resp.Body.Close()
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	nextRev = startRev
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -367,16 +421,39 @@ func (r *Registry) streamWatch(
 		}
 		var frame watchResp
 		if err := json.Unmarshal([]byte(line), &frame); err != nil {
-			return nextRev, err
+			res.err = err
+			return res
 		}
-		if r := frame.Result.Header.Revision.Int64(); r >= nextRev {
-			nextRev = r + 1
+		if frame.Error != nil {
+			res.err = fmt.Errorf("etcd watch error %d: %s", frame.Error.Code, frame.Error.Message)
+			return res
 		}
-		if len(frame.Result.Events) == 0 {
+		result := frame.Result
+		if result.Canceled {
+			if result.CompactRevision.Int64() > 0 {
+				res.compacted = true
+				res.err = fmt.Errorf("etcd watch revision %d compacted (compact_revision=%d)", startRev, result.CompactRevision.Int64())
+				return res
+			}
+			res.err = fmt.Errorf("etcd watch canceled: %s", result.CancelReason)
+			return res
+		}
+		res.healthy = true
+		if len(result.Events) == 0 {
+			// A progress notification guarantees every event up to header.revision
+			// was delivered. The creation ack does not (the watcher may still be
+			// catching up on history), so it never advances the resume revision.
+			if !result.Created {
+				if rev := result.Header.Revision.Int64(); rev >= res.nextRev {
+					res.nextRev = rev + 1
+				}
+			}
 			continue
 		}
+		var maxMod int64
 		changed := false
-		for _, ev := range frame.Result.Events {
+		for _, ev := range result.Events {
+			maxMod = max(maxMod, ev.KV.ModRevision.Int64())
 			kb, kErr := base64.StdEncoding.DecodeString(ev.KV.Key)
 			if kErr != nil {
 				continue
@@ -400,18 +477,33 @@ func (r *Registry) streamWatch(
 				}
 			}
 		}
+		if maxMod == 0 {
+			// Defensive fallback for servers omitting mod_revision.
+			maxMod = result.Header.Revision.Int64()
+		}
+		if maxMod >= res.nextRev {
+			res.nextRev = maxMod + 1
+		}
 		if changed {
 			onChange()
 		}
 	}
-	return nextRev, scanner.Err()
+	res.err = scanner.Err()
+	if stderrors.Is(res.err, bufio.ErrTooLong) {
+		// Resuming at the same revision would hit the same oversized frame
+		// forever: rebuild from a fresh snapshot instead.
+		res.compacted = true
+	}
+	return res
 }
 
 // LeaseHandle manages an active etcd service registration lease and KeepAlive loop.
 type LeaseHandle struct {
-	reg     *Registry
-	key     string
-	leaseID flexInt64
+	reg *Registry
+	key string
+	// leaseID is the current lease; the KeepAlive loop replaces it when an
+	// expired lease is re-granted.
+	leaseID atomic.Int64
 	cancel  context.CancelFunc
 	done    chan struct{}
 	once    sync.Once
@@ -432,14 +524,18 @@ func (h *LeaseHandle) Deregister(ctx context.Context) error {
 			"key": base64.StdEncoding.EncodeToString([]byte(h.key)),
 		}, &struct{}{})
 		revErr := h.reg.postJSON(ctx, "/v3/lease/revoke", map[string]any{
-			"ID": h.leaseID.String(),
+			"ID": strconv.FormatInt(h.leaseID.Load(), 10),
 		}, &struct{}{})
-		outErr = stderrors.Join(delErr, revErr)
+		if joined := stderrors.Join(delErr, revErr); joined != nil {
+			outErr = errors.Wrap(errors.CodeUnavailable, "etcd deregister failed", joined).WithRetryable(true)
+		}
 	})
 	return outErr
 }
 
 // Register creates an etcd lease, writes ep under <Prefix><service>/<id>, and starts background KeepAlive.
+// If the lease expires (keepalive reports TTL <= 0, e.g. after a long partition) the KeepAlive loop
+// re-grants a lease and re-puts the key with exponential backoff.
 func (r *Registry) Register(ctx context.Context, service string, ep naming.Endpoint) (*LeaseHandle, error) {
 	svcPrefix := r.servicePrefix(service)
 	if svcPrefix == "" || ep.Address == "" {
@@ -449,62 +545,133 @@ func (r *Registry) Register(ctx context.Context, service string, ep naming.Endpo
 		ep.ID = ep.Address
 	}
 
-	var grantOut leaseGrantResp
-	if err := r.postJSON(ctx, "/v3/lease/grant", map[string]any{
-		"TTL": r.opts.LeaseTTLSeconds,
-	}, &grantOut); err != nil {
-		return nil, err
-	}
-
 	key := svcPrefix + ep.ID
 	valBytes, err := json.Marshal(ep)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(errors.CodeInvalidArgument, "failed to encode etcd endpoint", err)
 	}
-	if err := r.postJSON(ctx, "/v3/kv/put", map[string]any{
-		"key":   base64.StdEncoding.EncodeToString([]byte(key)),
-		"value": base64.StdEncoding.EncodeToString(valBytes),
-		"lease": grantOut.ID.String(),
-	}, &struct{}{}); err != nil {
+	leaseID, err := r.grantAndPut(ctx, key, valBytes)
+	if err != nil {
 		return nil, err
 	}
 
 	kaCtx, kaCancel := context.WithCancel(r.stopCtx)
-	done := make(chan struct{})
-	interval := r.opts.KeepAliveInterval
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-kaCtx.Done():
-				return
-			case <-ticker.C:
-				reqCtx, reqCancel := context.WithTimeout(kaCtx, interval)
-				_ = r.postJSON(reqCtx, "/v3/lease/keepalive", map[string]any{
-					"ID": grantOut.ID.String(),
-				}, &struct{}{})
-				reqCancel()
-			}
-		}
-	}()
-
 	handle := &LeaseHandle{
-		reg:     r,
-		key:     key,
-		leaseID: grantOut.ID,
-		cancel:  kaCancel,
-		done:    done,
+		reg:    r,
+		key:    key,
+		cancel: kaCancel,
+		done:   make(chan struct{}),
 	}
+	handle.leaseID.Store(leaseID)
+	go r.keepAliveLoop(kaCtx, handle, valBytes)
+
 	r.mu.Lock()
 	r.handles = append(r.handles, handle)
 	r.mu.Unlock()
 	return handle, nil
+}
+
+// grantAndPut grants a new lease and writes key=val attached to it.
+func (r *Registry) grantAndPut(ctx context.Context, key string, val []byte) (int64, error) {
+	var grantOut leaseGrantResp
+	if err := r.postJSON(ctx, "/v3/lease/grant", map[string]any{
+		"TTL": r.opts.LeaseTTLSeconds,
+	}, &grantOut); err != nil {
+		return 0, err
+	}
+	if err := r.postJSON(ctx, "/v3/kv/put", map[string]any{
+		"key":   base64.StdEncoding.EncodeToString([]byte(key)),
+		"value": base64.StdEncoding.EncodeToString(val),
+		"lease": grantOut.ID.String(),
+	}, &struct{}{}); err != nil {
+		return 0, err
+	}
+	return grantOut.ID.Int64(), nil
+}
+
+// keepAlive refreshes a lease and returns its remaining TTL (<= 0 means expired).
+func (r *Registry) keepAlive(ctx context.Context, leaseID int64) (int64, error) {
+	var out leaseKeepAliveResp
+	if err := r.postJSON(ctx, "/v3/lease/keepalive", map[string]any{
+		"ID": strconv.FormatInt(leaseID, 10),
+	}, &out); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "lease not found") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if out.Error != nil {
+		// gRPC NOT_FOUND (5) / "lease not found": the lease is gone (expired or
+		// revoked out-of-band), so report it as expired to trigger re-grant.
+		if out.Error.Code == 5 || strings.Contains(strings.ToLower(out.Error.Message), "lease not found") {
+			return 0, nil
+		}
+		return 0, errors.Newf(errors.CodeUnavailable, "etcd keepalive error %d: %s", out.Error.Code, out.Error.Message).
+			WithRetryable(true)
+	}
+	if out.Result == nil {
+		return 0, errors.New(errors.CodeUnavailable, "etcd keepalive returned no result").WithRetryable(true)
+	}
+	return out.Result.TTL.Int64(), nil
+}
+
+func (r *Registry) keepAliveLoop(ctx context.Context, h *LeaseHandle, val []byte) {
+	defer close(h.done)
+	interval := r.opts.KeepAliveInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	minBackoff := r.opts.MinBackoff
+	if minBackoff <= 0 {
+		minBackoff = 100 * time.Millisecond
+	}
+	maxBackoff := max(r.opts.MaxBackoff, minBackoff)
+	backoff := minBackoff
+	needRegister := false
+
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		reqCtx, reqCancel := context.WithTimeout(ctx, max(interval, time.Second))
+		var wait time.Duration
+		if needRegister {
+			id, err := r.grantAndPut(reqCtx, h.key, val)
+			if err == nil {
+				h.leaseID.Store(id)
+				needRegister = false
+				backoff = minBackoff
+				wait = interval
+			} else {
+				wait = backoff
+				backoff = min(backoff*2, maxBackoff)
+			}
+		} else {
+			ttl, err := r.keepAlive(reqCtx, h.leaseID.Load())
+			switch {
+			case err != nil:
+				// Transient failure: retry sooner than the regular cadence so the
+				// lease does not lapse, backing off on persistent errors.
+				wait = min(backoff, interval)
+				backoff = min(backoff*2, maxBackoff)
+			case ttl <= 0:
+				// Lease expired (etcd already deleted the key): re-register now.
+				needRegister = true
+				backoff = minBackoff
+				wait = 0
+			default:
+				backoff = minBackoff
+				wait = interval
+			}
+		}
+		reqCancel()
+		timer.Reset(wait)
+	}
 }
 
 func (r *Registry) postJSON(ctx context.Context, path string, reqObj, respObj any) error {
@@ -609,7 +776,10 @@ func Descriptor() *plugin.Descriptor {
 					opts = append(opts, WithAuthToken(tok))
 				}
 				ttl := int64(cfg.Int("lease_ttl", 15))
-				ka := cfg.Duration("keepalive_interval", 5*time.Second)
+				ka, err := cfg.Duration("keepalive_interval", 5*time.Second)
+				if err != nil {
+					return nil, err
+				}
 				opts = append(opts, WithLeaseTTL(ttl, ka))
 			}
 			return New(opts...)
@@ -661,7 +831,7 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (f flexInt64) Int64() int64  { return int64(f) }
+func (f flexInt64) Int64() int64   { return int64(f) }
 func (f flexInt64) String() string { return strconv.FormatInt(int64(f), 10) }
 
 type responseHeader struct {
@@ -669,8 +839,9 @@ type responseHeader struct {
 }
 
 type etcdKV struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key         string    `json:"key"`
+	Value       string    `json:"value"`
+	ModRevision flexInt64 `json:"mod_revision"`
 }
 
 type rangeResp struct {
@@ -683,6 +854,21 @@ type leaseGrantResp struct {
 	TTL flexInt64 `json:"TTL"`
 }
 
+// leaseKeepAliveResp is the grpc-gateway stream frame for /v3/lease/keepalive.
+// protojson omits zero values, so an absent TTL means the lease has expired.
+type leaseKeepAliveResp struct {
+	Result *struct {
+		ID  flexInt64 `json:"ID"`
+		TTL flexInt64 `json:"TTL"`
+	} `json:"result"`
+	Error *gatewayError `json:"error"`
+}
+
+type gatewayError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
 type watchEvent struct {
 	Type string `json:"type"`
 	KV   etcdKV `json:"kv"`
@@ -690,9 +876,14 @@ type watchEvent struct {
 
 type watchResp struct {
 	Result struct {
-		Header responseHeader `json:"header"`
-		Events []watchEvent   `json:"events"`
+		Header          responseHeader `json:"header"`
+		Created         bool           `json:"created"`
+		Canceled        bool           `json:"canceled"`
+		CompactRevision flexInt64      `json:"compact_revision"`
+		CancelReason    string         `json:"cancel_reason"`
+		Events          []watchEvent   `json:"events"`
 	} `json:"result"`
+	Error *gatewayError `json:"error"`
 }
 
 func sortedEndpointsFromMap(m map[string]naming.Endpoint) []naming.Endpoint {

@@ -50,7 +50,10 @@ func (f *Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) e
 		return errors.New(errors.CodeInvalidArgument, "wholebody cannot write nil packet").
 			WithDomain(errors.DomainProtocol)
 	}
-	if maxBytes > 0 && len(pkt.Payload) > maxBytes {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxSendMsgSize
+	}
+	if len(pkt.Payload) > maxBytes {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"HTTP outgoing body size %d exceeds max allowed %d", len(pkt.Payload), maxBytes).
 			WithDomain(errors.DomainProtocol)
@@ -63,7 +66,8 @@ func (f *Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) e
 				WithDomain(errors.DomainProtocol)
 		}
 		if n <= 0 {
-			return io.ErrShortWrite
+			return errors.Wrap(errors.CodeUnavailable, "failed writing HTTP body", io.ErrShortWrite).
+				WithDomain(errors.DomainProtocol)
 		}
 		b = b[n:]
 	}

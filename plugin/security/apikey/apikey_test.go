@@ -16,12 +16,12 @@ type testStream struct {
 	meta message.Metadata
 }
 
-func (s *testStream) Context() context.Context            { return s.ctx }
-func (s *testStream) Meta() message.Metadata              { return s.meta }
-func (s *testStream) Session() message.SessionView        { return nil }
-func (s *testStream) Send(*message.Envelope) error        { return nil }
-func (s *testStream) Recv() (*message.Envelope, error)    { return nil, nil }
-func (s *testStream) CloseSend() error                    { return nil }
+func (s *testStream) Context() context.Context         { return s.ctx }
+func (s *testStream) Meta() message.Metadata           { return s.meta }
+func (s *testStream) Session() message.SessionView     { return nil }
+func (s *testStream) Send(*message.Envelope) error     { return nil }
+func (s *testStream) Recv() (*message.Envelope, error) { return nil, nil }
+func (s *testStream) CloseSend() error                 { return nil }
 
 func TestAPIKeyAuthenticateInterceptorAndRotation(t *testing.T) {
 	t.Parallel()
@@ -55,7 +55,8 @@ func TestAPIKeyAuthenticateInterceptorAndRotation(t *testing.T) {
 		t.Fatalf("expected Unauthenticated on wrong key, got %v", err)
 	}
 
-	// Valid Bearer key + x-delegated-by preserves agent + delegation chain
+	// Valid Bearer key + client x-delegated-by: header is ignored by default
+	// (it is unauthenticated, spoofable input).
 	resp, err := unaryH(t.Context(), &message.Envelope{
 		Meta: message.Metadata{
 			"authorization":  []string{"Bearer secret-agent-key"},
@@ -66,8 +67,8 @@ func TestAPIKeyAuthenticateInterceptorAndRotation(t *testing.T) {
 		t.Fatalf("authenticated call failed: %v", err)
 	}
 	id := resp.Body.(*security.Identity)
-	if id.Subject != "planner-agent" || id.Type != security.PrincipalAgent || id.DelegatedBy != "alice@example.com" {
-		t.Fatalf("unexpected authenticated identity: %+v", id)
+	if id.Subject != "planner-agent" || id.Type != security.PrincipalAgent || id.DelegatedBy != "" {
+		t.Fatalf("unexpected authenticated identity (delegation must be ignored by default): %+v", id)
 	}
 
 	// Stream auth via x-api-key injects Identity onto s.Context()

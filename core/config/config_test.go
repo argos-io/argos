@@ -57,7 +57,7 @@ func TestConfigPrecedenceZeroFileRedactionAndReload(t *testing.T) {
 		t.Fatalf("expected default :8080, got %v (%v)", v, ok)
 	}
 
-	// File < Env < Flag < Override precedence.
+	// File < Flag < Override precedence.
 	if err := s.LoadBytes(fakeYAMLParser{data: map[string]any{
 		"server": map[string]any{"listen": ":8081"},
 		"telemetry": map[string]any{
@@ -69,11 +69,6 @@ func TestConfigPrecedenceZeroFileRedactionAndReload(t *testing.T) {
 	}}, []byte("unused"), "argos.yaml"); err != nil {
 		t.Fatalf("LoadBytes failed: %v", err)
 	}
-
-	s.LoadEnv("ARGOS", []string{
-		"ARGOS_SERVER_LISTEN=:8082",
-		"ARGOS_TELEMETRY_LOG_LEVEL=error",
-	})
 
 	cfgPath, err := s.LoadFlags([]string{
 		"--config", "argos.yaml",
@@ -87,7 +82,7 @@ func TestConfigPrecedenceZeroFileRedactionAndReload(t *testing.T) {
 		t.Fatalf("expected --config=argos.yaml, got %q", cfgPath)
 	}
 
-	// Flag beats Env and File.
+	// Flag beats File.
 	if v, _ := s.Get("server.listen"); v != ":8083" {
 		t.Fatalf("expected flag :8083, got %v", v)
 	}
@@ -120,8 +115,8 @@ func TestConfigPrecedenceZeroFileRedactionAndReload(t *testing.T) {
 	}
 
 	// Sub decoder & Duration decoding.
-	if dur := s.Sub("governance").Duration("timeout", time.Second); dur != 5*time.Second {
-		t.Fatalf("expected 5s duration, got %v", dur)
+	if dur, err := s.Sub("governance").Duration("timeout", time.Second); err != nil || dur != 5*time.Second {
+		t.Fatalf("expected 5s duration, got %v err=%v", dur, err)
 	}
 
 	// JSON Schema export is valid JSON.
@@ -178,8 +173,9 @@ func TestConfigMapDecoderBracketPathsAndDynamicNestedReload(t *testing.T) {
 		"window": "2s",
 		"nested": map[string]any{"mode": "strict"},
 	})
-	if dec.Int("qps", 0) != 250 || dec.Duration("window", 0) != 2*time.Second || dec.Sub("nested").String("mode", "") != "strict" {
-		t.Fatalf("unexpected MapDecoder values")
+	win, err := dec.Duration("window", 0)
+	if err != nil || dec.Int("qps", 0) != 250 || win != 2*time.Second || dec.Sub("nested").String("mode", "") != "strict" {
+		t.Fatalf("unexpected MapDecoder values: win=%v err=%v", win, err)
 	}
 
 	s := config.NewStore()
@@ -209,7 +205,7 @@ func TestConfigMapDecoderBracketPathsAndDynamicNestedReload(t *testing.T) {
 	}
 
 	// Unregistered paths remain static and rejected on Reload.
-	err := s.Reload(t.Context(), func(draft *config.Store) error {
+	err = s.Reload(t.Context(), func(draft *config.Store) error {
 		draft.SetOverride("unknown.section.key", "bad")
 		return nil
 	}, nil)
@@ -217,4 +213,3 @@ func TestConfigMapDecoderBracketPathsAndDynamicNestedReload(t *testing.T) {
 		t.Fatalf("expected CodeFailedPrecondition on unregistered path, got %v", err)
 	}
 }
-

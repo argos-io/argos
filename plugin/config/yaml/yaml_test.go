@@ -63,17 +63,16 @@ filters:
 	store.SetDefault("telemetry.log_level", "info")
 	store.SetDefault("cli.port", 9000)
 
-	// Precedence: Defaults (:8080) < YAML (:8181) < Env < CLI --set < Code Override
+	// Precedence: Defaults (:8080) < YAML (:8181) < CLI --set < Code Override
 	if err := store.LoadFile(yamlconfig.Parser{}, yamlPath); err != nil {
 		t.Fatalf("LoadFile failed: %v", err)
 	}
-	store.LoadEnv("ARGOS", []string{"ARGOS_SERVER_LISTEN=:8282", "ARGOS_CLI_PORT=9100"})
 	if _, err := store.LoadFlags([]string{"--set", "cli.port=9200"}); err != nil {
 		t.Fatalf("LoadFlags failed: %v", err)
 	}
 
-	if v, src, ok := store.LookupSource("server.listen"); !ok || v != ":8282" || src != config.SourceEnv {
-		t.Fatalf("expected Env override for server.listen, got v=%v src=%v ok=%v", v, src, ok)
+	if v, src, ok := store.LookupSource("server.listen"); !ok || v != ":8181" || src != config.SourceFile {
+		t.Fatalf("expected File override for server.listen, got v=%v src=%v ok=%v", v, src, ok)
 	}
 	if _, src, ok := store.LookupSource("cli.port"); !ok || store.Sub("").Int("cli.port", 0) != 9200 || src != config.SourceFlag {
 		t.Fatalf("expected Flag override for cli.port, got int=%d src=%v ok=%v", store.Sub("").Int("cli.port", 0), src, ok)

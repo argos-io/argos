@@ -44,6 +44,7 @@ type Action struct {
 	Service    string
 	Method     string
 	SideEffect string
+	Idempotent bool
 }
 
 // Authenticator extracts and verifies caller Identity from incoming metadata.

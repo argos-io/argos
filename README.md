@@ -11,7 +11,7 @@
 - **一次编写，全协议同端口交付**：业务逻辑只需注册一次，无需为微服务客户端、浏览器/H1、第三方 gRPC、Webhooks 或 AI Agent 重复搭建网关与多套拦截器。
 - **人与 AI Agent 双一等公民**：同一份契约自动生成**零反射**服务端/客户端 Go 代码与 **MCP Tool Schema / Annotations**；结构化错误携带机器可读 `Code`、`Retryable` 与 `Remediation` 自愈提示；`argos` CLI 全子命令支持 `--json` 输出。
 - **极简零依赖内核，零框架强绑定**：核心 `core/`、`plugin/` 根模块与 `testing/argostest/` **100% 仅依赖 Go 标准库**；原生基于 `net/http` 组装 gRPC 与 Connect RPC（零引入 `grpc-go`/`connect-go`）；重依赖按能力域嵌套子 `go.mod` 按需引入。
-- **开箱生产级治理与零配置启动**：不写任何配置文件即可直接通过 Go Options / `ARGOS_*` 环境变量 / `--set` 运行（可选仅支持 YAML）；内置 Recovery、Timeout、幂等保护 Retry/Hedging、熔断、限流、mTLS/APIKey/JWT(JWKS)/RBAC、PII 自动脱敏、`errmap` 领域错误翻译与独立 Admin 自省端口。
+- **开箱生产级治理与零配置启动**：不写任何配置文件、不依赖任何进程环境变量即可直接通过 Go Options / `--set` 运行（可选仅支持 YAML）；内置 Recovery、Timeout、幂等保护 Retry/Hedging、滑动窗口熔断、LRU/TTL 限流、mTLS/APIKey/JWT(JWKS)/RBAC、PII 自动脱敏、`errmap` 领域错误翻译与可鉴权独立 Admin 自省端口。
 
 ---
 
@@ -91,7 +91,7 @@ go run ./cmd/argos doctor --json
 | **应用与插件开发者** | [docs/developer-guide.md](docs/developer-guide.md) | 心智模型、单端口组装、DDD + `errmap`、Filter/PacketFilter、零配置、插件扩展与避坑清单 |
 | **接口与模块速查** | [docs/api-reference.md](docs/api-reference.md) | `core/`（L0–L5）、`plugin/`（根模块与嵌套扩展）与 `testing/argostest` 完整导出符号速查 |
 | **AI Coding / 运维 Agent** | [AGENTS.md](AGENTS.md) · [docs/agent-context.md](docs/agent-context.md) | 硬性架构红线、最小上下文加载路由表、5 套 SOP Playbook 与 CLI `--json` 契约 |
-| **深度设计文档** | [docs/architecture.md](docs/architecture.md) · [docs/adr/README.md](docs/adr/README.md) | 总体分层图、协议组装、插件 DAG、配置系统、治理安全与 ADR-0001 ~ ADR-0008 |
+| **深度设计文档** | [docs/architecture.md](docs/architecture.md) · [docs/adr/README.md](docs/adr/README.md) | 总体分层图、协议组装、插件 DAG、配置系统、治理安全与 ADR-0001 ~ ADR-0010 |
 
 ---
 
@@ -118,7 +118,7 @@ flowchart TB
     end
 
     subgraph App["app.App 运行时容器 (零全局单例)"]
-        CFG["Config Store (零配置优先 / YAML / Env / --set)"]
+        CFG["Config Store (零配置优先 / YAML / --set)"]
         DAG["Plugin DAG 管理器 (拓扑启动 / 逆序停机)"]
         ADM["Admin & Introspection (/healthz /readyz /introspect/*)"]
 
@@ -161,7 +161,7 @@ flowchart TB
 2. **原生组装 gRPC 与 Connect RPC**：基于 Go 1.27 `net/http`（HTTP/1.1 + HTTP/2 + `h2c` + 全双工流 + Trailers）原生组装；所有运行时与插件模块**严禁引入** `google.golang.org/grpc` 与 `connectrpc.com/connect`（仅 `test/interop/` 引入做官方四向黑盒互通测试）。
 3. **纯编译期静态插件 + 零运行时全局单例**：包级仅保留无状态 `plugin.Descriptor`；运行时组件全部归属独立 `*app.App` 容器，支持拓扑启停、逆序优雅排空与同进程任意并发隔离（`t.Parallel()`）。
 4. **轻量标准库内核 + 按能力域分仓**：`core/`、`plugin/` 根模块、`testing/argostest/` **0 第三方依赖**；重依赖组件（Protobuf/`protojson`、YAML、OTel、WS、NATS、Kafka、JWT）通过嵌套子 `go.mod` 隔离，统一由 `go.work` 编排。
-5. **零配置文件一等公民**：任何服务均无需配置文件即可运行；优先级固定为 `默认值 < 可选 YAML (--config) < ENV (ARGOS_*) < CLI (--set/flags) < Go Override`。
+5. **零配置文件一等公民与零环境变量依赖**：任何服务均无需配置文件或环境变量即可运行；优先级固定为 `默认值 < 可选 YAML (--config) < CLI (--set/flags) < Go Override`。
 
 ### 6 组参考协议栈（验证全覆盖边界）
 

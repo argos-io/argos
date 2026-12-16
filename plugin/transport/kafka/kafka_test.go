@@ -220,6 +220,7 @@ func TestKafkaCloudEventsAsyncRequestReply(t *testing.T) {
 		kafkatransport.WithBrokers(brokers...),
 		kafkatransport.WithTopic(reqTopic),
 		kafkatransport.WithGroup("kafka-rpc-workers"),
+		kafkatransport.WithAllowedReplyPrefixes(replyTopic),
 	)
 	if err != nil {
 		t.Fatalf("NewServerTransport failed: %v", err)

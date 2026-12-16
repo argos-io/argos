@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/argos-io/argos/core/client"
 	"github.com/argos-io/argos/core/config"
@@ -38,6 +39,7 @@ import (
 
 const (
 	ExitOK            = 0
+	ExitInternal      = 1 // CLI could not render its own result (e.g. JSON encoding failure)
 	ExitUsageOrConfig = 2
 	ExitValidation    = 3
 	ExitCallError     = 4
@@ -63,22 +65,22 @@ type Diag struct {
 	Remediation string `json:"remediation,omitempty"`
 }
 
-// Options allows tests to inject environment variables or working directory.
+// Options allows tests to inject a working directory.
 type Options struct {
-	Environ []string
 	WorkDir string
 }
 
 // Run executes the CLI command with args (excluding argv[0]) and returns a deterministic exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Options) int {
-	if len(opts.Environ) == 0 {
-		opts.Environ = os.Environ()
-	}
 	if opts.WorkDir == "" {
 		opts.WorkDir, _ = os.Getwd()
 	}
 
-	jsonOut, cleaned := extractBoolFlag(args, "--json")
+	jsonOut, cleaned, jsonErr := extractJSONFlag(args)
+	if jsonErr != nil {
+		// The caller asked for --json (with a bad value); answer machine-readably.
+		return emit(stdout, stderr, true, "help", ExitUsageOrConfig, nil, []Diag{*jsonErr})
+	}
 	if len(cleaned) == 0 {
 		return emit(stdout, stderr, jsonOut, "help", ExitUsageOrConfig, nil, []Diag{{
 			Severity:    "error",
@@ -112,8 +114,15 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Opti
 		}
 		switch rest[0] {
 		case "schema":
+			if _, d := parseStrictFlags(rest[1:], flagSpec{}); d != nil {
+				return emit(stdout, stderr, jsonOut, "config schema", ExitUsageOrConfig, nil, []Diag{*d})
+			}
 			return runConfigSchema(stdout, stderr, jsonOut)
 		case "explain":
+			// --set is repeatable; validate here, then let config.Store parse all occurrences.
+			if _, d := parseStrictFlags(rest[1:], flagSpec{values: []string{"config", "set"}}); d != nil {
+				return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{*d})
+			}
 			return runConfigExplain(rest[1:], stdout, stderr, jsonOut, opts)
 		default:
 			return emit(stdout, stderr, jsonOut, "config "+rest[0], ExitUsageOrConfig, nil, []Diag{{
@@ -134,10 +143,33 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Opti
 }
 
 func runInit(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	flags := parseFlags(args)
+	pf, d := parseStrictFlags(args, flagSpec{values: []string{"dir", "name", "module", "layout"}})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	flags := pf.values
 	dir := firstNonEmpty(flags["dir"], opts.WorkDir)
 	name := firstNonEmpty(flags["name"], "argos-service")
+	if v, set := flags["name"]; set && v == "" {
+		name = ""
+	}
+	if !validInitName(name) {
+		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+			Severity:    "error",
+			Code:        "INVALID_NAME",
+			Message:     fmt.Sprintf("invalid service name %q", name),
+			Remediation: "Use 1-64 characters: a leading letter followed by letters, digits, '-', '_' or single '.' separators (no path separators, '..' or Go keywords).",
+		}})
+	}
 	mod := firstNonEmpty(flags["module"], "example.com/"+name)
+	if !validModulePath(mod) {
+		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+			Severity:    "error",
+			Code:        "INVALID_MODULE",
+			Message:     fmt.Sprintf("invalid module path %q", mod),
+			Remediation: "Pass --module as a Go module path such as example.com/team/service.",
+		}})
+	}
 	layout := strings.ToLower(firstNonEmpty(flags["layout"], "flat"))
 	if layout != "flat" && layout != "ddd" {
 		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
@@ -173,7 +205,7 @@ service EchoService {
 	var files map[string]string
 	if layout == "ddd" {
 		files = map[string]string{
-			filepath.Join(dir, "go.mod"):                                   goMod,
+			filepath.Join(dir, "go.mod"):                                 goMod,
 			filepath.Join(dir, "api", "proto", pkg, "v1", name+".proto"): protoSrc,
 			filepath.Join(dir, "internal", "domain", pkg, "entity.go"): fmt.Sprintf(`// Package %s holds pure domain models, repository ports, and sentinel errors
 // with zero framework, transport, or persistence dependencies.
@@ -341,9 +373,9 @@ func main() {
 }
 `
 		files = map[string]string{
-			filepath.Join(dir, "go.mod"):                goMod,
+			filepath.Join(dir, "go.mod"):               goMod,
 			filepath.Join(dir, "proto", name+".proto"): protoSrc,
-			filepath.Join(dir, "main.go"):               mainGo,
+			filepath.Join(dir, "main.go"):              mainGo,
 		}
 	}
 
@@ -371,9 +403,16 @@ func main() {
 }
 
 func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	checkOnly, cleaned := extractBoolFlag(args, "--check")
-	externalTypes, cleaned := extractBoolFlag(cleaned, "--external-types")
-	flags := parseFlags(cleaned)
+	pf, d := parseStrictFlags(args, flagSpec{
+		values: []string{"input", "out", "base", "pkg", "version"},
+		bools:  []string{"check", "external-types"},
+	})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	checkOnly := pf.bools["check"]
+	externalTypes := pf.bools["external-types"]
+	flags := pf.values
 	input := flags["input"]
 	if input == "" {
 		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{{
@@ -455,7 +494,11 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 }
 
 func runValidate(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	flags := parseFlags(args)
+	pf, d := parseStrictFlags(args, flagSpec{values: []string{"input"}})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "validate", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	flags := pf.values
 	input := flags["input"]
 	if input == "" {
 		return emit(stdout, stderr, jsonOut, "validate", ExitUsageOrConfig, nil, []Diag{{
@@ -486,23 +529,62 @@ func runValidate(args []string, stdout, stderr io.Writer, jsonOut bool, opts Opt
 }
 
 func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	flags := parseFlags(args)
-	if urlStr := flags["url"]; urlStr != "" {
+	pf, d := parseStrictFlags(args, flagSpec{values: []string{"url", "addr", "input", "timeout"}})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	flags := pf.values
+	timeout, d := parseTimeoutFlag(flags["timeout"])
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	urlStr := flags["url"]
+	if urlStr == "" && flags["addr"] != "" {
+		urlStr = flags["addr"]
+		if !strings.Contains(urlStr, "://") {
+			urlStr = "http://" + urlStr
+		}
+		urlStr = strings.TrimRight(urlStr, "/") + "/introspect/manifest"
+	}
+	if urlStr != "" {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 		if err != nil {
 			return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{{
 				Severity: "error", Code: "INVALID_URL", Message: err.Error(),
 			}})
 		}
-		resp, err := http.DefaultClient.Do(req)
+		httpClient := &http.Client{Timeout: timeout}
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
 				Severity: "error", Code: "FETCH_ERROR", Message: err.Error(),
 			}})
 		}
 		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxInspectBodyBytes+1))
+		if err != nil {
+			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
+				Severity: "error", Code: "FETCH_ERROR", Message: err.Error(),
+			}})
+		}
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, map[string]any{
+				"status": resp.StatusCode,
+			}, []Diag{{
+				Severity:    "error",
+				Code:        "HTTP_STATUS",
+				Message:     fmt.Sprintf("introspection endpoint returned HTTP %d", resp.StatusCode),
+				Remediation: "Verify the admin address/URL and that the caller is authorized.",
+			}})
+		}
+		if len(raw) > maxInspectBodyBytes {
+			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
+				Severity: "error", Code: "RESPONSE_TOO_LARGE",
+				Message: fmt.Sprintf("introspection response exceeds %d bytes", maxInspectBodyBytes),
+			}})
+		}
 		var remote any
-		if err := json.NewDecoder(resp.Body).Decode(&remote); err != nil {
+		if err := json.Unmarshal(raw, &remote); err != nil {
 			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
 				Severity: "error", Code: "DECODE_ERROR", Message: err.Error(),
 			}})
@@ -537,7 +619,15 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 }
 
 func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool) int {
-	flags := parseFlags(args)
+	pf, d := parseStrictFlags(args, flagSpec{values: []string{"protocol", "addr", "service", "method", "data", "timeout"}})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	flags := pf.values
+	timeout, d := parseTimeoutFlag(flags["timeout"])
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{*d})
+	}
 	protoName := firstNonEmpty(flags["protocol"], "httpjson")
 	addr := flags["addr"]
 	svc := flags["service"]
@@ -584,7 +674,9 @@ func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonO
 		client.WithProtocol(proto),
 		client.WithSelector(&naming.Selector{}),
 	)
-	respEnv, err := cli.InvokeDynamic(ctx, svc, meth, bodyObj)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	respEnv, err := cli.InvokeDynamic(callCtx, svc, meth, bodyObj)
 	if err != nil {
 		ae := errors.From(err)
 		return emit(stdout, stderr, jsonOut, "call", ExitCallError, nil, []Diag{{
@@ -615,9 +707,8 @@ func runConfigSchema(stdout, stderr io.Writer, jsonOut bool) int {
 	return emit(stdout, stderr, jsonOut, "config schema", ExitOK, parsed, nil)
 }
 
-func runConfigExplain(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
+func runConfigExplain(args []string, stdout, stderr io.Writer, jsonOut bool, _ Options) int {
 	s := defaultRuntimeSchemaStore()
-	s.LoadEnv("ARGOS", opts.Environ)
 	if _, err := s.LoadFlags(args); err != nil {
 		return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{{
 			Severity: "error", Code: "INVALID_FLAG", Message: err.Error(),
@@ -630,7 +721,11 @@ func runConfigExplain(args []string, stdout, stderr io.Writer, jsonOut bool, opt
 }
 
 func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	flags := parseFlags(args)
+	pf, d := parseStrictFlags(args, flagSpec{values: []string{"root"}})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "doctor", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	flags := pf.values
 	root := firstNonEmpty(flags["root"], opts.WorkDir)
 	if !filepath.IsAbs(root) {
 		root = filepath.Join(opts.WorkDir, root)
@@ -845,14 +940,35 @@ func emit(stdout, stderr io.Writer, jsonOut bool, command string, exitCode int, 
 			Data:          data,
 			Diagnostics:   diags,
 		}
-		b, _ := json.MarshalIndent(env, "", "  ")
+		b, err := json.MarshalIndent(env, "", "  ")
+		if err != nil {
+			// Data was not JSON-encodable: still emit a valid envelope (without
+			// data) so machine consumers never see truncated/empty output.
+			env.Data = nil
+			env.ExitCode = ExitInternal
+			env.OK = false
+			env.Diagnostics = append(append([]Diag(nil), diags...), outputEncodingDiag(err))
+			b, err = json.MarshalIndent(env, "", "  ")
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "[error] OUTPUT_ENCODING_ERROR: %v\n", err)
+				return ExitInternal
+			}
+			_, _ = fmt.Fprintln(stdout, string(b))
+			return ExitInternal
+		}
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return exitCode
 	}
 
 	if data != nil {
-		b, _ := json.MarshalIndent(data, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(b))
+		b, err := json.MarshalIndent(data, "", "  ")
+		if err != nil {
+			d := outputEncodingDiag(err)
+			diags = append(append([]Diag(nil), diags...), d)
+			exitCode = ExitInternal
+		} else {
+			_, _ = fmt.Fprintln(stdout, string(b))
+		}
 	}
 	for _, d := range diags {
 		_, _ = fmt.Fprintf(stderr, "[%s] %s: %s\n", d.Severity, d.Code, d.Message)
@@ -860,37 +976,173 @@ func emit(stdout, stderr io.Writer, jsonOut bool, command string, exitCode int, 
 	return exitCode
 }
 
-func extractBoolFlag(args []string, flag string) (bool, []string) {
-	var out []string
-	var found bool
-	for _, a := range args {
-		if a == flag {
-			found = true
-			continue
-		}
-		out = append(out, a)
+func outputEncodingDiag(err error) Diag {
+	return Diag{
+		Severity:    "error",
+		Code:        "OUTPUT_ENCODING_ERROR",
+		Message:     fmt.Sprintf("failed to encode command output as JSON: %v", err),
+		Remediation: "Report this as a bug; the result contained a value that cannot be represented in JSON.",
 	}
-	return found, out
 }
 
-func parseFlags(args []string) map[string]string {
-	m := make(map[string]string)
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "--") {
-			continue
-		}
-		trimmed := strings.TrimPrefix(a, "--")
-		if k, v, ok := strings.Cut(trimmed, "="); ok {
-			m[k] = v
-		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
-			m[trimmed] = args[i+1]
-			i++
-		} else {
-			m[trimmed] = "true"
+// maxInspectBodyBytes bounds `inspect --url` response bodies.
+const maxInspectBodyBytes = 16 << 20
+
+// defaultRemoteTimeout bounds network calls made by `call` and `inspect --url`.
+const defaultRemoteTimeout = 30 * time.Second
+
+func parseTimeoutFlag(raw string) (time.Duration, *Diag) {
+	if raw == "" {
+		return defaultRemoteTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, &Diag{
+			Severity:    "error",
+			Code:        "INVALID_FLAG_VALUE",
+			Message:     fmt.Sprintf("invalid --timeout %q", raw),
+			Remediation: "Pass a positive Go duration, e.g. --timeout=30s or --timeout=2m.",
 		}
 	}
-	return m
+	return d, nil
+}
+
+// extractJSONFlag removes the global --json / --json=<bool> flag from args.
+func extractJSONFlag(args []string) (bool, []string, *Diag) {
+	out := make([]string, 0, len(args))
+	jsonOut := false
+	for _, a := range args {
+		switch {
+		case a == "--json":
+			jsonOut = true
+		case strings.HasPrefix(a, "--json="):
+			v, err := strconv.ParseBool(strings.TrimPrefix(a, "--json="))
+			if err != nil {
+				return false, nil, &Diag{
+					Severity:    "error",
+					Code:        "INVALID_FLAG_VALUE",
+					Message:     fmt.Sprintf("invalid boolean value for --json: %q", strings.TrimPrefix(a, "--json=")),
+					Remediation: "Use --json, --json=true or --json=false.",
+				}
+			}
+			jsonOut = v
+		default:
+			out = append(out, a)
+		}
+	}
+	return jsonOut, out, nil
+}
+
+// flagSpec declares the flags a subcommand accepts.
+type flagSpec struct {
+	values []string // flags that require a value: --name value | --name=value
+	bools  []string // boolean flags: --name | --name=true|false
+}
+
+type parsedFlags struct {
+	values map[string]string
+	bools  map[string]bool
+}
+
+// parseStrictFlags parses GNU-style long flags, rejecting unknown flags,
+// positional arguments and missing values with a usage diagnostic.
+func parseStrictFlags(args []string, spec flagSpec) (parsedFlags, *Diag) {
+	pf := parsedFlags{values: map[string]string{}, bools: map[string]bool{}}
+	isValue := make(map[string]bool, len(spec.values))
+	for _, v := range spec.values {
+		isValue[v] = true
+	}
+	isBool := make(map[string]bool, len(spec.bools))
+	for _, b := range spec.bools {
+		isBool[b] = true
+	}
+	known := func() string {
+		all := make([]string, 0, len(spec.values)+len(spec.bools)+1)
+		for _, v := range spec.values {
+			all = append(all, "--"+v)
+		}
+		for _, b := range spec.bools {
+			all = append(all, "--"+b)
+		}
+		all = append(all, "--json")
+		sort.Strings(all)
+		return "Supported flags: " + strings.Join(all, ", ") + "."
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "--") || a == "--" {
+			code, msg := "UNEXPECTED_ARGUMENT", fmt.Sprintf("unexpected argument %q", a)
+			if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
+				code, msg = "UNKNOWN_FLAG", fmt.Sprintf("unknown flag %q (use --long-form flags)", a)
+			}
+			return pf, &Diag{Severity: "error", Code: code, Message: msg, Remediation: known()}
+		}
+		name, val, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		switch {
+		case isBool[name]:
+			if !hasEq {
+				pf.bools[name] = true
+				continue
+			}
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return pf, &Diag{
+					Severity: "error", Code: "INVALID_FLAG_VALUE",
+					Message:     fmt.Sprintf("invalid boolean value for --%s: %q", name, val),
+					Remediation: fmt.Sprintf("Use --%s, --%s=true or --%s=false.", name, name, name),
+				}
+			}
+			pf.bools[name] = b
+		case isValue[name]:
+			if !hasEq {
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+					return pf, &Diag{
+						Severity: "error", Code: "MISSING_FLAG_VALUE",
+						Message:     fmt.Sprintf("flag --%s requires a value", name),
+						Remediation: fmt.Sprintf("Pass --%s <value> or --%s=<value>.", name, name),
+					}
+				}
+				i++
+				val = args[i]
+			}
+			pf.values[name] = val
+		default:
+			return pf, &Diag{
+				Severity: "error", Code: "UNKNOWN_FLAG",
+				Message:     fmt.Sprintf("unknown flag %q", "--"+name),
+				Remediation: known(),
+			}
+		}
+	}
+	return pf, nil
+}
+
+var initNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*$`)
+
+// validInitName guards `init --name`, which is used verbatim in file paths and
+// (normalized) as Go and proto package names.
+func validInitName(name string) bool {
+	if len(name) == 0 || len(name) > 64 || !initNameRe.MatchString(name) {
+		return false
+	}
+	pkg := strings.ReplaceAll(strings.ReplaceAll(name, "-", "_"), ".", "_")
+	return !token.IsKeyword(pkg)
+}
+
+var modulePathRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9._~-]+)*$`)
+
+// validModulePath rejects module paths that would corrupt go.mod (whitespace,
+// newlines, quotes) or escape via relative segments.
+func validModulePath(mod string) bool {
+	if len(mod) == 0 || len(mod) > 256 || !modulePathRe.MatchString(mod) {
+		return false
+	}
+	for _, seg := range strings.Split(mod, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -1141,4 +1393,3 @@ func isForbiddenDomainImport(imp string) bool {
 	}
 	return false
 }
-

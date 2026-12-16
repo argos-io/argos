@@ -30,4 +30,4 @@
 | **[contract-and-agent-dx.md](contract-and-agent-dx.md)** | Canonical IR、零反射 `ParamBinder`/`Validator`、MCP 暴露默认规则与 `argos` CLI 规范 |
 | **[governance-observability-security.md](governance-observability-security.md)** | 命名与负载均衡、Client/Server 拦截器推荐顺序、OTel 全信号、`/introspect/*` 自省与 mTLS/JWT/RBAC/Redact 安全 |
 | **[testing-and-acceptance.md](testing-and-acceptance.md)** | `testing/argostest` 测试基础设施、四向官方黑盒互通（`test/interop/`）与 M0–M4 验收矩阵 |
-| **[adr/README.md](adr/README.md)** | 架构决策记录（ADR-0001 ~ ADR-0008）总览 |
+| **[adr/README.md](adr/README.md)** | 架构决策记录（ADR-0001 ~ ADR-0010）总览 |

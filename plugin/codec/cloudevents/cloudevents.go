@@ -5,12 +5,12 @@ package cloudevents
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
@@ -47,7 +47,6 @@ type Event struct {
 type Protocol struct {
 	source string
 	reg    *codec.Registry
-	seq    atomic.Uint64
 }
 
 // NewProtocol creates a CloudEvents Protocol emitting events from source.
@@ -71,10 +70,10 @@ func (p *Protocol) Match(head transport.StreamHead) bool {
 		strings.Contains(strings.ToLower(head.Headers.Get("content-type")), "cloudevents")
 }
 
-func (p *Protocol) NewFramer() transport.Framer            { return nil } // Native PacketStream
-func (p *Protocol) Codec() codec.EnvelopeCodec             { return &ceCodec{proto: p} }
-func (p *Protocol) CodecRegistry() *codec.Registry         { return p.reg }
-func (p *Protocol) Handshaker() protocol.Handshaker        { return nil }
+func (p *Protocol) NewFramer() transport.Framer             { return nil } // Native PacketStream
+func (p *Protocol) Codec() codec.EnvelopeCodec              { return &ceCodec{proto: p} }
+func (p *Protocol) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return nil }
 
 type ceCodec struct {
@@ -83,7 +82,35 @@ type ceCodec struct {
 
 func (c *ceCodec) Name() string { return "cloudevents" }
 
+// registry returns reg, falling back to the protocol registry and finally a
+// JSON-only registry so a nil registry never panics.
+func (c *ceCodec) registry(reg *codec.Registry) *codec.Registry {
+	if reg == nil && c.proto != nil {
+		reg = c.proto.reg
+	}
+	if reg == nil {
+		reg = codec.NewRegistry()
+	}
+	if reg.DefaultSerializer == nil {
+		cp := *reg
+		cp.DefaultSerializer = jsoncodec.Serializer{}
+		reg = &cp
+	}
+	return reg
+}
+
+func (c *ceCodec) source() string {
+	if c.proto == nil || c.proto.source == "" {
+		return "urn:argos:service"
+	}
+	return c.proto.source
+}
+
 func (c *ceCodec) DecodeRequest(_ context.Context, _ transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+	if pkt == nil {
+		return nil, nil, errors.New(errors.CodeInvalidArgument, "nil CloudEvent packet").WithDomain(errors.DomainProtocol)
+	}
+	reg = c.registry(reg)
 	var ev Event
 	if len(pkt.Payload) > 0 {
 		if err := json.Unmarshal(pkt.Payload, &ev); err != nil {
@@ -186,10 +213,10 @@ func (c *ceCodec) EncodeResponse(ctx context.Context, env *message.Envelope, res
 }
 
 func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
-	ser := reg.DefaultSerializer
-	if ser == nil {
-		ser = jsoncodec.Serializer{}
+	if env == nil {
+		env = &message.Envelope{}
 	}
+	ser := c.registry(reg).DefaultSerializer
 	var data json.RawMessage
 	if env != nil && env.Body != nil {
 		b, err := ser.Marshal(env.Body)
@@ -203,18 +230,21 @@ func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *
 	if evType == "/" && spec != nil && spec.Operation != nil {
 		evType = spec.Operation.FullMethod()
 	}
-	id := ""
-	if env != nil {
-		id = env.Meta.Get(HeaderID)
-	}
+	id := env.Meta.Get(HeaderID)
 	if id == "" {
-		id = fmt.Sprintf("ce-%d", c.proto.seq.Add(1))
+		// Unguessable, collision-resistant id (CloudEvents requires
+		// source+id to be unique; a per-process counter repeats across
+		// restarts and instances).
+		var err error
+		if id, err = newEventID(); err != nil {
+			return nil, err
+		}
 	}
 
 	ev := Event{
 		SpecVersion:     "1.0",
 		ID:              id,
-		Source:          c.proto.source,
+		Source:          c.source(),
 		Type:            evType,
 		DataContentType: ser.ContentType(),
 		TraceParent:     envMetaOrEmpty(env).Get(message.MetaTraceParent),
@@ -255,15 +285,21 @@ func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *
 }
 
 func (c *ceCodec) DecodeResponse(_ context.Context, _ transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
+	reg = c.registry(reg)
 	env, _, err := c.DecodeRequest(context.Background(), nil, pkt, nil, reg)
 	if err != nil {
 		return nil, err
 	}
 	if env.Service == "argos.error" {
 		if m, ok := env.Body.(map[string]any); ok {
-			code, _ := errors.ParseCode(fmt.Sprint(m["code"]))
-			return nil, errors.New(code, fmt.Sprint(m["message"])).
-				WithRemediation(fmt.Sprint(m["remediation"]))
+			code, ok := errors.ParseCode(fmt.Sprint(m["code"]))
+			if !ok || code == errors.CodeOK {
+				code = errors.CodeUnknown
+			}
+			msg, _ := m["message"].(string)
+			rem, _ := m["remediation"].(string)
+			retryable, _ := m["retryable"].(bool)
+			return nil, errors.New(code, msg).WithRemediation(rem).WithRetryable(retryable)
 		}
 	}
 	if spec != nil && spec.NewResponse != nil && len(env.Raw) > 0 {
@@ -282,27 +318,47 @@ type RequestReplyClient struct {
 	pubStream  transport.PacketStream
 	replyTopic string
 	corr       *protocol.Correlator[string]
-	seq        atomic.Uint64
 	writeMu    sync.Mutex
+	cancel     context.CancelFunc
 	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 // NewRequestReplyClient starts consuming replyStream to resolve asynchronous requests sent on pubStream.
+// The reply reader runs until ctx is done or Close is called; replyStream.ReadPacket must honor its ctx.
 func NewRequestReplyClient(ctx context.Context, proto *Protocol, pubStream, replyStream transport.PacketStream, replyTopic string) *RequestReplyClient {
+	if proto == nil {
+		proto = NewProtocol("", nil)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx, cancel := context.WithCancel(ctx)
 	r := &RequestReplyClient{
 		proto:      proto,
 		pubStream:  pubStream,
 		replyTopic: replyTopic,
 		corr:       protocol.NewCorrelator[string](),
+		cancel:     cancel,
 		done:       make(chan struct{}),
+	}
+	if replyStream == nil {
+		r.corr.Close(errors.New(errors.CodeFailedPrecondition, "cloudevents request-reply client has no reply stream").
+			WithDomain(errors.DomainProtocol))
+		close(r.done)
+		return r
 	}
 	go func() {
 		defer close(r.done)
 		for {
-			pkt, err := replyStream.ReadPacket(ctx)
+			pkt, err := replyStream.ReadPacket(rctx)
 			if err != nil {
-				r.corr.Close(err)
+				r.corr.Close(errors.Wrap(errors.CodeUnavailable, "cloudevents reply stream ended", err).
+					WithDomain(errors.DomainProtocol))
 				return
+			}
+			if pkt == nil {
+				continue
 			}
 			var ev Event
 			_ = json.Unmarshal(pkt.Payload, &ev)
@@ -320,7 +376,19 @@ func NewRequestReplyClient(ctx context.Context, proto *Protocol, pubStream, repl
 
 // Call publishes a CloudEvent request carrying ce-replyto and ce-correlationid and awaits the reply.
 func (r *RequestReplyClient) Call(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec) (*message.Envelope, error) {
-	cid := fmt.Sprintf("mq-corr-%d", r.seq.Add(1))
+	if env == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "nil request envelope").WithDomain(errors.DomainProtocol)
+	}
+	if r.pubStream == nil {
+		return nil, errors.New(errors.CodeFailedPrecondition, "cloudevents request-reply client has no publish stream").
+			WithDomain(errors.DomainProtocol)
+	}
+	// Random correlation ids so replies cannot be predicted/spoofed by other
+	// publishers on the shared reply topic.
+	cid, err := newEventID()
+	if err != nil {
+		return nil, err
+	}
 	pending, err := r.corr.Register(cid)
 	if err != nil {
 		return nil, err
@@ -352,8 +420,36 @@ func (r *RequestReplyClient) Call(ctx context.Context, env *message.Envelope, sp
 	return r.proto.Codec().DecodeResponse(ctx, nil, respPkt, spec, r.proto.CodecRegistry())
 }
 
+// Close stops the reply reader goroutine, fails pending calls with
+// UNAVAILABLE and waits for the reader to exit. It is idempotent.
 func (r *RequestReplyClient) Close() {
-	r.corr.Close(io.EOF)
+	r.closeOnce.Do(func() {
+		r.corr.Close(errors.New(errors.CodeUnavailable, "cloudevents request-reply client closed").
+			WithDomain(errors.DomainProtocol))
+		r.cancel()
+	})
+	<-r.done
+}
+
+// newEventID returns a random RFC 4122 version-4 UUID string.
+func newEventID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", errors.Wrap(errors.CodeInternal, "failed to generate CloudEvent id", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	var out [36]byte
+	hex.Encode(out[0:8], b[0:4])
+	out[8] = '-'
+	hex.Encode(out[9:13], b[4:6])
+	out[13] = '-'
+	hex.Encode(out[14:18], b[6:8])
+	out[18] = '-'
+	hex.Encode(out[19:23], b[8:10])
+	out[23] = '-'
+	hex.Encode(out[24:], b[10:16])
+	return string(out[:]), nil
 }
 
 func splitEventType(t string) (string, string) {

@@ -72,6 +72,7 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 		return false
 	}
 
+	skipLF := false
 	for {
 		n, err := r.Read(one[:])
 		if n > 0 {
@@ -82,7 +83,16 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 					WithDomain(errors.DomainProtocol)
 			}
 			b := one[0]
-			if b == '\n' {
+			if skipLF {
+				skipLF = false
+				if b == '\n' {
+					// Second half of a CRLF terminator already processed.
+					continue
+				}
+			}
+			if b == '\n' || b == '\r' {
+				// SSE terminates lines on CRLF, lone CR or lone LF.
+				skipLF = b == '\r'
 				done := processLine(string(line))
 				line = line[:0]
 				if done {
@@ -113,7 +123,10 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 		return errors.New(errors.CodeInvalidArgument, "sse cannot write nil packet").
 			WithDomain(errors.DomainProtocol)
 	}
-	if maxBytes > 0 && len(pkt.Payload) > maxBytes {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxSendMsgSize
+	}
+	if len(pkt.Payload) > maxBytes {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"sse outgoing payload %d exceeds max size %d", len(pkt.Payload), maxBytes).
 			WithDomain(errors.DomainProtocol)
@@ -122,19 +135,20 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 	var buf bytes.Buffer
 	if ev := pkt.Attrs["sse.event"]; ev != "" {
 		buf.WriteString("event: ")
-		buf.WriteString(strings.ReplaceAll(ev, "\n", " "))
+		buf.WriteString(sanitizeField(ev))
 		buf.WriteByte('\n')
 	}
 	if id := pkt.Attrs["sse.id"]; id != "" {
 		buf.WriteString("id: ")
-		buf.WriteString(strings.ReplaceAll(id, "\n", " "))
+		buf.WriteString(sanitizeField(id))
 		buf.WriteByte('\n')
 	}
 
-	lines := strings.Split(string(pkt.Payload), "\n")
-	for _, ln := range lines {
+	// SSE terminates lines on CRLF, lone CR or LF; split on all three so a
+	// payload can never inject extra fields or prematurely end the event.
+	for _, ln := range splitLines(string(pkt.Payload)) {
 		buf.WriteString("data: ")
-		buf.WriteString(strings.TrimSuffix(ln, "\r"))
+		buf.WriteString(ln)
 		buf.WriteByte('\n')
 	}
 	buf.WriteByte('\n')
@@ -152,9 +166,23 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 				WithDomain(errors.DomainProtocol)
 		}
 		if n <= 0 {
-			return io.ErrShortWrite
+			return errors.Wrap(errors.CodeUnavailable, "sse write failed", io.ErrShortWrite).
+				WithDomain(errors.DomainProtocol)
 		}
 		out = out[n:]
 	}
 	return nil
+}
+
+// fieldSanitizer replaces SSE line terminators so a single-line field (event,
+// id) cannot inject additional fields or events.
+var fieldSanitizer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func sanitizeField(v string) string { return fieldSanitizer.Replace(v) }
+
+// splitLines splits s on CRLF, CR or LF line terminators.
+func splitLines(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.Split(s, "\n")
 }

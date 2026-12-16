@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -432,11 +433,17 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 		return nil, err
 	}
 	defer ps.Close()
+	// Framed ByteStreams block in the transport reader without observing ctx;
+	// closing the per-attempt stream on cancellation unblocks Read/Write so
+	// client deadlines are honored even against a silent server.
+	stopCancelWatch := context.AfterFunc(ctx, func() { _ = ps.Close() })
+	defer stopCancelWatch()
 
 	var session message.SessionView
 	if hs := c.protocol.Handshaker(); hs != nil {
 		session, err = hs.ClientHandshake(ctx, ps)
 		if err != nil {
+			err = ctxAwareErr(ctx, err)
 			c.selector.Report(naming.Feedback{
 				Endpoint:  ep,
 				Latency:   time.Since(start),
@@ -449,6 +456,7 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 
 	if reqPkt.Attrs["http.no_body"] != "true" {
 		if err := ps.WritePacket(ctx, reqPkt); err != nil {
+			err = ctxAwareErr(ctx, err)
 			c.selector.Report(naming.Feedback{
 				Endpoint:  ep,
 				Latency:   time.Since(start),
@@ -470,7 +478,7 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 	for {
 		respPkt, err := ps.ReadPacket(ctx)
 		if err != nil {
-			if err == io.EOF {
+			if err == io.EOF && ctx.Err() == nil {
 				if eofH, ok := c.protocol.Codec().(codec.StreamEOFHandler); ok {
 					respEnv, decErr := eofH.HandleEOF(ctx, ps, spec, reg)
 					c.selector.Report(naming.Feedback{
@@ -488,6 +496,7 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 					return respEnv, nil
 				}
 			}
+			err = ctxAwareErr(ctx, err)
 			c.selector.Report(naming.Feedback{
 				Endpoint:  ep,
 				Latency:   time.Since(start),
@@ -532,26 +541,125 @@ func (c *Client) DoStream(ctx context.Context, service, method string, meta mess
 	if fn == nil {
 		return errors.New(errors.CodeInvalidArgument, "DoStream requires non-nil handler")
 	}
-	return c.runStream(ctx, service, method, meta, fn, false, opts...)
+	return c.runStream(ctx, service, method, meta, fn, opts...)
 }
 
 // OpenStream opens a Filter-wrapped streaming pipeline.Stream through Logical Call and Per-Attempt FilterChains.
+//
+// The returned Stream also implements io.Closer. The Filter chain (timeouts,
+// metrics, breakers, …) stays active for the whole stream lifetime and the
+// underlying PacketStream is released when the caller invokes Close (or
+// CloseStream), when ctx is cancelled, or when Recv returns a terminal error
+// (including io.EOF). Callers should always Close the stream when done.
 func (c *Client) OpenStream(ctx context.Context, service, method string, meta message.Metadata, opts ...CallOption) (pipeline.Stream, error) {
 	if c == nil || c.transport == nil || c.protocol == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "client requires non-nil transport and protocol")
 	}
-	var captured pipeline.Stream
-	err := c.runStream(ctx, service, method, meta, func(_ context.Context, s pipeline.Stream) error {
-		captured = s
-		return nil
-	}, true, opts...)
-	if err != nil {
-		return nil, err
+	ready := make(chan *openedStream, 1)
+	finished := make(chan struct{})
+	var (
+		delivered atomic.Pointer[openedStream]
+		runErr    error
+	)
+	go func() {
+		defer close(finished)
+		runErr = c.runStream(ctx, service, method, meta, func(sctx context.Context, s pipeline.Stream) error {
+			if prev := delivered.Load(); prev != nil {
+				// A retrying Filter re-entered after the stream was handed out:
+				// never re-deliver, surface the original terminal state.
+				return detachedErr(prev.terminalErr())
+			}
+			st := &openedStream{Stream: s, release: make(chan struct{}), finished: finished}
+			delivered.Store(st)
+			ready <- st
+			select {
+			case <-st.release:
+			case <-sctx.Done():
+				st.terminate(errors.From(sctx.Err()))
+			}
+			return detachedErr(st.terminalErr())
+		}, opts...)
+	}()
+	select {
+	case st := <-ready:
+		return st, nil
+	case <-finished:
+		if st := delivered.Load(); st != nil {
+			return st, nil
+		}
+		if runErr == nil {
+			runErr = errors.New(errors.CodeInternal, "stream chain completed without opening a stream")
+		}
+		return nil, runErr
 	}
-	return captured, nil
 }
 
-func (c *Client) runStream(ctx context.Context, service, method string, meta message.Metadata, fn pipeline.StreamHandler, keepOpen bool, opts ...CallOption) error {
+// detachedErr marks a post-delivery terminal error non-retryable so retry
+// Filters never redial a stream that was already handed to the caller.
+func detachedErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.From(err).WithRetryable(false)
+}
+
+// CloseStream closes a Stream returned by OpenStream (or any io.Closer stream).
+// It is a no-op for streams that do not implement io.Closer.
+func CloseStream(s pipeline.Stream) error {
+	if cl, ok := s.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
+
+// openedStream is the caller-facing Stream returned by OpenStream. It keeps the
+// Filter chain goroutine parked until the stream terminates.
+type openedStream struct {
+	pipeline.Stream
+	release  chan struct{}
+	finished <-chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+func (o *openedStream) terminate(err error) {
+	o.once.Do(func() {
+		o.mu.Lock()
+		o.err = err
+		o.mu.Unlock()
+		close(o.release)
+	})
+}
+
+func (o *openedStream) terminalErr() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err
+}
+
+// Recv releases the stream lifecycle on any terminal error (io.EOF included).
+func (o *openedStream) Recv() (*message.Envelope, error) {
+	env, err := o.Stream.Recv()
+	if err != nil {
+		if err == io.EOF {
+			o.terminate(nil)
+		} else {
+			o.terminate(err)
+		}
+	}
+	return env, err
+}
+
+// Close ends the stream, waits for the Filter chain to unwind and the
+// underlying PacketStream to be closed. It is idempotent.
+func (o *openedStream) Close() error {
+	o.terminate(nil)
+	<-o.finished
+	return nil
+}
+
+func (c *Client) runStream(ctx context.Context, service, method string, meta message.Metadata, fn pipeline.StreamHandler, opts ...CallOption) error {
 	cc := &callConfig{}
 	for _, opt := range opts {
 		if opt != nil {
@@ -662,23 +770,13 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 		wrappedAttempt := c.attemptChain.WrapStream(attemptInfo, fn)
 		runErr := wrappedAttempt(attemptCtx, attemptStream)
 
-		if !keepOpen {
-			_ = ps.Close()
-			c.selector.Report(naming.Feedback{
-				Endpoint:  ep,
-				Latency:   time.Since(start),
-				Err:       runErr,
-				Retryable: errors.IsRetryable(runErr),
-			})
-		} else if runErr != nil {
-			_ = ps.Close()
-			c.selector.Report(naming.Feedback{
-				Endpoint:  ep,
-				Latency:   time.Since(start),
-				Err:       runErr,
-				Retryable: errors.IsRetryable(runErr),
-			})
-		}
+		_ = ps.Close()
+		c.selector.Report(naming.Feedback{
+			Endpoint:  ep,
+			Latency:   time.Since(start),
+			Err:       runErr,
+			Retryable: errors.IsRetryable(runErr),
+		})
 		return runErr
 	}
 
@@ -776,7 +874,8 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 	if err != nil {
 		return nil, err
 	}
-	return c.packetFilters.WrapPacketStream(ps, c.protocol.Name(), ep.Address, ""), nil
+	ps = c.packetFilters.WrapPacketStream(ps, c.protocol.Name(), ep.Address, "")
+	return transport.LimitRecv(ps, c.protocol.CodecRegistry().EffectiveMaxRecvSize()), nil
 }
 
 type lazyClientStream struct {
@@ -905,3 +1004,20 @@ func (s *lazyClientStream) Recv() (*message.Envelope, error) {
 	return env, nil
 }
 
+// ctxAwareErr normalizes attempt I/O failures into canonical *errors.Error:
+// a cancelled/expired ctx wins over the secondary I/O error it caused, and a
+// bare EOF (peer closed before responding) becomes retryable Unavailable.
+func ctxAwareErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return errors.From(ctxErr)
+	}
+	if stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) {
+		return errors.Wrap(errors.CodeUnavailable, "connection closed before response", err).
+			WithDomain(errors.DomainFramework).
+			WithRetryable(true)
+	}
+	return err
+}

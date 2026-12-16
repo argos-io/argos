@@ -214,7 +214,7 @@ type memBusStream struct {
 	trailers message.Metadata
 }
 
-func (s *memBusStream) Context() context.Context { return s.ctx }
+func (s *memBusStream) Context() context.Context   { return s.ctx }
 func (s *memBusStream) Head() transport.StreamHead { return s.head }
 func (s *memBusStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.head = head.Clone()

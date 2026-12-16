@@ -3,6 +3,7 @@
 package jwt
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"slices"
@@ -31,10 +33,17 @@ import (
 )
 
 const (
-	defaultHeaderName     = "authorization"
-	defaultJWKSTTL        = 5 * time.Minute
-	defaultRefreshBackoff = 100 * time.Millisecond
-	maxJWKSBodyBytes      = 4 << 20
+	defaultHeaderName = "authorization"
+	defaultJWKSTTL    = 5 * time.Minute
+	// defaultRefreshCooldown is the minimum spacing between JWKS fetches triggered by tokens
+	// carrying an unknown kid while the cached key set is still fresh. It bounds how often
+	// attacker-chosen kids can make the authenticator hit the identity provider.
+	defaultRefreshCooldown = 10 * time.Second
+	// defaultFailureBackoff / defaultFailureBackoffMax bound the exponential negative-cache
+	// delay applied after failed JWKS refreshes so an outage is not amplified by per-request fetches.
+	defaultFailureBackoff    = 1 * time.Second
+	defaultFailureBackoffMax = 1 * time.Minute
+	maxJWKSBodyBytes         = 4 << 20
 )
 
 var defaultAllowedAlgs = []string{
@@ -70,6 +79,7 @@ func WithHeaderName(name string) Option {
 }
 
 // WithStaticKey registers a verification key under kid (use "" for tokens without a kid header).
+// A []byte key is treated as an HMAC secret and requires an HS* algorithm in WithAllowedAlgs.
 func WithStaticKey(kid string, key any) Option {
 	return func(a *Authenticator) {
 		if key == nil {
@@ -115,11 +125,27 @@ func WithJWKSTTL(ttl time.Duration) Option {
 	}
 }
 
-// WithJWKSRefreshCooldown sets the minimum delay between forced refreshes on unknown kid misses.
+// WithJWKSRefreshCooldown sets the minimum delay between JWKS fetches forced by unknown kid
+// misses while the cached key set is still fresh (default 10s; config key jwks_refresh_cooldown).
 func WithJWKSRefreshCooldown(d time.Duration) Option {
 	return func(a *Authenticator) {
 		if d >= 0 {
 			a.refreshCooldown = d
+		}
+	}
+}
+
+// WithJWKSFailureBackoff configures the negative-cache delay applied after failed JWKS refreshes.
+// The delay starts at base and doubles per consecutive failure up to max (defaults 1s / 1m;
+// config keys jwks_failure_backoff / jwks_failure_backoff_max). While backing off, previously
+// cached keys keep being served (stale-if-error) and no request triggers a new fetch.
+func WithJWKSFailureBackoff(base, max time.Duration) Option {
+	return func(a *Authenticator) {
+		if base >= 0 {
+			a.failureBackoff = base
+		}
+		if max >= 0 {
+			a.failureBackoffMax = max
 		}
 	}
 }
@@ -155,10 +181,11 @@ func WithIssuer(issuer string) Option {
 }
 
 // WithAudience requires the "aud" claim to match at least one configured audience.
+// Repeated calls accumulate audiences; a token is accepted if it names ANY of them.
 func WithAudience(aud ...string) Option {
 	return func(a *Authenticator) {
 		for _, v := range aud {
-			if s := strings.TrimSpace(v); s != "" {
+			if s := strings.TrimSpace(v); s != "" && !slices.Contains(a.audiences, s) {
 				a.audiences = append(a.audiences, s)
 			}
 		}
@@ -192,23 +219,32 @@ func WithClock(now func() time.Time) Option {
 
 // Authenticator verifies incoming Bearer/header JWT tokens and projects verified claims into *security.Identity.
 type Authenticator struct {
-	mu              sync.RWMutex
-	refreshMu       sync.Mutex
-	headerName      string
-	staticKeys      map[string]any
-	jwksURL         string
-	jwksTTL         time.Duration
-	refreshCooldown time.Duration
+	mu        sync.RWMutex
+	refreshMu sync.Mutex
+
+	// Settings (applied by Options at construction and atomically replaced by Reload).
+	headerName        string
+	staticKeys        map[string]any
+	jwksURL           string
+	jwksTTL           time.Duration
+	refreshCooldown   time.Duration
+	failureBackoff    time.Duration
+	failureBackoffMax time.Duration
+	httpClient        *http.Client
+	allowedAlgs       []string
+	issuer            string
+	audiences         []string
+	leeway            time.Duration
+	rolePrefix        string
+	now               func() time.Time
+
+	// JWKS cache state.
+	jwksGen         uint64 // bumped whenever jwksURL changes so in-flight fetches for the old URL are discarded
 	jwksKeys        map[string]any
-	jwksFetchedAt   time.Time
-	lastForceAt     time.Time
-	httpClient      *http.Client
-	allowedAlgs     []string
-	issuer          string
-	audiences       []string
-	leeway          time.Duration
-	rolePrefix      string
-	now             func() time.Time
+	jwksFetchedAt   time.Time // last successful fetch
+	lastRefreshAt   time.Time // last completed fetch attempt (unknown-kid cooldown anchor)
+	refreshFailures int       // consecutive failed fetches
+	nextRefreshAt   time.Time // negative-cache deadline after a failed fetch (zero when healthy)
 }
 
 var (
@@ -222,70 +258,271 @@ var (
 // NewAuthenticator creates an isolated JWT Authenticator instance.
 func NewAuthenticator(opts ...Option) (*Authenticator, error) {
 	a := &Authenticator{
-		headerName:      defaultHeaderName,
-		staticKeys:      make(map[string]any),
-		jwksKeys:        make(map[string]any),
-		jwksTTL:         defaultJWKSTTL,
-		refreshCooldown: defaultRefreshBackoff,
-		httpClient:      &http.Client{Timeout: 5 * time.Second},
-		allowedAlgs:     slices.Clone(defaultAllowedAlgs),
-		rolePrefix:      "role:",
-		now:             time.Now,
+		headerName:        defaultHeaderName,
+		staticKeys:        make(map[string]any),
+		jwksKeys:          make(map[string]any),
+		jwksTTL:           defaultJWKSTTL,
+		refreshCooldown:   defaultRefreshCooldown,
+		failureBackoff:    defaultFailureBackoff,
+		failureBackoffMax: defaultFailureBackoffMax,
+		httpClient:        &http.Client{Timeout: 5 * time.Second},
+		allowedAlgs:       slices.Clone(defaultAllowedAlgs),
+		rolePrefix:        "role:",
+		now:               time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
 		}
 	}
+	if err := a.validateSettings(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// validateSettings enforces the configuration invariants shared by construction and Reload.
+func (a *Authenticator) validateSettings() error {
 	if len(a.allowedAlgs) == 0 {
-		return nil, errors.New(errors.CodeInvalidArgument, "jwt: allowed signing algorithms list cannot be empty").
+		return errors.New(errors.CodeInvalidArgument, "jwt: allowed signing algorithms list cannot be empty").
 			WithDomain(errors.DomainFramework)
 	}
 	if len(a.staticKeys) == 0 && a.jwksURL == "" {
-		return nil, errors.New(errors.CodeInvalidArgument, "jwt: at least one static key or jwks_url must be configured").
+		return errors.New(errors.CodeInvalidArgument, "jwt: at least one static key or jwks_url must be configured").
 			WithDomain(errors.DomainFramework)
 	}
-	return a, nil
+	hasHMACKey := false
+	for _, k := range a.staticKeys {
+		if _, ok := k.([]byte); ok {
+			hasHMACKey = true
+			break
+		}
+	}
+	if hasHMACKey && !slices.ContainsFunc(a.allowedAlgs, func(alg string) bool { return strings.HasPrefix(alg, "HS") }) {
+		return errors.New(errors.CodeInvalidArgument, "jwt: HMAC secret configured but no HS256/HS384/HS512 algorithm is allowed").
+			WithDomain(errors.DomainFramework).
+			WithRemediation("Add HS256 (or HS384/HS512) to allowed_algs, or remove hmac_secret / []byte static keys.")
+	}
+	return nil
+}
+
+// cloneSettingsLocked returns a detached Authenticator carrying a deep copy of a's settings.
+// Callers must hold a.mu.
+func (a *Authenticator) cloneSettingsLocked() *Authenticator {
+	return &Authenticator{
+		headerName:        a.headerName,
+		staticKeys:        maps.Clone(a.staticKeys),
+		jwksURL:           a.jwksURL,
+		jwksTTL:           a.jwksTTL,
+		refreshCooldown:   a.refreshCooldown,
+		failureBackoff:    a.failureBackoff,
+		failureBackoffMax: a.failureBackoffMax,
+		httpClient:        a.httpClient,
+		allowedAlgs:       slices.Clone(a.allowedAlgs),
+		issuer:            a.issuer,
+		audiences:         slices.Clone(a.audiences),
+		leeway:            a.leeway,
+		rolePrefix:        a.rolePrefix,
+		now:               a.now,
+	}
+}
+
+// applySettingsLocked copies every setting from src into a. Callers must hold a.mu for writing.
+func (a *Authenticator) applySettingsLocked(src *Authenticator) {
+	a.headerName = src.headerName
+	a.staticKeys = src.staticKeys
+	a.jwksURL = src.jwksURL
+	a.jwksTTL = src.jwksTTL
+	a.refreshCooldown = src.refreshCooldown
+	a.failureBackoff = src.failureBackoff
+	a.failureBackoffMax = src.failureBackoffMax
+	a.httpClient = src.httpClient
+	a.allowedAlgs = src.allowedAlgs
+	a.issuer = src.issuer
+	a.audiences = src.audiences
+	a.leeway = src.leeway
+	a.rolePrefix = src.rolePrefix
+	a.now = src.now
+}
+
+// rawConfig mirrors the security.jwt configuration keys.
+type rawConfig struct {
+	Header                string        `json:"header" yaml:"header"`
+	JWKSURL               string        `json:"jwks_url" yaml:"jwks_url"`
+	JWKSTTL               durationValue `json:"jwks_ttl" yaml:"jwks_ttl"`
+	JWKSRefreshCooldown   durationValue `json:"jwks_refresh_cooldown" yaml:"jwks_refresh_cooldown"`
+	JWKSFailureBackoff    durationValue `json:"jwks_failure_backoff" yaml:"jwks_failure_backoff"`
+	JWKSFailureBackoffMax durationValue `json:"jwks_failure_backoff_max" yaml:"jwks_failure_backoff_max"`
+	Issuer                string        `json:"issuer" yaml:"issuer"`
+	Audiences             stringList    `json:"audiences" yaml:"audiences"`
+	AllowedAlgs           stringList    `json:"allowed_algs" yaml:"allowed_algs"`
+	Leeway                durationValue `json:"leeway" yaml:"leeway"`
+	HMACSecret            string        `json:"hmac_secret" yaml:"hmac_secret"`
+}
+
+func decodeConfig(cfg config.Decoder) (rawConfig, error) {
+	var raw rawConfig
+	if err := cfg.Decode(&raw); err != nil {
+		return raw, errors.Wrap(errors.CodeInvalidArgument, "jwt: decode security.jwt config", err).
+			WithDomain(errors.DomainFramework)
+	}
+	return raw, nil
+}
+
+// options converts present (non-empty) configuration keys into Options; absent keys yield no Option.
+func (r rawConfig) options() ([]Option, error) {
+	var opts []Option
+	if r.Header != "" {
+		opts = append(opts, WithHeaderName(r.Header))
+	}
+	if r.JWKSURL != "" {
+		opts = append(opts, WithJWKSURL(r.JWKSURL))
+	}
+	if d, ok, err := r.JWKSTTL.parse("jwks_ttl"); err != nil {
+		return nil, err
+	} else if ok {
+		if d == 0 {
+			return nil, errors.New(errors.CodeInvalidArgument, "jwt: jwks_ttl must be positive").
+				WithDomain(errors.DomainFramework)
+		}
+		opts = append(opts, WithJWKSTTL(d))
+	}
+	if d, ok, err := r.JWKSRefreshCooldown.parse("jwks_refresh_cooldown"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, WithJWKSRefreshCooldown(d))
+	}
+	base, baseOK, err := r.JWKSFailureBackoff.parse("jwks_failure_backoff")
+	if err != nil {
+		return nil, err
+	}
+	maxD, maxOK, err := r.JWKSFailureBackoffMax.parse("jwks_failure_backoff_max")
+	if err != nil {
+		return nil, err
+	}
+	if baseOK || maxOK {
+		if !baseOK {
+			base = -1 // keep current
+		}
+		if !maxOK {
+			maxD = -1 // keep current
+		}
+		opts = append(opts, WithJWKSFailureBackoff(base, maxD))
+	}
+	if r.Issuer != "" {
+		opts = append(opts, WithIssuer(r.Issuer))
+	}
+	if len(r.Audiences) > 0 {
+		opts = append(opts, WithAudience(r.Audiences...))
+	}
+	if len(r.AllowedAlgs) > 0 {
+		opts = append(opts, WithAllowedAlgs(r.AllowedAlgs...))
+	}
+	if d, ok, err := r.Leeway.parse("leeway"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, WithLeeway(d))
+	}
+	if r.HMACSecret != "" {
+		opts = append(opts, WithStaticKey("", []byte(r.HMACSecret)))
+	}
+	return opts, nil
+}
+
+// durationValue accepts a Go duration string ("30s") or integer nanoseconds (time.Duration JSON form).
+type durationValue struct {
+	set bool
+	num bool
+	raw string
+	d   time.Duration
+}
+
+func (v *durationValue) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		v.raw = strings.TrimSpace(s)
+		v.set = v.raw != ""
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(b, &n); err != nil {
+		return errors.New(errors.CodeInvalidArgument, `jwt: duration must be a unit string such as "30s" (or 0 to disable)`).
+			WithDomain(errors.DomainFramework).
+			WithRemediation(`Use a Go duration string such as "30s" or "5m" (or 0 to disable).`)
+	}
+	if n != 0 {
+		return errors.Newf(errors.CodeInvalidArgument, `jwt: bare number duration %d has no unit`, n).
+			WithDomain(errors.DomainFramework).
+			WithRemediation(`Use a Go duration string such as "30s" or "5m" (or 0 to disable).`)
+	}
+	v.set, v.num, v.d = true, true, 0
+	return nil
+}
+
+func (v durationValue) parse(key string) (time.Duration, bool, error) {
+	if !v.set {
+		return 0, false, nil
+	}
+	d := v.d
+	if !v.num {
+		parsed, err := time.ParseDuration(v.raw)
+		if err != nil {
+			return 0, false, errors.Newf(errors.CodeInvalidArgument, "jwt: invalid duration for %s", key).
+				WithDomain(errors.DomainFramework).
+				WithRemediation(`Use a Go duration string such as "30s" or "5m".`)
+		}
+		d = parsed
+	}
+	if d < 0 {
+		return 0, false, errors.Newf(errors.CodeInvalidArgument, "jwt: %s must not be negative", key).
+			WithDomain(errors.DomainFramework)
+	}
+	return d, true, nil
+}
+
+// stringList accepts either a JSON/YAML list of strings or a single comma-separated string
+// (the natural shape of ARGOS_* environment variables and --set flags).
+type stringList []string
+
+func (l *stringList) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		var out []string
+		for part := range strings.SplitSeq(s, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		*l = out
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(b, &list); err != nil {
+		return errors.New(errors.CodeInvalidArgument, "jwt: expected a list of strings or a comma-separated string").
+			WithDomain(errors.DomainFramework)
+	}
+	*l = list
+	return nil
 }
 
 // NewFromConfig builds a JWT Authenticator from scoped configuration keys under security.jwt.
 func NewFromConfig(ctx context.Context, cfg config.Decoder, extra ...Option) (*Authenticator, error) {
 	var opts []Option
 	if cfg != nil {
-		var raw struct {
-			Header      string   `json:"header" yaml:"header"`
-			JWKSURL     string   `json:"jwks_url" yaml:"jwks_url"`
-			JWKSTTL     string   `json:"jwks_ttl" yaml:"jwks_ttl"`
-			Issuer      string   `json:"issuer" yaml:"issuer"`
-			Audiences   []string `json:"audiences" yaml:"audiences"`
-			AllowedAlgs []string `json:"allowed_algs" yaml:"allowed_algs"`
-			Leeway      string   `json:"leeway" yaml:"leeway"`
-			HMACSecret  string   `json:"hmac_secret" yaml:"hmac_secret"`
+		raw, err := decodeConfig(cfg)
+		if err != nil {
+			return nil, err
 		}
-		_ = cfg.Decode(&raw)
-		if raw.Header != "" {
-			opts = append(opts, WithHeaderName(raw.Header))
-		}
-		if raw.JWKSURL != "" {
-			opts = append(opts, WithJWKSURL(raw.JWKSURL))
-		}
-		if d, err := time.ParseDuration(raw.JWKSTTL); err == nil && d > 0 {
-			opts = append(opts, WithJWKSTTL(d))
-		}
-		if raw.Issuer != "" {
-			opts = append(opts, WithIssuer(raw.Issuer))
-		}
-		if len(raw.Audiences) > 0 {
-			opts = append(opts, WithAudience(raw.Audiences...))
-		}
-		if len(raw.AllowedAlgs) > 0 {
-			opts = append(opts, WithAllowedAlgs(raw.AllowedAlgs...))
-		}
-		if d, err := time.ParseDuration(raw.Leeway); err == nil && d >= 0 {
-			opts = append(opts, WithLeeway(d))
-		}
-		if raw.HMACSecret != "" {
-			opts = append(opts, WithStaticKey("", []byte(raw.HMACSecret)))
+		if opts, err = raw.options(); err != nil {
+			return nil, err
 		}
 	}
 	opts = append(opts, extra...)
@@ -299,32 +536,49 @@ func NewFromConfig(ctx context.Context, cfg config.Decoder, extra ...Option) (*A
 	return a, nil
 }
 
-// Reload updates runtime-reloadable verification settings without dropping existing caches unnecessarily.
+// Reload applies runtime-reloadable verification settings with the same parsing and validation
+// as NewFromConfig. Keys absent from cfg keep their current value; list keys (audiences,
+// allowed_algs) replace the current list. An invalid configuration is rejected without
+// changing any setting. When jwks_url changes, keys cached from the previous endpoint are
+// discarded (never served stale for the new issuer) and the new endpoint is fetched; a fetch
+// failure is returned but the new settings stay applied and keys are fetched lazily later.
 func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	if cfg == nil {
 		return nil
 	}
-	var raw struct {
-		Header  string `json:"header" yaml:"header"`
-		JWKSURL string `json:"jwks_url" yaml:"jwks_url"`
-		Issuer  string `json:"issuer" yaml:"issuer"`
+	raw, err := decodeConfig(cfg)
+	if err != nil {
+		return err
 	}
-	if err := cfg.Decode(&raw); err != nil {
-		return errors.Wrap(errors.CodeInvalidArgument, "jwt: decode reload config", err).
-			WithDomain(errors.DomainFramework)
+	opts, err := raw.options()
+	if err != nil {
+		return err
 	}
+
 	a.mu.Lock()
-	if h := strings.ToLower(strings.TrimSpace(raw.Header)); h != "" {
-		a.headerName = h
+	cand := a.cloneSettingsLocked()
+	if len(raw.Audiences) > 0 {
+		cand.audiences = nil
 	}
-	if raw.Issuer != "" {
-		a.issuer = strings.TrimSpace(raw.Issuer)
+	for _, opt := range opts {
+		opt(cand)
 	}
-	urlChanged := raw.JWKSURL != "" && raw.JWKSURL != a.jwksURL
-	if raw.JWKSURL != "" {
-		a.jwksURL = strings.TrimSpace(raw.JWKSURL)
+	if err := cand.validateSettings(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	urlChanged := cand.jwksURL != a.jwksURL
+	a.applySettingsLocked(cand)
+	if urlChanged {
+		a.jwksGen++
+		a.jwksKeys = make(map[string]any)
+		a.jwksFetchedAt = time.Time{}
+		a.lastRefreshAt = time.Time{}
+		a.refreshFailures = 0
+		a.nextRefreshAt = time.Time{}
 	}
 	a.mu.Unlock()
+
 	if urlChanged {
 		return a.RefreshJWKS(ctx)
 	}
@@ -336,22 +590,27 @@ func (a *Authenticator) Inspect() any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return map[string]any{
-		"header":           a.headerName,
-		"jwks_url":         a.jwksURL,
-		"jwks_ttl":         a.jwksTTL.String(),
-		"jwks_cached_kids": len(a.jwksKeys),
-		"static_kids":      len(a.staticKeys),
-		"allowed_algs":     slices.Clone(a.allowedAlgs),
-		"issuer":           a.issuer,
-		"audiences":        slices.Clone(a.audiences),
+		"header":                a.headerName,
+		"jwks_url":              a.jwksURL,
+		"jwks_ttl":              a.jwksTTL.String(),
+		"jwks_refresh_cooldown": a.refreshCooldown.String(),
+		"jwks_cached_kids":      len(a.jwksKeys),
+		"jwks_refresh_failures": a.refreshFailures,
+		"static_kids":           len(a.staticKeys),
+		"allowed_algs":          slices.Clone(a.allowedAlgs),
+		"issuer":                a.issuer,
+		"audiences":             slices.Clone(a.audiences),
 	}
 }
 
 // RefreshJWKS immediately fetches and replaces cached JWKS public keys from the configured endpoint.
+// On failure, previously cached keys are retained (stale-if-error) and the request-path refresh
+// enters exponential failure backoff; explicit RefreshJWKS calls are never suppressed by backoff.
 func (a *Authenticator) RefreshJWKS(ctx context.Context) error {
 	a.mu.RLock()
 	url := a.jwksURL
 	client := a.httpClient
+	gen := a.jwksGen
 	a.mu.RUnlock()
 	if url == "" {
 		return nil
@@ -360,47 +619,74 @@ func (a *Authenticator) RefreshJWKS(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	parsed, err := fetchJWKS(ctx, client, url)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if gen != a.jwksGen {
+		// The endpoint changed while fetching; never install keys from (or penalize) a stale URL.
+		return err
+	}
+	now := a.now()
+	// Any completed attempt (initial, explicit, or request-path) anchors the unknown-kid cooldown.
+	a.lastRefreshAt = now
+	if err != nil {
+		// A caller-side cancellation says nothing about endpoint health; don't back off for it.
+		if ctx.Err() == nil {
+			a.refreshFailures++
+			a.nextRefreshAt = now.Add(a.failureDelayLocked())
+		}
+		return err
+	}
+	a.jwksKeys = parsed
+	a.jwksFetchedAt = now
+	a.refreshFailures = 0
+	a.nextRefreshAt = time.Time{}
+	return nil
+}
+
+// failureDelayLocked returns base * 2^(failures-1), capped at max. Callers must hold a.mu.
+func (a *Authenticator) failureDelayLocked() time.Duration {
+	d := a.failureBackoff
+	limit := max(a.failureBackoffMax, d)
+	for i := 1; i < a.refreshFailures && d > 0 && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+func fetchJWKS(ctx context.Context, client *http.Client, url string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return errors.Wrap(errors.CodeInternal, "jwt: build JWKS request", err).
+		return nil, errors.Wrap(errors.CodeInternal, "jwt: build JWKS request", err).
 			WithDomain(errors.DomainFramework)
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "jwt: fetch JWKS endpoint", err).
+		return nil, errors.Wrap(errors.CodeUnavailable, "jwt: fetch JWKS endpoint", err).
 			WithDomain(errors.DomainProtocol).
 			WithRetryable(true)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errors.Newf(errors.CodeUnavailable, "jwt: JWKS endpoint returned HTTP %d", resp.StatusCode).
+		return nil, errors.Newf(errors.CodeUnavailable, "jwt: JWKS endpoint returned HTTP %d", resp.StatusCode).
 			WithDomain(errors.DomainProtocol).
 			WithRetryable(resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBodyBytes+1))
 	if err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "jwt: read JWKS response", err).
+		return nil, errors.Wrap(errors.CodeUnavailable, "jwt: read JWKS response", err).
 			WithDomain(errors.DomainProtocol).
 			WithRetryable(true)
 	}
 	if len(body) > maxJWKSBodyBytes {
-		return errors.Newf(errors.CodeResourceExhausted, "jwt: JWKS payload exceeds %d bytes", maxJWKSBodyBytes).
+		return nil, errors.Newf(errors.CodeResourceExhausted, "jwt: JWKS payload exceeds %d bytes", maxJWKSBodyBytes).
 			WithDomain(errors.DomainProtocol)
 	}
-
-	parsed, err := parseJWKS(body)
-	if err != nil {
-		return err
-	}
-
-	a.mu.Lock()
-	a.jwksKeys = parsed
-	a.jwksFetchedAt = a.now()
-	a.mu.Unlock()
-	return nil
+	return parseJWKS(body)
 }
 
 // Authenticate extracts, cryptographically verifies, and converts a JWT from meta into a security.Identity.
@@ -430,8 +716,10 @@ func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]stri
 	if issuer != "" {
 		parserOpts = append(parserOpts, jwtlib.WithIssuer(issuer))
 	}
-	for _, aud := range audiences {
-		parserOpts = append(parserOpts, jwtlib.WithAudience(aud))
+	if len(audiences) > 0 {
+		// A single WithAudience call with every configured audience: golang-jwt v5 overwrites the
+		// expected set on each call and (without WithAllAudiences) matches if ANY entry is present.
+		parserOpts = append(parserOpts, jwtlib.WithAudience(audiences...))
 	}
 	if leeway > 0 {
 		parserOpts = append(parserOpts, jwtlib.WithLeeway(leeway))
@@ -453,6 +741,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]stri
 	}, parserOpts...)
 	if err != nil || tok == nil || !tok.Valid {
 		// Propagate explicit unavailable JWKS errors as Unavailable rather than masking upstream outages.
+		// lookupVerificationKey only emits sanitized Unavailable errors (no endpoint/transport details).
 		if ae := errors.From(err); ae != nil && ae.Code == errors.CodeUnavailable {
 			return nil, ae
 		}
@@ -464,25 +753,40 @@ func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]stri
 	return claimsToIdentity(claims, rolePrefix)
 }
 
+func errUnknownKid(kid string) *errors.Error {
+	return errors.Newf(errors.CodeUnauthenticated, "unknown JWT signing key kid %q", kid).
+		WithDomain(errors.DomainFramework)
+}
+
+// errKeysUnavailable is the client-facing outage error: it never carries the JWKS URL or
+// transport error text.
+func errKeysUnavailable(retryAfter time.Duration) *errors.Error {
+	e := errors.New(errors.CodeUnavailable, "JWT signing keys are temporarily unavailable").
+		WithDomain(errors.DomainFramework).
+		WithRetryable(true).
+		WithRemediation("Retry later; the identity provider key set could not be fetched.")
+	if retryAfter > 0 {
+		e = e.WithRetryAfter(retryAfter)
+	}
+	return e
+}
+
+func (a *Authenticator) jwksFreshLocked(now time.Time) bool {
+	return !a.jwksFetchedAt.IsZero() && now.Sub(a.jwksFetchedAt) < a.jwksTTL
+}
+
 func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (any, error) {
-	// 1. Static keys checked first.
+	// 1. Static keys checked first, then a fresh JWKS cache hit (read-lock fast path).
 	a.mu.RLock()
-	if key, ok := a.staticKeys[kid]; ok {
+	if key, ok := findKey(a.staticKeys, kid); ok {
 		a.mu.RUnlock()
 		return key, nil
 	}
-	if kid == "" && len(a.staticKeys) == 1 {
-		for _, only := range a.staticKeys {
-			a.mu.RUnlock()
-			return only, nil
-		}
+	if a.jwksURL == "" {
+		a.mu.RUnlock()
+		return nil, errUnknownKid(kid)
 	}
-	jwksURL := a.jwksURL
-	ttl := a.jwksTTL
-	cooldown := a.refreshCooldown
-	fetchedAt := a.jwksFetchedAt
-	now := a.now()
-	if !fetchedAt.IsZero() && now.Sub(fetchedAt) < ttl {
+	if a.jwksFreshLocked(a.now()) {
 		if key, ok := findKey(a.jwksKeys, kid); ok {
 			a.mu.RUnlock()
 			return key, nil
@@ -490,38 +794,51 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 	}
 	a.mu.RUnlock()
 
-	if jwksURL == "" {
-		return nil, errors.Newf(errors.CodeUnauthenticated, "unknown JWT signing key kid %q", kid).
-			WithDomain(errors.DomainFramework)
-	}
-
-	// 2. Cache stale or unknown kid: coalesce single refresh guarded by cooldown.
+	// 2. Cache stale/empty or unknown kid: coalesce a single refresh, guarded by the unknown-kid
+	// cooldown (fresh cache) and the failure backoff (after a failed fetch).
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 
 	a.mu.RLock()
-	now = a.now()
-	fresh := !a.jwksFetchedAt.IsZero() && now.Sub(a.jwksFetchedAt) < a.jwksTTL
-	if fresh {
-		if key, ok := findKey(a.jwksKeys, kid); ok {
-			a.mu.RUnlock()
-			return key, nil
-		}
+	now := a.now()
+	fresh := a.jwksFreshLocked(now)
+	cached, found := findKey(a.jwksKeys, kid)
+	backoffLeft := time.Duration(0)
+	if !a.nextRefreshAt.IsZero() && now.Before(a.nextRefreshAt) {
+		backoffLeft = a.nextRefreshAt.Sub(now)
 	}
-	recentlyForced := !a.lastForceAt.IsZero() && now.Sub(a.lastForceAt) < cooldown
+	recentlyRefreshed := !a.lastRefreshAt.IsZero() && now.Sub(a.lastRefreshAt) < a.refreshCooldown
 	a.mu.RUnlock()
 
-	if fresh && recentlyForced {
-		return nil, errors.Newf(errors.CodeUnauthenticated, "unknown JWT signing key kid %q", kid).
-			WithDomain(errors.DomainFramework)
+	if fresh && found {
+		return cached, nil
+	}
+	if fresh && (recentlyRefreshed || backoffLeft > 0) {
+		// Within TTL the cached set is authoritative; don't let unknown kids hammer the endpoint.
+		return nil, errUnknownKid(kid)
+	}
+	if backoffLeft > 0 {
+		// Stale cache during failure backoff: serve the last good key if we have it.
+		if found {
+			return cached, nil
+		}
+		return nil, errKeysUnavailable(backoffLeft)
 	}
 
-	a.mu.Lock()
-	a.lastForceAt = a.now()
-	a.mu.Unlock()
-
 	if err := a.RefreshJWKS(ctx); err != nil {
-		return nil, err
+		if found {
+			return cached, nil // stale-if-error
+		}
+		if fresh {
+			return nil, errUnknownKid(kid)
+		}
+		a.mu.RLock()
+		retryAfter := time.Duration(0)
+		if !a.nextRefreshAt.IsZero() {
+			retryAfter = a.nextRefreshAt.Sub(a.now())
+		}
+		a.mu.RUnlock()
+		return nil, errKeysUnavailable(retryAfter)
 	}
 
 	a.mu.RLock()
@@ -529,8 +846,7 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 	if key, ok := findKey(a.jwksKeys, kid); ok {
 		return key, nil
 	}
-	return nil, errors.Newf(errors.CodeUnauthenticated, "unknown JWT signing key kid %q", kid).
-		WithDomain(errors.DomainFramework)
+	return nil, errUnknownKid(kid)
 }
 
 func findKey(keys map[string]any, kid string) (any, bool) {
@@ -628,6 +944,11 @@ func claimsToIdentity(claims jwtlib.MapClaims, rolePrefix string) (*security.Ide
 }
 
 func extractPrincipalType(claims jwtlib.MapClaims, delegatedBy string) security.PrincipalType {
+	// An RFC 8693 actor/delegation always means an agent acting on someone's behalf; a token
+	// must not be able to dodge agent-specific authorization (approval hooks) via its type claim.
+	if delegatedBy != "" {
+		return security.PrincipalAgent
+	}
 	for _, key := range []string{"principal_type", "type"} {
 		if raw, ok := claims[key].(string); ok {
 			switch security.PrincipalType(strings.ToLower(strings.TrimSpace(raw))) {
@@ -635,9 +956,6 @@ func extractPrincipalType(claims jwtlib.MapClaims, delegatedBy string) security.
 				return security.PrincipalType(strings.ToLower(strings.TrimSpace(raw)))
 			}
 		}
-	}
-	if delegatedBy != "" {
-		return security.PrincipalAgent
 	}
 	return security.PrincipalService
 }
@@ -747,10 +1065,6 @@ func stripBearer(raw string) string {
 
 // --- RFC 7517 JWKS decoder (zero external deps beyond Go stdlib) ---
 
-type jwkDocument struct {
-	Keys []jwkEntry `json:"keys"`
-}
-
 type jwkEntry struct {
 	Kty string `json:"kty"`
 	Kid string `json:"kid"`
@@ -764,26 +1078,35 @@ type jwkEntry struct {
 }
 
 func parseJWKS(data []byte) (map[string]any, error) {
-	var doc jwkDocument
+	// Decode entries individually so one key with unexpected field types is skipped like any other
+	// malformed key instead of invalidating the whole document.
+	var doc struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "jwt: decode JWKS JSON", err).
 			WithDomain(errors.DomainProtocol)
 	}
 	out := make(map[string]any, len(doc.Keys))
-	for _, entry := range doc.Keys {
+	for _, rawEntry := range doc.Keys {
+		var entry jwkEntry
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			continue
+		}
 		if entry.Use != "" && entry.Use != "sig" {
 			continue
 		}
+		// Unsupported kty/crv (e.g. "oct", X25519, future types) or malformed key material only
+		// disqualifies that entry; the remaining keys of a mixed JWKS stay usable.
 		pub, err := decodeJWK(entry)
-		if err != nil {
-			// Skip unsupported key types/curves in mixed JWKS sets cleanly rather than failing whole set
-			// unless none parse? Wait: return error only on malformed keys of supported types.
-			return nil, errors.Wrap(errors.CodeUnavailable, fmt.Sprintf("jwt: invalid JWK kid %q", entry.Kid), err).
-				WithDomain(errors.DomainProtocol)
+		if err != nil || pub == nil {
+			continue
 		}
-		if pub != nil {
-			out[entry.Kid] = pub
-		}
+		out[entry.Kid] = pub
+	}
+	if len(doc.Keys) > 0 && len(out) == 0 {
+		return nil, errors.Newf(errors.CodeUnavailable, "jwt: JWKS contains %d keys but none is a usable signing key", len(doc.Keys)).
+			WithDomain(errors.DomainProtocol)
 	}
 	return out, nil
 }

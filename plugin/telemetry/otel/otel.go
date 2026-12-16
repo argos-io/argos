@@ -35,6 +35,8 @@ type Options struct {
 	ServiceVersion string
 	SpanExporter   sdktrace.SpanExporter
 	SpanProcessor  sdktrace.SpanProcessor
+	Sampler        sdktrace.Sampler
+	SpanLimits     *sdktrace.SpanLimits
 	MetricReader   sdkmetric.Reader
 	Logger         *slog.Logger
 	Redactor       security.Redactor
@@ -56,7 +58,23 @@ var (
 	_ plugin.Stopper     = (*Provider)(nil)
 )
 
-// NewProvider constructs an isolated OTel Provider with zero global OTel state mutation.
+// defaultSpanLimits returns explicit OTel default SpanLimits without calling
+// sdktrace.NewSpanLimits() (which implicitly reads OTEL_SPAN_* environment variables).
+func defaultSpanLimits() sdktrace.SpanLimits {
+	return sdktrace.SpanLimits{
+		AttributeValueLengthLimit:   sdktrace.DefaultAttributeValueLengthLimit,
+		AttributeValueDepthLimit:    sdktrace.DefaultAttributeValueDepthLimit,
+		AttributeCountLimit:         sdktrace.DefaultAttributeCountLimit,
+		EventCountLimit:             sdktrace.DefaultEventCountLimit,
+		LinkCountLimit:              sdktrace.DefaultLinkCountLimit,
+		AttributePerEventCountLimit: sdktrace.DefaultAttributePerEventCountLimit,
+		AttributePerLinkCountLimit:  sdktrace.DefaultAttributePerLinkCountLimit,
+	}
+}
+
+// NewProvider constructs an isolated OTel Provider with zero global OTel state mutation
+// and zero implicit environment-variable reads (Sampler, SpanLimits, and BatchSpanProcessor
+// settings are always supplied explicitly).
 func NewProvider(opts Options) *Provider {
 	svcName := opts.ServiceName
 	if svcName == "" {
@@ -70,13 +88,30 @@ func NewProvider(opts Options) *Provider {
 	}
 	res := resource.NewSchemaless(resAttrs...)
 
+	sampler := opts.Sampler
+	if sampler == nil {
+		sampler = sdktrace.ParentBased(sdktrace.AlwaysSample())
+	}
+	limits := defaultSpanLimits()
+	if opts.SpanLimits != nil {
+		limits = *opts.SpanLimits
+	}
+
 	traceOpts := []sdktrace.TracerProviderOption{
 		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sampler),
+		sdktrace.WithRawSpanLimits(limits),
 	}
 	if opts.SpanProcessor != nil {
 		traceOpts = append(traceOpts, sdktrace.WithSpanProcessor(opts.SpanProcessor))
 	} else if opts.SpanExporter != nil {
-		traceOpts = append(traceOpts, sdktrace.WithBatcher(opts.SpanExporter))
+		traceOpts = append(traceOpts, sdktrace.WithBatcher(
+			opts.SpanExporter,
+			sdktrace.WithBatchTimeout(sdktrace.DefaultScheduleDelay*time.Millisecond),
+			sdktrace.WithExportTimeout(sdktrace.DefaultExportTimeout*time.Millisecond),
+			sdktrace.WithMaxExportBatchSize(sdktrace.DefaultMaxExportBatchSize),
+			sdktrace.WithMaxQueueSize(sdktrace.DefaultMaxQueueSize),
+		))
 	}
 	tp := sdktrace.NewTracerProvider(traceOpts...)
 
@@ -353,11 +388,67 @@ func (c metadataCarrier) Keys() []string {
 	return keys
 }
 
+// InterceptorOption tunes ServerInterceptor behavior.
+type InterceptorOption func(*interceptorConfig)
+
+type interceptorConfig struct {
+	logBodies bool
+}
+
+// WithRequestBodyLogging opts in to including the (redacted) request body in
+// the Debug-level "argos.server.request" log record. Bodies are never logged
+// by default because schema-declared SensitiveFields cannot cover every PII
+// shape a payload may carry.
+func WithRequestBodyLogging(enabled bool) InterceptorOption {
+	return func(c *interceptorConfig) { c.logBodies = enabled }
+}
+
+// sensitiveHeaderNames are always masked in request logs, independent of any
+// configured security.Redactor.
+var sensitiveHeaderNames = map[string]struct{}{
+	"authorization":       {},
+	"proxy-authorization": {},
+	"cookie":              {},
+	"set-cookie":          {},
+	"x-api-key":           {},
+}
+
+const headerMask = "***REDACTED***"
+
+func isSensitiveHeader(name string) bool {
+	n := strings.ToLower(name)
+	if _, ok := sensitiveHeaderNames[n]; ok {
+		return true
+	}
+	return strings.Contains(n, "token") || strings.Contains(n, "secret") || strings.Contains(n, "password")
+}
+
+// maskSensitiveHeaders returns a copy of meta with credential-bearing headers masked.
+func maskSensitiveHeaders(meta map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(meta))
+	for k, vals := range meta {
+		if isSensitiveHeader(k) {
+			out[k] = []string{headerMask}
+			continue
+		}
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
 // ServerInterceptor returns a bidirectional telemetry Interceptor extracting upstream
 // W3C TraceContext/Baggage, recording Server Spans & Metrics, and masking PII on logs.
-func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeline.Interceptor {
+// Per-request logs are emitted at Debug level with sensitive headers masked;
+// request bodies are only included with WithRequestBodyLogging(true).
+func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts ...InterceptorOption) pipeline.Interceptor {
 	if tp == nil {
 		tp = telemetry.NoopProvider(nil)
+	}
+	var cfg interceptorConfig
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
 	}
 	return pipeline.FuncInterceptor{
 		Unary: func(next pipeline.Handler) pipeline.Handler {
@@ -380,24 +471,28 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 				tp.Meter().UpDown("argos.server.inflight", 1, telemetry.Attr{Key: "rpc.service", Value: svc})
 				defer tp.Meter().UpDown("argos.server.inflight", -1, telemetry.Attr{Key: "rpc.service", Value: svc})
 
-				var loggedBody any
-				if req != nil && req.Body != nil {
-					loggedBody = req.Body
-					if redactor != nil {
-						loggedBody = redactor.Redact(sensitive, req.Body)
+				if lg := tp.Logger(); lg != nil && lg.Enabled(spanCtx, slog.LevelDebug) {
+					attrs := []any{
+						slog.String("service", svc),
+						slog.String("method", meth),
+						slog.String("protocol", protoName),
 					}
+					if len(meta) > 0 {
+						loggedMeta := maskSensitiveHeaders(meta)
+						if redactor != nil {
+							loggedMeta = redactor.RedactMeta(sensitive, loggedMeta)
+						}
+						attrs = append(attrs, slog.Any("meta", loggedMeta))
+					}
+					if cfg.logBodies && req != nil && req.Body != nil {
+						var loggedBody any = req.Body
+						if redactor != nil {
+							loggedBody = redactor.Redact(sensitive, req.Body)
+						}
+						attrs = append(attrs, slog.Any("body", loggedBody))
+					}
+					lg.DebugContext(spanCtx, "argos.server.request", attrs...)
 				}
-				var loggedMeta any = meta
-				if redactor != nil && len(meta) > 0 {
-					loggedMeta = redactor.RedactMeta(sensitive, meta)
-				}
-				tp.Logger().InfoContext(spanCtx, "argos.server.request",
-					slog.String("service", svc),
-					slog.String("method", meth),
-					slog.String("protocol", protoName),
-					slog.Any("meta", loggedMeta),
-					slog.Any("body", loggedBody),
-				)
 
 				resp, err := next(spanCtx, req)
 				elapsedMS := float64(time.Since(start).Nanoseconds()) / 1e6

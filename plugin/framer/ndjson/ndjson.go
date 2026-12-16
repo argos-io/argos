@@ -15,7 +15,13 @@ type Framer struct{}
 
 func (Framer) Name() string { return "ndjson" }
 
+// ReadPacket reads one line. maxBytes <= 0 selects
+// transport.DefaultMaxRecvMsgSize so a peer can never force an unbounded
+// allocation.
 func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxRecvMsgSize
+	}
 	var buf []byte
 	var one [1]byte
 
@@ -30,7 +36,7 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 				return &transport.Packet{Payload: buf}, nil
 			}
 			buf = append(buf, b)
-			if maxBytes > 0 && len(buf) > maxBytes {
+			if len(buf) > maxBytes {
 				return nil, errors.Newf(errors.CodeResourceExhausted,
 					"ndjson line exceeded max size %d", maxBytes).
 					WithDomain(errors.DomainProtocol)
@@ -50,11 +56,16 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	}
 }
 
+// WritePacket writes one line. maxBytes <= 0 selects
+// transport.DefaultMaxSendMsgSize.
 func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
 	if pkt == nil {
 		return errors.New(errors.CodeInvalidArgument, "cannot write nil packet").WithDomain(errors.DomainProtocol)
 	}
-	if maxBytes > 0 && len(pkt.Payload) > maxBytes {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxSendMsgSize
+	}
+	if len(pkt.Payload) > maxBytes {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"ndjson outgoing payload %d exceeds max size %d", len(pkt.Payload), maxBytes).
 			WithDomain(errors.DomainProtocol)

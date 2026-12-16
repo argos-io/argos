@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
@@ -74,6 +75,17 @@ func WithMaxRecvMsgSize(n int64) ServerOption {
 	}
 }
 
+// WithMaxSendMsgSize bounds maximum outbound WebSocket message bytes written by
+// server-side PacketStreams (defaults to transport.DefaultMaxSendMsgSize). With
+// header framing the limit applies to the encoded (JSON + base64) frame.
+func WithMaxSendMsgSize(n int64) ServerOption {
+	return func(s *ServerTransport) {
+		if n > 0 {
+			s.maxSend = n
+		}
+	}
+}
+
 // ServerTransport accepts HTTP/1.1 WebSocket upgrades and emits transport.PacketStreams.
 type ServerTransport struct {
 	ln             net.Listener
@@ -82,10 +94,14 @@ type ServerTransport struct {
 	subprotocols   []string
 	allowedOrigins []string
 	maxRecv        int64
+	maxSend        int64
 
 	mu      sync.Mutex
 	httpSrv *http.Server
 	closed  bool
+	// conns tracks hijacked WebSocket connections, which http.Server.Shutdown
+	// does not manage, so Close can terminate them explicitly.
+	conns map[*websocket.Conn]struct{}
 }
 
 var (
@@ -94,20 +110,28 @@ var (
 	_ plugin.ReadyChecker       = (*ServerTransport)(nil)
 )
 
-// Listen creates a WebSocket HTTP/1.1 ServerTransport immediately bound to addr.
-func Listen(addr string, opts ...ServerOption) (*ServerTransport, error) {
+// newServerTransport applies options to an unbound ServerTransport.
+func newServerTransport(addr string, opts ...ServerOption) *ServerTransport {
 	if addr == "" {
 		addr = "127.0.0.1:0"
 	}
 	st := &ServerTransport{
 		listenAddr: addr,
 		maxRecv:    int64(transport.DefaultMaxRecvMsgSize),
+		maxSend:    int64(transport.DefaultMaxSendMsgSize),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(st)
 		}
 	}
+	return st
+}
+
+// Listen creates a WebSocket HTTP/1.1 ServerTransport immediately bound to addr.
+func Listen(addr string, opts ...ServerOption) (*ServerTransport, error) {
+	st := newServerTransport(addr, opts...)
+	addr = st.listenAddr
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed to bind WebSocket listener", err)
@@ -192,6 +216,10 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 			return
 		}
 		conn.SetReadLimit(s.maxRecv)
+		if !s.trackConn(conn, &wg) {
+			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+			return
+		}
 
 		scheme := "ws"
 		if s.tlsCfg != nil || r.TLS != nil {
@@ -216,10 +244,10 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 			Attrs:   attrs,
 		}
 
-		ps := newWSPacketStream(ctx, conn, head, subproto == SubprotocolArgosPacket, s.maxRecv)
-		wg.Add(1)
+		ps := newWSPacketStream(ctx, conn, head, subproto == SubprotocolArgosPacket, s.maxSend)
 		go func() {
 			defer wg.Done()
+			defer s.untrackConn(conn)
 			defer ps.Close()
 			onPacketStream(ctx, ps)
 		}()
@@ -228,6 +256,9 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	srv := &http.Server{
 		Handler:   handler,
 		Protocols: &p,
+		// Bounds only the upgrade handshake; hijacked WebSocket connections
+		// are not subject to http.Server timeouts.
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -243,10 +274,35 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	defer stopWatcher()
 
 	err := srv.Serve(s.ln)
+	// Ensure no new streams register (wg.Add) once we start waiting, and that
+	// hijacked connections are terminated even when Serve failed on its own.
+	_ = s.Close(context.Background())
 	if err != nil && !stderrors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
 		return errors.Wrap(errors.CodeUnavailable, "WebSocket server error", err)
 	}
 	return nil
+}
+
+// trackConn registers a hijacked connection and its handler goroutine. It
+// returns false when the transport is already closing.
+func (s *ServerTransport) trackConn(conn *websocket.Conn, wg *sync.WaitGroup) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[*websocket.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+	wg.Add(1)
+	return true
+}
+
+func (s *ServerTransport) untrackConn(conn *websocket.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
 }
 
 func (s *ServerTransport) isOriginAllowed(r *http.Request) bool {
@@ -289,19 +345,55 @@ func (s *ServerTransport) hasMatchingSubprotocol(r *http.Request) bool {
 	return false
 }
 
+// Close stops accepting upgrades and terminates all active hijacked WebSocket
+// connections (http.Server.Shutdown does not track hijacked connections).
+// Active connections receive a 1001 Going Away close frame; if ctx expires
+// before the close handshakes complete they are closed forcibly.
 func (s *ServerTransport) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	srv := s.httpSrv
 	ln := s.ln
-	s.mu.Unlock()
-	if srv != nil {
-		return srv.Shutdown(ctx)
+	conns := make([]*websocket.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
 	}
-	if ln != nil {
-		return ln.Close()
+	s.mu.Unlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	} else if ln != nil {
+		err = ln.Close()
+	}
+	closeConns(ctx, conns)
+	if err != nil {
+		return errors.From(err)
 	}
 	return nil
+}
+
+func closeConns(ctx context.Context, conns []*websocket.Conn) {
+	if len(conns) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Go(func() {
+			_ = c.Close(websocket.StatusGoingAway, "server shutting down")
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}
 }
 
 // ClientOption configures a WebSocket ClientTransport.
@@ -321,6 +413,16 @@ func WithClientMaxRecvMsgSize(n int64) ClientOption {
 	}
 }
 
+// WithClientMaxSendMsgSize bounds maximum outbound WebSocket message bytes on
+// ClientTransport (defaults to transport.DefaultMaxSendMsgSize).
+func WithClientMaxSendMsgSize(n int64) ClientOption {
+	return func(c *ClientTransport) {
+		if n > 0 {
+			c.maxSend = n
+		}
+	}
+}
+
 // WithClientHTTPClient configures the HTTP client used by websocket.Dial.
 func WithClientHTTPClient(hc *http.Client) ClientOption {
 	return func(c *ClientTransport) { c.httpClient = hc }
@@ -330,6 +432,7 @@ func WithClientHTTPClient(hc *http.Client) ClientOption {
 type ClientTransport struct {
 	tlsCfg     *tls.Config
 	maxRecv    int64
+	maxSend    int64
 	httpClient *http.Client
 }
 
@@ -339,6 +442,7 @@ var _ transport.ClientTransport = (*ClientTransport)(nil)
 func NewClientTransport(opts ...ClientOption) *ClientTransport {
 	c := &ClientTransport{
 		maxRecv: int64(transport.DefaultMaxRecvMsgSize),
+		maxSend: int64(transport.DefaultMaxSendMsgSize),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -450,7 +554,7 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 	resHead.Attrs[AttrSubprotocol] = negotiated
 
 	headerFraming := negotiated == SubprotocolArgosPacket || resHead.Attrs[AttrHeaderFraming] == "true"
-	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxRecv), nil
+	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxSend), nil
 }
 
 func (c *ClientTransport) Close(context.Context) error { return nil }
@@ -471,31 +575,57 @@ func Descriptor() *plugin.Descriptor {
 				if m := cfg.Int("max_recv_msg_size", 0); m > 0 {
 					opts = append(opts, WithMaxRecvMsgSize(int64(m)))
 				}
-				var dec struct {
-					Subprotocols   []string `json:"subprotocols"`
-					AllowedOrigins []string `json:"allowed_origins"`
+				if m := cfg.Int("max_send_msg_size", 0); m > 0 {
+					opts = append(opts, WithMaxSendMsgSize(int64(m)))
 				}
-				if err := cfg.Decode(&dec); err == nil {
-					if len(dec.Subprotocols) > 0 {
-						opts = append(opts, WithSubprotocols(dec.Subprotocols...))
-					}
-					if len(dec.AllowedOrigins) > 0 {
-						opts = append(opts, WithAllowedOrigins(dec.AllowedOrigins...))
-					}
+				if subs := stringList(cfg, "subprotocols"); len(subs) > 0 {
+					opts = append(opts, WithSubprotocols(subs...))
+				}
+				if origins := stringList(cfg, "allowed_origins"); len(origins) > 0 {
+					opts = append(opts, WithAllowedOrigins(origins...))
 				}
 			}
-			return &ServerTransport{
-				listenAddr: addr,
-				maxRecv:    int64(transport.DefaultMaxRecvMsgSize),
-			}, nil
+			return newServerTransport(addr, opts...), nil
 		},
 	}
 }
 
+// stringList reads a list-valued config key accepting YAML/JSON sequences or
+// comma-separated strings (as supplied via ARGOS_* env vars or --set flags).
+func stringList(cfg config.Decoder, key string) []string {
+	v, ok := cfg.Get(key)
+	if !ok || v == nil {
+		return nil
+	}
+	var out []string
+	add := func(s string) {
+		for _, tok := range strings.Split(s, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	switch vv := v.(type) {
+	case string:
+		add(vv)
+	case []string:
+		for _, s := range vv {
+			add(s)
+		}
+	case []any:
+		for _, e := range vv {
+			if s, ok := e.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
 type wsEnvelopePacket struct {
-	Headers message.Metadata `json:"headers,omitempty"`
+	Headers message.Metadata  `json:"headers,omitempty"`
 	Attrs   map[string]string `json:"attrs,omitempty"`
-	Payload string           `json:"payload,omitempty"`
+	Payload string            `json:"payload,omitempty"`
 }
 
 type wsPacketStream struct {
@@ -637,6 +767,11 @@ func (s *wsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet)
 		msgType = websocket.MessageText
 	}
 	if s.headerFraming {
+		if s.maxSend > 0 && int64(base64.StdEncoding.EncodedLen(len(payload))) > s.maxSend {
+			return errors.Newf(errors.CodeResourceExhausted, "WebSocket encoded payload %d exceeds limit %d",
+				base64.StdEncoding.EncodedLen(len(payload)), s.maxSend).
+				WithDomain(errors.DomainProtocol)
+		}
 		env := wsEnvelopePacket{
 			Headers: pkt.Headers,
 			Attrs:   pkt.Attrs,
@@ -644,7 +779,12 @@ func (s *wsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet)
 		}
 		b, err := json.Marshal(env)
 		if err != nil {
-			return err
+			return errors.Wrap(errors.CodeInternal, "failed to encode WebSocket packet envelope", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		if s.maxSend > 0 && int64(len(b)) > s.maxSend {
+			return errors.Newf(errors.CodeResourceExhausted, "WebSocket encoded frame %d exceeds limit %d", len(b), s.maxSend).
+				WithDomain(errors.DomainProtocol)
 		}
 		payload = b
 		msgType = websocket.MessageText

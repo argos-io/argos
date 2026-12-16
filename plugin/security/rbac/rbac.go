@@ -4,6 +4,7 @@ package rbac
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -26,7 +27,8 @@ type Rule struct {
 	Deny           bool
 }
 
-// ApprovalHook verifies authorization when a PrincipalAgent invokes a destructive operation.
+// ApprovalHook verifies authorization when a PrincipalAgent invokes a destructive
+// or unspecified non-idempotent operation.
 type ApprovalHook func(ctx context.Context, id *security.Identity, action security.Action) error
 
 // Option configures an RBAC Authorizer.
@@ -46,22 +48,37 @@ func WithAgentApprovalHook(hook ApprovalHook) Option {
 	}
 }
 
+// WithLogger injects the slog.Logger used for operational warnings (e.g. empty rule set).
+func WithLogger(logger *slog.Logger) Option {
+	return func(a *Authorizer) {
+		if logger != nil {
+			a.logger = logger
+		}
+	}
+}
+
 // Authorizer enforces RBAC policies across human, service, and agent callers.
 type Authorizer struct {
 	mu       sync.RWMutex
 	rules    []Rule
 	approval ApprovalHook
+	logger   *slog.Logger
 }
 
 var _ security.Authorizer = (*Authorizer)(nil)
 
 // NewAuthorizer builds an RBAC Authorizer.
+// An Authorizer constructed with zero rules allows all callers (subject to the
+// Agent destructive-operation guard) and logs a single warning at construction time.
 func NewAuthorizer(opts ...Option) *Authorizer {
-	a := &Authorizer{}
+	a := &Authorizer{logger: slog.Default()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
 		}
+	}
+	if len(a.rules) == 0 && a.logger != nil {
+		a.logger.Warn("argos rbac: started with empty rule set; all authenticated/anonymous principals are permitted by default (Agent destructive guard still applies)")
 	}
 	return a
 }
@@ -123,13 +140,15 @@ func (a *Authorizer) Authorize(ctx context.Context, id *security.Identity, actio
 			WithRemediation("Ensure caller Identity has matching scopes and role permissions.")
 	}
 
-	if id.Type == security.PrincipalAgent && action.SideEffect == string(contract.SideEffectDestructive) {
+	potentiallyDestructive := action.SideEffect == string(contract.SideEffectDestructive) ||
+		(action.SideEffect == "" && !action.Idempotent)
+	if id.Type == security.PrincipalAgent && potentiallyDestructive {
 		if approval == nil {
 			return errors.Newf(errors.CodePermissionDenied,
-				"agent principal %q cannot perform destructive operation %s/%s without explicit approval",
+				"agent principal %q cannot perform potentially destructive operation %s/%s without explicit approval",
 				id.Subject, action.Service, action.Method).
 				WithDomain(errors.DomainFramework).
-				WithRemediation("Obtain human confirmation or configure an Agent ApprovalHook.")
+				WithRemediation("Declare side_effect (read_only/mutating) or idempotent=true on the operation, obtain human confirmation, or configure an Agent ApprovalHook.")
 		}
 		if err := approval(ctx, id, action); err != nil {
 			ae := errors.From(err)
@@ -150,6 +169,7 @@ func ServerInterceptor(authz security.Authorizer) pipeline.Interceptor {
 		id, _ := security.IdentityFromContext(ctx)
 		ci, ok := pipeline.CallInfoFromContext(ctx)
 		var se string
+		var idempotent bool
 		if ok {
 			if ci.Service != "" {
 				svc = ci.Service
@@ -159,12 +179,14 @@ func ServerInterceptor(authz security.Authorizer) pipeline.Interceptor {
 			}
 			if ci.Operation != nil {
 				se = string(ci.Operation.SideEffect)
+				idempotent = ci.Operation.Idempotent
 			}
 		}
 		return authz.Authorize(ctx, id, security.Action{
 			Service:    svc,
 			Method:     meth,
 			SideEffect: se,
+			Idempotent: idempotent,
 		})
 	}
 

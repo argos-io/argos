@@ -163,6 +163,10 @@ func From(err error) *Error {
 	}
 	var ae *Error
 	if stderrors.As(err, &ae) {
+		if ae == nil {
+			// Typed-nil *Error stored in a non-nil error interface.
+			return New(CodeUnknown, "nil *errors.Error")
+		}
 		return ae
 	}
 	switch {
@@ -190,7 +194,7 @@ func IsRetryable(err error) bool {
 	}
 	var ae *Error
 	if stderrors.As(err, &ae) {
-		return ae.Retryable
+		return ae != nil && ae.Retryable
 	}
 	return false
 }

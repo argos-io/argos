@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -71,10 +72,24 @@ type Descriptor struct {
 }
 
 // Optional lifecycle interfaces implemented by plugin instances as needed:
-type Starter interface{ Start(ctx context.Context) error }
-type ReadyChecker interface{ Ready(ctx context.Context) error }
-type Reloader interface{ Reload(ctx context.Context, cfg config.Decoder) error }
-type Stopper interface{ Stop(ctx context.Context) error }
+type Starter interface {
+	Start(ctx context.Context) error
+}
+type ReadyChecker interface {
+	Ready(ctx context.Context) error
+}
+
+// Reloader receives dynamic configuration updates from App.Reload.
+// The supplied cfg Decoder reads the candidate snapshot during Reload and
+// transparently becomes a live view of the committed Store once Reload finishes.
+// Reload uses best-effort semantics: returning an error aborts the Store commit,
+// but plugins that already succeeded earlier in the reload order are not rolled back.
+type Reloader interface {
+	Reload(ctx context.Context, cfg config.Decoder) error
+}
+type Stopper interface {
+	Stop(ctx context.Context) error
+}
 type Inspector interface{ Inspect() any }
 
 // Optional plugin-level Filter integration interfaces (instances owned strictly by *app.App):
@@ -82,7 +97,9 @@ type FilterProvider interface{ Filters() []pipeline.FilterSpec }
 type FilterFactory interface {
 	NewFilter(ctx context.Context, cfg config.Decoder) (pipeline.Interceptor, error)
 }
-type PacketFilterProvider interface{ PacketFilters() []transport.PacketFilterSpec }
+type PacketFilterProvider interface {
+	PacketFilters() []transport.PacketFilterSpec
+}
 type PacketFilterFactory interface {
 	NewPacketFilter(ctx context.Context, cfg config.Decoder) (transport.PacketFilter, error)
 }
@@ -113,12 +130,19 @@ func (c *Catalog) Register(desc *Descriptor) error {
 	if _, exists := c.items[desc.Ref]; exists {
 		return errors.Newf(errors.CodeAlreadyExists, "plugin %s already registered in catalog", desc.Ref.String())
 	}
-	cp := *desc
-	c.items[desc.Ref] = &cp
+	c.items[desc.Ref] = desc.clone()
 	return nil
 }
 
-// Get retrieves a Descriptor by Ref.
+// clone returns a deep copy of d so callers can never mutate Catalog-owned metadata.
+func (d *Descriptor) clone() *Descriptor {
+	cp := *d
+	cp.DependsOn = slices.Clone(d.DependsOn)
+	cp.ConfigSchema = slices.Clone(d.ConfigSchema)
+	return &cp
+}
+
+// Get retrieves a defensive copy of the Descriptor registered under ref.
 func (c *Catalog) Get(ref Ref) (*Descriptor, bool) {
 	if c == nil {
 		return nil, false
@@ -126,10 +150,13 @@ func (c *Catalog) Get(ref Ref) (*Descriptor, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	d, ok := c.items[ref]
-	return d, ok
+	if !ok {
+		return nil, false
+	}
+	return d.clone(), true
 }
 
-// List returns all registered Descriptors sorted deterministically by Ref.
+// List returns defensive copies of all registered Descriptors sorted deterministically by Ref.
 func (c *Catalog) List() []*Descriptor {
 	if c == nil {
 		return nil
@@ -138,7 +165,7 @@ func (c *Catalog) List() []*Descriptor {
 	defer c.mu.RUnlock()
 	out := make([]*Descriptor, 0, len(c.items))
 	for _, d := range c.items {
-		out = append(out, d)
+		out = append(out, d.clone())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Ref.String() < out[j].Ref.String()

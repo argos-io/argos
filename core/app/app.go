@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,20 +45,25 @@ func WithConfig(store *config.Store) Option {
 }
 
 // WithCatalog attaches a plugin.Catalog for descriptor-driven instantiation.
+//
+// The Catalog is cloned and applied before any WithPluginDescriptors/WithPluginInstance
+// option regardless of option order, so it never discards descriptors or instances
+// registered by earlier options. If WithCatalog is given more than once, the last wins.
 func WithCatalog(cat *plugin.Catalog) Option {
 	return func(a *App) {
 		if cat != nil {
-			a.catalog = cat.Clone()
+			a.optCatalog = cat
 		}
 	}
 }
 
 // WithPluginDescriptors registers additional static Descriptors directly onto this App.
+// Registration failures (e.g. a Ref already present in the Catalog) are reported by Start.
 func WithPluginDescriptors(descs ...*plugin.Descriptor) Option {
 	return func(a *App) {
 		for _, d := range descs {
 			if d != nil {
-				_ = a.catalog.Register(d)
+				a.optDescs = append(a.optDescs, d)
 				a.enabledRefs = append(a.enabledRefs, d.Ref)
 			}
 		}
@@ -72,17 +78,30 @@ func WithEnabledPlugins(refs ...plugin.Ref) Option {
 }
 
 // WithPluginInstance registers a pre-built plugin instance into this App's DAG.
+//
+// A prebound instance takes precedence over a Catalog descriptor with the same Ref (the
+// descriptor's metadata is kept, its factory is bypassed). Binding the same Ref twice or
+// an invalid Ref/nil instance is reported as an error by Start.
 func WithPluginInstance(ref plugin.Ref, inst plugin.Instance, dependsOn ...plugin.Ref) Option {
 	return func(a *App) {
-		a.prebound[ref] = inst
-		desc := &plugin.Descriptor{
-			Ref:       ref,
-			DependsOn: dependsOn,
-			New: func(context.Context, config.Decoder, plugin.Resolver) (plugin.Instance, error) {
-				return inst, nil
-			},
+		switch {
+		case ref.Kind == "" || ref.Name == "":
+			a.optErrs = append(a.optErrs, errors.New(errors.CodeInvalidArgument,
+				"plugin instance Ref must have non-empty Kind and Name"))
+			return
+		case inst == nil:
+			a.optErrs = append(a.optErrs, errors.Newf(errors.CodeInvalidArgument,
+				"plugin instance %s cannot be nil", ref.String()))
+			return
 		}
-		_ = a.catalog.Register(desc)
+		if _, dup := a.prebound[ref]; dup {
+			a.optErrs = append(a.optErrs, errors.Newf(errors.CodeAlreadyExists,
+				"plugin instance %s bound more than once", ref.String()).
+				WithRemediation("Pass a single WithPluginInstance option per plugin Ref."))
+			return
+		}
+		a.prebound[ref] = inst
+		a.preboundDeps[ref] = slices.Clone(dependsOn)
 		a.enabledRefs = append(a.enabledRefs, ref)
 	}
 }
@@ -158,14 +177,14 @@ type ReadyStatus struct {
 
 // Manifest exposes a read-only runtime snapshot for Admin introspection and CLI tools.
 type Manifest struct {
-	Name          string                          `json:"name"`
-	Version       string                          `json:"version"`
-	Ready         bool                            `json:"ready"`
-	Plugins       []PluginManifest                `json:"plugins,omitempty"`
+	Name          string                           `json:"name"`
+	Version       string                           `json:"version"`
+	Ready         bool                             `json:"ready"`
+	Plugins       []PluginManifest                 `json:"plugins,omitempty"`
 	Filters       map[string][]pipeline.FilterSpec `json:"filters,omitempty"`
-	PacketFilters []transport.PacketFilterSpec    `json:"packet_filters,omitempty"`
-	Contracts     *contract.Document              `json:"contracts,omitempty"`
-	Config        []config.Entry                  `json:"config,omitempty"`
+	PacketFilters []transport.PacketFilterSpec     `json:"packet_filters,omitempty"`
+	Contracts     *contract.Document               `json:"contracts,omitempty"`
+	Config        []config.Entry                   `json:"config,omitempty"`
 }
 
 // PluginManifest describes an instantiated plugin in the App DAG.
@@ -184,6 +203,7 @@ type App struct {
 	catalog          *plugin.Catalog
 	enabledRefs      []plugin.Ref
 	prebound         map[plugin.Ref]plugin.Instance
+	preboundDeps     map[plugin.Ref][]plugin.Ref
 	servers          []*server.Server
 	clients          map[string]*client.Client
 	peers            []*peer.Peer
@@ -194,6 +214,18 @@ type App struct {
 	preDrainWait     time.Duration
 	drainTimeout     time.Duration
 
+	// Option staging: applied once in New in a fixed order (catalog -> descriptors) so the
+	// result does not depend on option order. optErrs is reported by Start.
+	optCatalog *plugin.Catalog
+	optDescs   []*plugin.Descriptor
+	optErrs    []error
+
+	// lifecycleMu serializes Start, Shutdown, and Reload end-to-end; state is guarded by it
+	// and mirrored in stateFlag for lock-free fast-path checks.
+	lifecycleMu sync.Mutex
+	state       lifecycleState
+	stateFlag   atomic.Int32
+
 	mu                    sync.RWMutex
 	order                 []*plugin.Descriptor
 	instances             map[plugin.Ref]plugin.Instance
@@ -201,10 +233,32 @@ type App struct {
 	factoryPacketFilters  map[string]*managedPacketFilterInstance
 	effectiveFilters      map[string][]pipeline.FilterSpec
 	effectivePacketFilter []transport.PacketFilterSpec
-	started               bool
 	ready                 atomic.Bool
 	serveWg               sync.WaitGroup
 	cancelRun             context.CancelFunc
+
+	// serveMu guards the startup window during which Server.Serve failures fail Start
+	// instead of being logged; stopping suppresses errors caused by Shutdown itself.
+	serveMu       sync.Mutex
+	serveStartup  bool
+	serveStartErr error
+	stopping      atomic.Bool
+}
+
+// lifecycleState is the explicit App lifecycle: New -> Running -> Stopped. A Start that
+// fails before servers run rolls back to New (retry allowed); a Start that fails after
+// servers were launched (readiness or early Serve failure) tears down to Stopped.
+type lifecycleState int32
+
+const (
+	stateNew lifecycleState = iota
+	stateRunning
+	stateStopped
+)
+
+func (a *App) setStateLocked(s lifecycleState) {
+	a.state = s
+	a.stateFlag.Store(int32(s))
 }
 
 // New creates a new isolated App container.
@@ -213,8 +267,8 @@ func New(opts ...Option) *App {
 		name:                 "argos-app",
 		version:              "0.1.0",
 		config:               config.NewStore(),
-		catalog:              plugin.NewCatalog(),
 		prebound:             make(map[plugin.Ref]plugin.Instance),
+		preboundDeps:         make(map[plugin.Ref][]plugin.Ref),
 		clients:              make(map[string]*client.Client),
 		telemetry:            telemetry.NoopProvider(nil),
 		drainTimeout:         5 * time.Second,
@@ -228,6 +282,17 @@ func New(opts ...Option) *App {
 			opt(a)
 		}
 	}
+	if a.optCatalog != nil {
+		a.catalog = a.optCatalog.Clone()
+	} else {
+		a.catalog = plugin.NewCatalog()
+	}
+	for _, d := range a.optDescs {
+		if err := a.catalog.Register(d); err != nil {
+			a.optErrs = append(a.optErrs, err)
+		}
+	}
+	a.optCatalog, a.optDescs = nil, nil
 	registerDefaultFilterSchemas(a.config)
 	return a
 }
@@ -272,48 +337,70 @@ func (a *App) Client(name string) (*client.Client, bool) {
 
 // Start resolves the plugin DAG, instantiates & starts plugins in topological order,
 // starts all attached Servers, checks readiness, and marks the App ready.
+//
+// Start, Shutdown, and Reload are serialized. Calling Start on a running or shut-down App
+// returns CodeFailedPrecondition. If a plugin fails to construct or start (or filter
+// reconciliation fails), already started plugins are stopped in reverse order, the plugin
+// whose Start failed is stopped too when it implements plugin.Stopper, and the App returns
+// to its initial state. If initial readiness fails or a Server's Serve fails before
+// readiness completes, the App is torn down (servers drained, plugins stopped, telemetry
+// shut down) and can no longer be started.
 func (a *App) Start(ctx context.Context) error {
-	a.mu.Lock()
-	if a.started {
-		a.mu.Unlock()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	switch a.state {
+	case stateRunning:
 		return errors.New(errors.CodeFailedPrecondition, "app is already started")
+	case stateStopped:
+		return errors.New(errors.CodeFailedPrecondition, "app has been shut down and cannot be restarted").
+			WithRemediation("Create a new App container instead of restarting a shut-down one.")
+	}
+	if err := a.optionError(); err != nil {
+		return err
 	}
 
-	targetDescs, err := a.collectTargetDescriptorsLocked()
+	targetDescs, err := a.collectTargetDescriptors()
 	if err != nil {
-		a.mu.Unlock()
 		return err
 	}
 	sorted, err := plugin.TopoSort(targetDescs)
 	if err != nil {
-		a.mu.Unlock()
-		return err
+		return errors.From(err)
 	}
 
+	a.mu.Lock()
 	a.order = sorted
 	a.instances = make(map[plugin.Ref]plugin.Instance, len(sorted))
 	a.mu.Unlock()
 
-	var startedPlugins []plugin.Ref
-	rollback := func() {
-		for i := len(startedPlugins) - 1; i >= 0; i-- {
-			ref := startedPlugins[i]
-			if inst, ok := a.Resolve(ref); ok {
-				if st, ok := inst.(plugin.Stopper); ok {
-					_ = st.Stop(context.Background())
-				}
-			}
+	stopCtx := context.WithoutCancel(ctx)
+	var stoppable []plugin.Stopper
+	rollback := func(failed plugin.Instance) {
+		if st, ok := failed.(plugin.Stopper); ok {
+			_ = st.Stop(stopCtx)
 		}
+		for i := len(stoppable) - 1; i >= 0; i-- {
+			_ = stoppable[i].Stop(stopCtx)
+		}
+		a.mu.Lock()
+		a.order = nil
+		a.instances = make(map[plugin.Ref]plugin.Instance)
+		a.mu.Unlock()
 	}
 
 	for _, desc := range sorted {
-		prefix := desc.ConfigPrefix
-		if prefix == "" {
-			prefix = string(desc.Ref.Kind) + "." + desc.Ref.Name
+		if desc.New == nil {
+			rollback(nil)
+			return errors.Newf(errors.CodeInvalidArgument, "plugin %s has no factory", desc.Ref.String()).
+				WithRemediation("Set Descriptor.New or bind an instance with WithPluginInstance.")
 		}
-		inst, err := desc.New(ctx, a.config.Sub(prefix), a)
+		if paths := sensitiveSchemaPaths(configPrefix(desc), desc.ConfigSchema); len(paths) > 0 {
+			a.config.MarkSensitive(paths...)
+		}
+		inst, err := desc.New(ctx, a.config.Sub(configPrefix(desc)), a)
 		if err != nil {
-			rollback()
+			rollback(nil)
 			return errors.Wrap(errors.CodeInternal, "failed to construct plugin "+desc.Ref.String(), err)
 		}
 		a.mu.Lock()
@@ -322,42 +409,108 @@ func (a *App) Start(ctx context.Context) error {
 
 		if st, ok := inst.(plugin.Starter); ok {
 			if err := st.Start(ctx); err != nil {
-				rollback()
+				rollback(inst)
 				return errors.Wrap(errors.CodeInternal, "failed to start plugin "+desc.Ref.String(), err)
 			}
-			startedPlugins = append(startedPlugins, desc.Ref)
-		} else if _, isStopper := inst.(plugin.Stopper); isStopper {
-			startedPlugins = append(startedPlugins, desc.Ref)
+		}
+		if sp, ok := inst.(plugin.Stopper); ok {
+			stoppable = append(stoppable, sp)
 		}
 	}
 
 	if err := a.reconcileFilters(ctx, a.config); err != nil {
-		rollback()
+		rollback(nil)
 		return err
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	a.cancelRun = cancel
-	a.started = true
 	a.mu.Unlock()
+	a.setStateLocked(stateRunning)
+	a.stopping.Store(false)
+
+	a.serveMu.Lock()
+	a.serveStartup = true
+	a.serveStartErr = nil
+	a.serveMu.Unlock()
 
 	for _, srv := range a.servers {
-		s := srv
 		a.serveWg.Add(1)
-		go func() {
-			defer a.serveWg.Done()
-			_ = s.Serve(runCtx)
-		}()
+		go a.runServer(runCtx, srv)
 	}
 
 	status := a.ReadyReport(ctx)
-	if !status.Ready {
-		_ = a.Shutdown(context.Background())
-		return errors.New(errors.CodeUnavailable, "app failed initial readiness check")
+
+	// Close the startup window atomically with the ready flip so a Serve failure is either
+	// reported by Start or (afterwards) flips readiness back to false - never lost.
+	a.serveMu.Lock()
+	a.serveStartup = false
+	serveErr := a.serveStartErr
+	if serveErr == nil && status.Ready {
+		a.ready.Store(true)
 	}
-	a.ready.Store(true)
-	return nil
+	a.serveMu.Unlock()
+
+	if serveErr == nil && status.Ready {
+		return nil
+	}
+	_ = a.teardownLocked(stopCtx, false)
+	if serveErr != nil {
+		return errors.Wrap(errors.CodeUnavailable, "server failed before the app became ready", serveErr)
+	}
+	return errors.New(errors.CodeUnavailable, "app failed initial readiness check")
+}
+
+// runServer runs one Server until runCtx is cancelled. Serve failures during the Start
+// readiness window fail Start; later failures (outside Shutdown) are logged through the
+// telemetry logger and mark the App not ready.
+func (a *App) runServer(runCtx context.Context, srv *server.Server) {
+	defer a.serveWg.Done()
+	err := srv.Serve(runCtx)
+	if err == nil || a.stopping.Load() {
+		return
+	}
+	a.serveMu.Lock()
+	if a.serveStartup {
+		if a.serveStartErr == nil {
+			a.serveStartErr = err
+		}
+		a.serveMu.Unlock()
+		return
+	}
+	a.ready.Store(false)
+	a.serveMu.Unlock()
+
+	if a.telemetry != nil {
+		if logger := a.telemetry.Logger(); logger != nil {
+			logger.Error("argos: server stopped serving; app marked not ready",
+				"app", a.name, "error", err.Error())
+		}
+	}
+}
+
+// optionError reports errors collected while applying Options in New.
+func (a *App) optionError() error {
+	switch len(a.optErrs) {
+	case 0:
+		return nil
+	case 1:
+		return errors.From(a.optErrs[0])
+	}
+	msgs := make([]string, 0, len(a.optErrs))
+	for _, e := range a.optErrs {
+		msgs = append(msgs, e.Error())
+	}
+	first := errors.From(a.optErrs[0])
+	return errors.Newf(first.Code, "invalid app options: %s", strings.Join(msgs, "; ")).WithCause(first)
+}
+
+func configPrefix(desc *plugin.Descriptor) string {
+	if desc.ConfigPrefix != "" {
+		return desc.ConfigPrefix
+	}
+	return string(desc.Ref.Kind) + "." + desc.Ref.Name
 }
 
 // Ready reports whether the App is currently ready to serve traffic.
@@ -394,7 +547,26 @@ func (a *App) ReadyReport(ctx context.Context) ReadyStatus {
 
 // Reload applies a dynamic configuration update, notifies affected Reloader plugins,
 // and atomically reconciles Filter and PacketFilter chains.
+//
+// Plugins receive a live-view config.Decoder that reads the candidate snapshot during
+// Reload and transparently follows the committed Store afterwards (matching the handle
+// supplied at Start). Reload uses best-effort semantics: if any plugin's Reload fails,
+// the Store commit is aborted and the error is returned, while plugins that already
+// applied earlier in topological order are not automatically rolled back.
+//
+// Reload is serialized with Start and Shutdown; it fails fast with CodeFailedPrecondition
+// once the App is shutting down or shut down. prepare and plugin Reload hooks must not call
+// back into Start/Shutdown/Reload of the same App.
 func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) error) error {
+	if lifecycleState(a.stateFlag.Load()) == stateStopped || a.stopping.Load() {
+		return errAppStopped()
+	}
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.state == stateStopped {
+		return errAppStopped()
+	}
+
 	return a.config.Reload(ctx, prepare, func(reloadCtx context.Context, _ []string, next *config.Store) error {
 		a.mu.RLock()
 		order := append([]*plugin.Descriptor(nil), a.order...)
@@ -406,12 +578,8 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 				continue
 			}
 			if rl, ok := inst.(plugin.Reloader); ok {
-				prefix := desc.ConfigPrefix
-				if prefix == "" {
-					prefix = string(desc.Ref.Kind) + "." + desc.Ref.Name
-				}
-				if err := rl.Reload(reloadCtx, next.Sub(prefix)); err != nil {
-					return err
+				if err := rl.Reload(reloadCtx, next.Sub(configPrefix(desc))); err != nil {
+					return errors.From(err)
 				}
 			}
 		}
@@ -419,33 +587,60 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 	})
 }
 
+func errAppStopped() error {
+	return errors.New(errors.CodeFailedPrecondition, "app is shutting down or has been shut down").
+		WithRemediation("Reload configuration only on a running App.")
+}
+
 // Shutdown executes the full 7-step graceful shutdown sequence:
 // MarkNotReady -> Deregister -> PreDrainWait -> StopAccept & DrainInFlight (bounded by DrainTimeout)
 // -> Stop factory filters & Reverse DAG Stop -> Flush & Shutdown Telemetry.
+//
+// Shutdown is serialized with Start and Reload. On an App that was never started (or whose
+// Start rolled back) or that is already shut down, Shutdown is a no-op returning nil: plugins
+// are not stopped twice and telemetry is not shut down again. Waiting for Server.Serve to
+// return is bounded by ctx; on expiry CodeDeadlineExceeded is recorded and the remaining
+// steps (plugin Stop, telemetry Flush/Shutdown) still run.
 func (a *App) Shutdown(ctx context.Context) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.state != stateRunning {
+		return nil
+	}
+	return a.teardownLocked(ctx, true)
+}
+
+// teardownLocked tears down a running App; graceful additionally runs the deregister hook
+// and pre-drain wait (skipped when Start itself fails). Caller holds lifecycleMu.
+func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
+	a.stopping.Store(true)
+	a.setStateLocked(stateStopped)
+
 	// 1. MarkNotReady
 	a.ready.Store(false)
 
 	var firstErr error
 	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
-			firstErr = err
+			firstErr = errors.From(err)
 		}
 	}
 
-	// 2. Deregister
-	if a.onDeregister != nil {
-		recordErr(a.onDeregister(ctx))
-	}
+	if graceful {
+		// 2. Deregister
+		if a.onDeregister != nil {
+			recordErr(a.onDeregister(ctx))
+		}
 
-	// 3. PreDrainWait
-	if a.preDrainWait > 0 {
-		timer := time.NewTimer(a.preDrainWait)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			recordErr(errors.From(ctx.Err()))
+		// 3. PreDrainWait
+		if a.preDrainWait > 0 {
+			timer := time.NewTimer(a.preDrainWait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				recordErr(ctx.Err())
+			}
 		}
 	}
 
@@ -465,12 +660,27 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.mu.Lock()
 	if a.cancelRun != nil {
 		a.cancelRun()
+		a.cancelRun = nil
 	}
 	order := append([]*plugin.Descriptor(nil), a.order...)
-	a.started = false
 	a.mu.Unlock()
 
-	a.serveWg.Wait()
+	// Wait for Serve goroutines, bounded by ctx.
+	served := make(chan struct{})
+	go func() {
+		a.serveWg.Wait()
+		close(served)
+	}()
+	select {
+	case <-served:
+	default:
+		select {
+		case <-served:
+		case <-ctx.Done():
+			recordErr(errors.Wrap(errors.CodeDeadlineExceeded,
+				"timed out waiting for servers to stop serving", ctx.Err()))
+		}
+	}
 
 	// Stop factory-created filter instances before their backing plugins shut down.
 	a.stopFactoryFilters(ctx)
@@ -537,23 +747,94 @@ func (a *App) Inspect() Manifest {
 	return m
 }
 
-func (a *App) collectTargetDescriptorsLocked() ([]*plugin.Descriptor, error) {
+// collectTargetDescriptors resolves the descriptors to instantiate. Prebound instances
+// (WithPluginInstance) take precedence over Catalog descriptors sharing the same Ref.
+// When an explicit allow-list is configured (via WithEnabledPlugins, WithPluginDescriptors,
+// or WithPluginInstance), transitive DependsOn dependencies of allow-listed plugins are
+// automatically included from prebound instances or the Catalog. Any missing dependency
+// fails fast with CodeFailedPrecondition and an actionable Remediation.
+func (a *App) collectTargetDescriptors() ([]*plugin.Descriptor, error) {
 	if len(a.enabledRefs) == 0 {
-		return a.catalog.List(), nil
+		all := a.catalog.List()
+		present := make(map[plugin.Ref]struct{}, len(all))
+		for _, d := range all {
+			if d != nil {
+				present[d.Ref] = struct{}{}
+			}
+		}
+		for _, d := range all {
+			if d == nil {
+				continue
+			}
+			for _, dep := range d.DependsOn {
+				if _, ok := present[dep]; !ok {
+					return nil, errors.Newf(errors.CodeFailedPrecondition,
+						"plugin %s requires missing dependency %s", d.Ref.String(), dep.String()).
+						WithDomain(errors.DomainFramework).
+						WithRemediation("Register " + dep.String() + " in Catalog or bind it with WithPluginInstance.")
+				}
+			}
+		}
+		return all, nil
 	}
+
+	resolve := func(ref plugin.Ref) (*plugin.Descriptor, bool) {
+		if inst, ok := a.prebound[ref]; ok {
+			return a.preboundDescriptor(ref, inst), true
+		}
+		return a.catalog.Get(ref)
+	}
+
 	seen := make(map[plugin.Ref]struct{}, len(a.enabledRefs))
+	queue := make([]*plugin.Descriptor, 0, len(a.enabledRefs))
 	var out []*plugin.Descriptor
 	for _, ref := range a.enabledRefs {
 		if _, dup := seen[ref]; dup {
 			continue
 		}
 		seen[ref] = struct{}{}
-		desc, ok := a.catalog.Get(ref)
+		desc, ok := resolve(ref)
 		if !ok {
 			return nil, errors.Newf(errors.CodeNotFound, "enabled plugin %s not found in catalog", ref.String()).
+				WithDomain(errors.DomainFramework).
 				WithRemediation("Register the plugin descriptor in Catalog or remove it from enabled plugins.")
 		}
 		out = append(out, desc)
+		queue = append(queue, desc)
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, dep := range cur.DependsOn {
+			if _, ok := seen[dep]; ok {
+				continue
+			}
+			seen[dep] = struct{}{}
+			desc, ok := resolve(dep)
+			if !ok {
+				return nil, errors.Newf(errors.CodeFailedPrecondition,
+					"enabled plugin %s requires missing dependency %s", cur.Ref.String(), dep.String()).
+					WithDomain(errors.DomainFramework).
+					WithRemediation("Register " + dep.String() + " in Catalog or bind it with WithPluginInstance.")
+			}
+			out = append(out, desc)
+			queue = append(queue, desc)
+		}
 	}
 	return out, nil
+}
+
+// preboundDescriptor builds the descriptor for a prebound instance, keeping static metadata
+// of a same-Ref Catalog descriptor (if any) while bypassing its factory.
+func (a *App) preboundDescriptor(ref plugin.Ref, inst plugin.Instance) *plugin.Descriptor {
+	desc := &plugin.Descriptor{Ref: ref}
+	if base, ok := a.catalog.Get(ref); ok {
+		desc = base
+	}
+	desc.DependsOn = slices.Clone(a.preboundDeps[ref])
+	desc.New = func(context.Context, config.Decoder, plugin.Resolver) (plugin.Instance, error) {
+		return inst, nil
+	}
+	return desc
 }

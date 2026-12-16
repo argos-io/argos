@@ -35,6 +35,12 @@ func NewServer(r io.Reader, w io.Writer) *ServerTransport {
 func (s *ServerTransport) Addr() string { return "stdio://" }
 
 func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil
+	}
 	bs := &stdioByteStream{
 		ctx: ctx,
 		r:   s.r,
@@ -103,11 +109,16 @@ func (c *ClientTransport) OpenPacketStream(context.Context, transport.Target, tr
 func (c *ClientTransport) Close(context.Context) error { return nil }
 
 type stdioByteStream struct {
-	ctx      context.Context
-	r        io.Reader
-	w        io.Writer
-	mu       sync.Mutex
-	head     transport.StreamHead
+	ctx context.Context
+	r   io.Reader
+	w   io.Writer
+	mu  sync.Mutex
+	// head is the inbound head returned by Head(); WriteHead never
+	// overwrites it.
+	head transport.StreamHead
+	// respHead records the last head passed to WriteHead. stdio has no
+	// out-of-band head channel, so it is not transmitted.
+	respHead transport.StreamHead
 	trailers message.Metadata
 }
 
@@ -121,7 +132,7 @@ func (s *stdioByteStream) Head() transport.StreamHead {
 
 func (s *stdioByteStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.mu.Lock()
-	s.head = head.Clone()
+	s.respHead = head.Clone()
 	s.mu.Unlock()
 	return nil
 }

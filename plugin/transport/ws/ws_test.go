@@ -110,7 +110,7 @@ func TestWSOriginAndSubprotocolAndSizeLimit(t *testing.T) {
 	}
 
 	// 3. Client WritePacket limit exceeded -> CodeResourceExhausted
-	ct := ws.NewClientTransport(ws.WithClientMaxRecvMsgSize(64))
+	ct := ws.NewClientTransport(ws.WithClientMaxRecvMsgSize(64), ws.WithClientMaxSendMsgSize(64))
 	defer ct.Close(context.Background())
 	ps, err := ct.OpenPacketStream(ctx, transport.Target{Address: st.Addr()}, transport.StreamHead{
 		Path:  "/echo",

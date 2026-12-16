@@ -23,12 +23,12 @@ type stubProto struct {
 	match func(transport.StreamHead) bool
 }
 
-func (s *stubProto) Name() string                         { return s.name }
-func (s *stubProto) Match(h transport.StreamHead) bool    { return s.match(h) }
-func (s *stubProto) NewFramer() transport.Framer          { return envelope5.Framer{} }
-func (s *stubProto) Codec() codec.EnvelopeCodec           { return nil }
-func (s *stubProto) CodecRegistry() *codec.Registry       { return codec.NewRegistry() }
-func (s *stubProto) Handshaker() protocol.Handshaker      { return nil }
+func (s *stubProto) Name() string                            { return s.name }
+func (s *stubProto) Match(h transport.StreamHead) bool       { return s.match(h) }
+func (s *stubProto) NewFramer() transport.Framer             { return envelope5.Framer{} }
+func (s *stubProto) Codec() codec.EnvelopeCodec              { return nil }
+func (s *stubProto) CodecRegistry() *codec.Registry          { return codec.NewRegistry() }
+func (s *stubProto) Handshaker() protocol.Handshaker         { return nil }
 func (s *stubProto) ControlHandler() protocol.ControlHandler { return nil }
 
 type stubByteStream struct {
@@ -36,16 +36,16 @@ type stubByteStream struct {
 	r    io.Reader
 }
 
-func (s *stubByteStream) Context() context.Context               { return context.Background() }
-func (s *stubByteStream) Head() transport.StreamHead             { return s.head }
+func (s *stubByteStream) Context() context.Context                              { return context.Background() }
+func (s *stubByteStream) Head() transport.StreamHead                            { return s.head }
 func (s *stubByteStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (s *stubByteStream) Reader() io.Reader                      { return s.r }
-func (s *stubByteStream) Writer() io.Writer                      { return io.Discard }
-func (s *stubByteStream) Flush() error                           { return nil }
-func (s *stubByteStream) Trailers() message.Metadata             { return nil }
-func (s *stubByteStream) WriteTrailers(message.Metadata) error   { return nil }
-func (s *stubByteStream) CloseWrite() error                      { return nil }
-func (s *stubByteStream) Close() error                           { return nil }
+func (s *stubByteStream) Reader() io.Reader                                     { return s.r }
+func (s *stubByteStream) Writer() io.Writer                                     { return io.Discard }
+func (s *stubByteStream) Flush() error                                          { return nil }
+func (s *stubByteStream) Trailers() message.Metadata                            { return nil }
+func (s *stubByteStream) WriteTrailers(message.Metadata) error                  { return nil }
+func (s *stubByteStream) CloseWrite() error                                     { return nil }
+func (s *stubByteStream) Close() error                                          { return nil }
 
 func TestNegotiatorHTTPAndTCPPeek(t *testing.T) {
 	t.Parallel()

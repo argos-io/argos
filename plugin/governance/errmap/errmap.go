@@ -30,6 +30,7 @@ type ruleConfig struct {
 type RuleOption func(*ruleConfig)
 
 // WithMessage overrides the external error message exposed by *errors.Error.
+// Without it, Is uses GenericMessage(code) and never the wrapped error's text.
 func WithMessage(msg string) RuleOption {
 	return func(c *ruleConfig) { c.message = msg }
 }
@@ -66,7 +67,9 @@ func Is(target error, code argoserr.Code, opts ...RuleOption) Matcher {
 		}
 		msg := cfg.message
 		if msg == "" {
-			msg = err.Error()
+			// Never expose err.Error(): domain errors routinely embed internal identifiers,
+			// SQL fragments or PII. The original error stays reachable as Cause (internal only).
+			msg = GenericMessage(code)
 		}
 		ae := argoserr.Wrap(code, msg, err).WithDomain(cfg.domain)
 		if cfg.hasRetryable {
@@ -76,6 +79,47 @@ func Is(target error, code argoserr.Code, opts ...RuleOption) Matcher {
 			ae = ae.WithRemediation(cfg.remediation)
 		}
 		return ae, true
+	}
+}
+
+// GenericMessage returns the sanitized, client-safe default message for code
+// (e.g. "not found", "already exists").
+func GenericMessage(code argoserr.Code) string {
+	switch code {
+	case argoserr.CodeOK:
+		return "ok"
+	case argoserr.CodeCanceled:
+		return "request canceled"
+	case argoserr.CodeInvalidArgument:
+		return "invalid argument"
+	case argoserr.CodeDeadlineExceeded:
+		return "deadline exceeded"
+	case argoserr.CodeNotFound:
+		return "not found"
+	case argoserr.CodeAlreadyExists:
+		return "already exists"
+	case argoserr.CodePermissionDenied:
+		return "permission denied"
+	case argoserr.CodeResourceExhausted:
+		return "resource exhausted"
+	case argoserr.CodeFailedPrecondition:
+		return "failed precondition"
+	case argoserr.CodeAborted:
+		return "aborted"
+	case argoserr.CodeOutOfRange:
+		return "out of range"
+	case argoserr.CodeUnimplemented:
+		return "unimplemented"
+	case argoserr.CodeInternal:
+		return "internal error"
+	case argoserr.CodeUnavailable:
+		return "service unavailable"
+	case argoserr.CodeDataLoss:
+		return "data loss"
+	case argoserr.CodeUnauthenticated:
+		return "unauthenticated"
+	default:
+		return "unknown error"
 	}
 }
 

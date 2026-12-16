@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"sync"
+	"time"
 
 	"github.com/argos-io/argos/core/app"
 	argoserr "github.com/argos-io/argos/core/errors"
@@ -24,6 +26,13 @@ type Options struct {
 	App                 *app.App
 	GovernanceProviders map[string]func() any
 	EnablePprof         bool
+	// Auth, when set, guards every endpoint except /healthz and /readyz.
+	// Returning a non-nil error rejects the request (401 for
+	// UNAUTHENTICATED, 403 otherwise).
+	Auth func(*http.Request) error
+	// Logger receives operational warnings (e.g. unauthenticated non-loopback
+	// binds). Defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 // Server serves health, readiness, pprof, and runtime introspection endpoints
@@ -43,17 +52,11 @@ var (
 	_ plugin.Inspector = (*Server)(nil)
 )
 
-// NewServer constructs an Admin Server. By default ListenAddr is "127.0.0.1:0"
-// and pprof routes are enabled on a private http.ServeMux.
+// NewServer constructs an Admin Server. By default ListenAddr is "127.0.0.1:0";
+// pprof routes are registered only when Options.EnablePprof is true.
 func NewServer(opts Options) *Server {
 	if opts.ListenAddr == "" {
 		opts.ListenAddr = "127.0.0.1:0"
-	}
-	if !opts.EnablePprof {
-		// Check whether zero-value Options was passed with EnablePprof omitted vs explicit false:
-		// callers building Options{App: a} typically want pprof available; expose EnablePprof
-		// directly AND treat explicit struct field cleanly. Let's keep explicit EnablePprof
-		// while providing NewDefaultServer / honoring opts.EnablePprof.
 	}
 	s := &Server{
 		opts: opts,
@@ -138,8 +141,27 @@ func (s *Server) collectGovernance() map[string]any {
 	return out
 }
 
-// Handler returns the admin http.Handler (useful for tests or custom TLS embedding).
-func (s *Server) Handler() http.Handler { return s.mux }
+// Handler returns the admin http.Handler (useful for tests or custom TLS
+// embedding). It applies Options.Auth to every endpoint except /healthz and
+// /readyz.
+func (s *Server) Handler() http.Handler {
+	if s.opts.Auth == nil {
+		return s.mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
+			if err := s.opts.Auth(r); err != nil {
+				status := http.StatusForbidden
+				if argoserr.CodeOf(err) == argoserr.CodeUnauthenticated {
+					status = http.StatusUnauthorized
+				}
+				writeJSON(w, status, map[string]string{"error": argoserr.PublicMessage(argoserr.CodeOf(err))})
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
 
 // Addr returns the bound listener address once Start has succeeded.
 func (s *Server) Addr() string {
@@ -157,7 +179,19 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return argoserr.Wrap(argoserr.CodeUnavailable, "admin listen failed", err)
 	}
-	httpSrv := &http.Server{Handler: s.mux}
+	if s.opts.Auth == nil && !isLoopback(ln.Addr()) {
+		logger := s.opts.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("argos admin: listening on a non-loopback address without Auth; introspection endpoints are unauthenticated",
+			"addr", ln.Addr().String())
+	}
+	httpSrv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	s.mu.Lock()
 	s.ln = ln
 	s.srv = httpSrv
@@ -201,4 +235,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func isLoopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	return tcp.IP.IsLoopback()
 }

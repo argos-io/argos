@@ -133,11 +133,11 @@ type noopProvider struct {
 	logger *slog.Logger
 }
 
-func (p *noopProvider) Tracer() Tracer               { return noopTracer{} }
-func (p *noopProvider) Meter() Meter                 { return noopMeter{} }
-func (p *noopProvider) Propagator() Propagator       { return noopPropagator{} }
-func (p *noopProvider) Logger() *slog.Logger         { return p.logger }
-func (p *noopProvider) Flush(context.Context) error  { return nil }
+func (p *noopProvider) Tracer() Tracer                 { return noopTracer{} }
+func (p *noopProvider) Meter() Meter                   { return noopMeter{} }
+func (p *noopProvider) Propagator() Propagator         { return noopPropagator{} }
+func (p *noopProvider) Logger() *slog.Logger           { return p.logger }
+func (p *noopProvider) Flush(context.Context) error    { return nil }
 func (p *noopProvider) Shutdown(context.Context) error { return nil }
 
 type noopTracer struct{}
@@ -148,9 +148,9 @@ func (noopTracer) Start(ctx context.Context, _ string, _ SpanKind, _ ...Attr) (c
 
 type noopSpan struct{}
 
-func (noopSpan) End(error)               {}
-func (noopSpan) SetAttributes(...Attr)   {}
-func (noopSpan) RecordError(error)       {}
+func (noopSpan) End(error)                {}
+func (noopSpan) SetAttributes(...Attr)    {}
+func (noopSpan) RecordError(error)        {}
 func (noopSpan) SpanContext() SpanContext { return SpanContext{} }
 
 type noopMeter struct{}

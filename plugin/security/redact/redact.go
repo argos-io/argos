@@ -5,6 +5,7 @@ package redact
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
@@ -63,9 +64,10 @@ func (r *Redactor) Redact(sensitiveFields []string, v any) any {
 		return v
 	}
 
+	if isContainer(v) {
+		return redactValue(set, v)
+	}
 	switch tv := v.(type) {
-	case map[string]any, []any:
-		return redactValue(set, tv)
 	case []byte:
 		var generic any
 		if json.Unmarshal(tv, &generic) == nil {
@@ -150,15 +152,52 @@ func redactValue(set map[string]struct{}, v any) any {
 			}
 		}
 		return cp
+	case map[string][]string:
+		cp := make(map[string][]string, len(tv))
+		for k, vals := range tv {
+			if _, hit := set[normalizeKey(k)]; hit {
+				cp[k] = []string{Mask}
+			} else {
+				cp[k] = append([]string(nil), vals...)
+			}
+		}
+		return cp
 	case []any:
 		cp := make([]any, len(tv))
 		for i, item := range tv {
 			cp[i] = redactValue(set, item)
 		}
 		return cp
+	case []map[string]any:
+		cp := make([]map[string]any, len(tv))
+		for i, item := range tv {
+			if item == nil {
+				continue
+			}
+			cp[i], _ = redactValue(set, item).(map[string]any)
+		}
+		return cp
+	case []map[string]string:
+		cp := make([]map[string]string, len(tv))
+		for i, item := range tv {
+			if item == nil {
+				continue
+			}
+			cp[i], _ = redactValue(set, item).(map[string]string)
+		}
+		return cp
 	default:
 		return v
 	}
+}
+
+// isContainer reports whether redactValue knows how to walk v natively.
+func isContainer(v any) bool {
+	switch v.(type) {
+	case map[string]any, map[string]string, map[string][]string, []any, []map[string]any, []map[string]string:
+		return true
+	}
+	return false
 }
 
 func normalizeKey(k string) string {
@@ -223,6 +262,9 @@ func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
 	if _, hit := h.set[normalizeKey(a.Key)]; hit {
 		return slog.String(a.Key, Mask)
 	}
+	// Resolve LogValuer values first so values that expand into groups or
+	// maps containing secrets cannot bypass redaction.
+	a.Value = a.Value.Resolve()
 	switch a.Value.Kind() {
 	case slog.KindGroup:
 		grp := a.Value.Group()
@@ -236,16 +278,23 @@ func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
 		if val == nil {
 			return a
 		}
+		if isContainer(val) {
+			return slog.Any(a.Key, redactValue(h.set, val))
+		}
 		switch tv := val.(type) {
-		case map[string]any, map[string]string, []any:
-			return slog.Any(a.Key, redactValue(h.set, tv))
-		default:
-			raw, err := json.Marshal(tv)
-			if err == nil {
-				var generic any
-				if json.Unmarshal(raw, &generic) == nil {
-					return slog.Any(a.Key, redactValue(h.set, generic))
-				}
+		case error:
+			// json.Marshal renders most errors as {}; keep the message text.
+			return slog.String(a.Key, tv.Error())
+		case fmt.Stringer:
+			return slog.String(a.Key, tv.String())
+		case []byte:
+			return a
+		}
+		raw, err := json.Marshal(val)
+		if err == nil {
+			var generic any
+			if json.Unmarshal(raw, &generic) == nil {
+				return slog.Any(a.Key, redactValue(h.set, generic))
 			}
 		}
 	}

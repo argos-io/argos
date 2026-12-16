@@ -25,12 +25,12 @@ import (
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/server"
-	yamlconfig "github.com/argos-io/argos/plugin/config/yaml"
 	"github.com/argos-io/argos/plugin/admin"
 	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
 	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
 	"github.com/argos-io/argos/plugin/codec/httpjson"
 	"github.com/argos-io/argos/plugin/codec/mcp"
+	yamlconfig "github.com/argos-io/argos/plugin/config/yaml"
 	"github.com/argos-io/argos/plugin/governance/recovery"
 	httptransport "github.com/argos-io/argos/plugin/transport/http"
 )
@@ -101,7 +101,7 @@ func (r *runningExample) Close(ctx context.Context) error {
 	return r.app.Shutdown(ctx)
 }
 
-func startExample(ctx context.Context, args, environ []string, logOut io.Writer) (*runningExample, error) {
+func startExample(ctx context.Context, args []string, logOut io.Writer) (*runningExample, error) {
 	if logOut == nil {
 		logOut = os.Stdout
 	}
@@ -134,7 +134,6 @@ func startExample(ctx context.Context, args, environ []string, logOut io.Writer)
 			return nil, err
 		}
 	}
-	cfgStore.LoadEnv("ARGOS", environ)
 
 	listenAddr := cfgStore.Sub("server").String("listen", "127.0.0.1:8080")
 	adminAddr := cfgStore.Sub("admin").String("listen", "127.0.0.1:9090")
@@ -286,7 +285,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	ex, err := startExample(ctx, os.Args[1:], os.Environ(), os.Stdout)
+	ex, err := startExample(ctx, os.Args[1:], os.Stdout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to start multiprotocol example: %v\n", err)
 		os.Exit(1)

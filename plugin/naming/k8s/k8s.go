@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,22 +32,41 @@ const (
 	defaultTokenPath     = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	defaultCAPath        = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	defaultNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+	defaultWatchTimeout         = 5 * time.Minute
+	defaultTokenRefreshInterval = time.Minute
+	// watchdogGrace is added to WatchTimeout: a watch stream that delivers no
+	// bytes (not even bookmarks) for longer than that is considered stalled.
+	watchdogGrace = 30 * time.Second
 )
 
 // Options configures a Kubernetes EndpointSlice naming Registry.
 type Options struct {
-	APIServer        string
-	Namespace        string
-	Token            string
-	PortName         string
-	DefaultPort      int
-	TLSConfig        *tls.Config
-	HTTPClient       *http.Client
-	TokenPath        string
-	CAPath           string
-	NamespacePath    string
-	MinBackoff       time.Duration
-	MaxBackoff       time.Duration
+	APIServer     string
+	Namespace     string
+	Token         string
+	PortName      string
+	DefaultPort   int
+	TLSConfig     *tls.Config
+	HTTPClient    *http.Client
+	Proxy         func(*http.Request) (*url.URL, error)
+	TokenPath     string
+	CAPath        string
+	NamespacePath string
+	MinBackoff    time.Duration
+	MaxBackoff    time.Duration
+	// WatchTimeout is sent as the watch timeoutSeconds so the API server ends
+	// streams periodically; a client-side watchdog also aborts streams idle
+	// for longer than WatchTimeout plus a grace period (default 5m).
+	WatchTimeout time.Duration
+	// TokenRefreshInterval controls how often an in-cluster ServiceAccount
+	// token file is re-read (projected tokens rotate); it is also re-read
+	// immediately after an HTTP 401 (default 1m).
+	TokenRefreshInterval time.Duration
+
+	// tokenFromFile marks Token as loaded from TokenPath (NewInCluster), which
+	// enables periodic and on-401 token reloads.
+	tokenFromFile bool
 }
 
 // Option customizes a Kubernetes naming Registry.
@@ -87,6 +107,12 @@ func WithHTTPClient(hc *http.Client) Option {
 	return func(o *Options) { o.HTTPClient = hc }
 }
 
+// WithProxy configures an explicit HTTP proxy function for the default transport.
+// By default no proxy is used (HTTP_PROXY/HTTPS_PROXY environment variables are ignored).
+func WithProxy(fn func(*http.Request) (*url.URL, error)) Option {
+	return func(o *Options) { o.Proxy = fn }
+}
+
 // WithInClusterPaths overrides ServiceAccount file paths (used cleanly by tests and custom runtimes).
 func WithInClusterPaths(tokenPath, caPath, nsPath string) Option {
 	return func(o *Options) {
@@ -114,6 +140,25 @@ func WithReconnectBackoff(min, max time.Duration) Option {
 	}
 }
 
+// WithWatchTimeout sets the server-side watch timeoutSeconds and the basis of
+// the client-side stalled-stream watchdog (default 5m).
+func WithWatchTimeout(d time.Duration) Option {
+	return func(o *Options) {
+		if d > 0 {
+			o.WatchTimeout = d
+		}
+	}
+}
+
+// WithTokenRefreshInterval sets how often an in-cluster token file is re-read (default 1m).
+func WithTokenRefreshInterval(d time.Duration) Option {
+	return func(o *Options) {
+		if d > 0 {
+			o.TokenRefreshInterval = d
+		}
+	}
+}
+
 // Registry implements naming.Registry against Kubernetes discovery.k8s.io/v1 EndpointSlices.
 type Registry struct {
 	opts   Options
@@ -123,6 +168,10 @@ type Registry struct {
 	stopCtx context.Context
 	cancel  context.CancelFunc
 	closed  bool
+
+	tokenMu     sync.Mutex
+	token       string
+	tokenReadAt time.Time
 }
 
 var (
@@ -131,17 +180,23 @@ var (
 	_ plugin.Stopper      = (*Registry)(nil)
 )
 
+func defaultRegistryOptions() Options {
+	return Options{
+		Namespace:            "default",
+		DefaultPort:          80,
+		TokenPath:            defaultTokenPath,
+		CAPath:               defaultCAPath,
+		NamespacePath:        defaultNamespacePath,
+		MinBackoff:           100 * time.Millisecond,
+		MaxBackoff:           5 * time.Second,
+		WatchTimeout:         defaultWatchTimeout,
+		TokenRefreshInterval: defaultTokenRefreshInterval,
+	}
+}
+
 // New constructs a Kubernetes EndpointSlice naming Registry.
 func New(opts ...Option) (*Registry, error) {
-	o := Options{
-		Namespace:     "default",
-		DefaultPort:   80,
-		TokenPath:     defaultTokenPath,
-		CAPath:        defaultCAPath,
-		NamespacePath: defaultNamespacePath,
-		MinBackoff:    100 * time.Millisecond,
-		MaxBackoff:    5 * time.Second,
-	}
+	o := defaultRegistryOptions()
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -153,10 +208,23 @@ func New(opts ...Option) (*Registry, error) {
 	if o.Namespace == "" {
 		o.Namespace = "default"
 	}
+	if o.WatchTimeout <= 0 {
+		o.WatchTimeout = defaultWatchTimeout
+	}
+	if o.TokenRefreshInterval <= 0 {
+		o.TokenRefreshInterval = defaultTokenRefreshInterval
+	}
+	if o.MinBackoff <= 0 {
+		o.MinBackoff = 100 * time.Millisecond
+	}
+	if o.MaxBackoff < o.MinBackoff {
+		o.MaxBackoff = o.MinBackoff
+	}
 
 	hc := o.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = o.Proxy
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
@@ -165,24 +233,26 @@ func New(opts ...Option) (*Registry, error) {
 
 	stopCtx, cancel := context.WithCancel(context.Background())
 	return &Registry{
-		opts:    o,
-		client:  hc,
-		stopCtx: stopCtx,
-		cancel:  cancel,
+		opts:        o,
+		client:      hc,
+		stopCtx:     stopCtx,
+		cancel:      cancel,
+		token:       o.Token,
+		tokenReadAt: time.Now(),
 	}, nil
 }
 
+// DefaultInClusterAPIServer is the standard Kubernetes cluster DNS endpoint used
+// by NewInCluster when WithAPIServer is omitted (no environment variables read).
+const DefaultInClusterAPIServer = "https://kubernetes.default.svc"
+
 // NewInCluster loads ServiceAccount credentials and CA from cluster paths and constructs a Registry.
+// When WithAPIServer is omitted, APIServer defaults to DefaultInClusterAPIServer
+// ("https://kubernetes.default.svc") without reading process environment variables.
+// A token loaded from TokenPath is re-read every TokenRefreshInterval and after any HTTP 401, so
+// rotated projected ServiceAccount tokens are picked up without a restart.
 func NewInCluster(opts ...Option) (*Registry, error) {
-	o := Options{
-		Namespace:     "default",
-		DefaultPort:   80,
-		TokenPath:     defaultTokenPath,
-		CAPath:        defaultCAPath,
-		NamespacePath: defaultNamespacePath,
-		MinBackoff:    100 * time.Millisecond,
-		MaxBackoff:    5 * time.Second,
-	}
+	o := defaultRegistryOptions()
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -195,6 +265,7 @@ func NewInCluster(opts ...Option) (*Registry, error) {
 			return nil, errors.Wrap(errors.CodeFailedPrecondition, "failed reading Kubernetes in-cluster token", err)
 		}
 		o.Token = strings.TrimSpace(string(rawTok))
+		o.tokenFromFile = true
 	}
 
 	if o.Namespace == "" || o.Namespace == "default" {
@@ -206,11 +277,7 @@ func NewInCluster(opts ...Option) (*Registry, error) {
 	}
 
 	if o.APIServer == "" {
-		host := os.Getenv("KUBERNETES_SERVICE_HOST")
-		port := os.Getenv("KUBERNETES_SERVICE_PORT")
-		if host != "" && port != "" {
-			o.APIServer = "https://" + net.JoinHostPort(host, port)
-		}
+		o.APIServer = DefaultInClusterAPIServer
 	}
 
 	if o.TLSConfig == nil && o.HTTPClient == nil {
@@ -233,13 +300,11 @@ func NewInCluster(opts ...Option) (*Registry, error) {
 }
 
 func (r *Registry) Ready(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.opts.APIServer+"/version", nil)
+	resp, err := r.doGet(ctx, r.opts.APIServer+"/version")
 	if err != nil {
-		return errors.Wrap(errors.CodeInvalidArgument, "invalid k8s readiness URL", err)
-	}
-	r.setAuthHeaders(req)
-	resp, err := r.client.Do(req)
-	if err != nil {
+		if _, ok := err.(*errors.Error); ok {
+			return err
+		}
 		return errors.Wrap(errors.CodeUnavailable, "k8s API server unreachable", err).
 			WithRetryable(true)
 	}
@@ -272,7 +337,7 @@ func (r *Registry) Resolve(ctx context.Context, target string) ([]naming.Endpoin
 	if err != nil {
 		return nil, err
 	}
-	return extractEndpoints(list.Items, ns, svc, portName, r.opts.DefaultPort), nil
+	return extractEndpoints(list.Items, ns, svc, portName, r.opts.DefaultPort)
 }
 
 // Watch performs initial EndpointSlice List and streams incremental Watch updates with 410 Gone re-list recovery.
@@ -300,66 +365,85 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 	go func() {
 		defer close(ch)
 
+		emit := func() bool {
+			next := extractEndpointsFromMap(byName, ns, svc, portName, r.opts.DefaultPort)
+			if endpointsEqual(cur, next) {
+				return true
+			}
+			cur = next
+			select {
+			case ch <- naming.Event{Endpoints: cloneEndpoints(cur)}:
+				return true
+			case <-ctx.Done():
+			case <-r.stopCtx.Done():
+			}
+			return false
+		}
 		backoff := r.opts.MinBackoff
+		// sleep waits for the current backoff and grows it; false means shutdown.
+		sleep := func() bool {
+			timer := time.NewTimer(backoff)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return false
+			case <-r.stopCtx.Done():
+				return false
+			}
+			backoff = min(backoff*2, r.opts.MaxBackoff)
+			return true
+		}
+
+		needRelist := false
 		for {
 			if r.isDone(ctx) {
 				return
 			}
+			if needRelist {
+				// The relist snapshot replaces all state. Until it succeeds we
+				// must not watch from an empty resourceVersion: that would
+				// replay existing objects as ADDED and merge them into stale
+				// state, never removing slices deleted in the meantime.
+				fresh, lErr := r.listSlices(ctx, ns, svc)
+				if lErr != nil {
+					if !sleep() {
+						return
+					}
+					continue
+				}
+				clear(byName)
+				for _, sl := range fresh.Items {
+					byName[sl.Metadata.Name] = sl
+				}
+				rv = fresh.Metadata.ResourceVersion
+				needRelist = false
+				if !emit() {
+					return
+				}
+			}
 
 			watchCtx, watchCancel := r.deriveWatchCtx(ctx)
-			nextRV, relist, wErr := r.streamWatch(watchCtx, ns, svc, rv, byName, func() {
-				next := extractEndpointsFromMap(byName, ns, svc, portName, r.opts.DefaultPort)
-				if !endpointsEqual(cur, next) {
-					cur = next
-					select {
-					case ch <- naming.Event{Endpoints: cloneEndpoints(cur)}:
-					case <-ctx.Done():
-					case <-r.stopCtx.Done():
-					}
-				}
-			})
+			res := r.streamWatch(watchCtx, ns, svc, rv, byName, func() { emit() })
 			watchCancel()
 
 			if r.isDone(ctx) {
 				return
 			}
-			rv = nextRV
-			if relist {
-				fresh, lErr := r.listSlices(ctx, ns, svc)
-				if lErr == nil {
-					clear(byName)
-					for _, sl := range fresh.Items {
-						byName[sl.Metadata.Name] = sl
-					}
-					rv = fresh.Metadata.ResourceVersion
-					next := extractEndpointsFromMap(byName, ns, svc, portName, r.opts.DefaultPort)
-					if !endpointsEqual(cur, next) {
-						cur = next
-						select {
-						case ch <- naming.Event{Endpoints: cloneEndpoints(cur)}:
-						case <-ctx.Done():
-							return
-						case <-r.stopCtx.Done():
-							return
-						}
-					}
-					backoff = r.opts.MinBackoff
-					continue
-				}
+			if res.nextRV != "" {
+				rv = res.nextRV
 			}
-
-			if wErr != nil || relist {
-				timer := time.NewTimer(backoff)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-r.stopCtx.Done():
-					timer.Stop()
-					return
-				}
-				backoff = min(backoff*2, r.opts.MaxBackoff)
+			if res.relist {
+				needRelist = true
+			}
+			// Always pace reconnects (a server ending streams immediately must
+			// not cause a hot loop); only a stream that delivered at least one
+			// valid frame resets the backoff.
+			if res.healthy {
+				backoff = r.opts.MinBackoff
+			}
+			if !sleep() {
+				return
 			}
 		}
 	}()
@@ -367,95 +451,123 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 	return ch, nil
 }
 
+// watchResult summarizes one watch stream attempt.
+type watchResult struct {
+	// nextRV is the resourceVersion to resume from ("" keeps the current one).
+	nextRV string
+	// relist reports that the resourceVersion is no longer valid (410 Gone or
+	// an ERROR event): the caller must rebuild state from a fresh List.
+	relist bool
+	// healthy reports the stream delivered at least one valid frame.
+	healthy bool
+	err     error
+}
+
 func (r *Registry) streamWatch(
 	ctx context.Context,
 	ns, svc, resourceVersion string,
 	byName map[string]endpointSlice,
 	onChange func(),
-) (nextRV string, needRelist bool, err error) {
-	u := r.buildSliceURL(ns, svc, true, resourceVersion)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return resourceVersion, false, err
-	}
-	r.setAuthHeaders(req)
+) (res watchResult) {
+	res.nextRV = resourceVersion
 
-	resp, err := r.client.Do(req)
+	// Watchdog: the API server ends the stream after timeoutSeconds; if no
+	// bytes at all (events or bookmarks) arrive for longer than that plus a
+	// grace period, the connection is considered stalled (e.g. a half-open
+	// TCP connection through a dead proxy) and is torn down.
+	wdCtx, wdCancel := context.WithCancel(ctx)
+	defer wdCancel()
+	idle := r.opts.WatchTimeout + watchdogGrace
+	watchdog := time.AfterFunc(idle, wdCancel)
+	defer watchdog.Stop()
+
+	resp, err := r.doGet(wdCtx, r.buildSliceURL(ns, svc, true, resourceVersion))
 	if err != nil {
-		return resourceVersion, false, err
+		res.err = err
+		return res
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusGone {
-		return "", true, nil
+		res.nextRV = ""
+		res.relist = true
+		return res
 	}
 	if resp.StatusCode != http.StatusOK {
-		return resourceVersion, false, fmt.Errorf("k8s watch HTTP %d", resp.StatusCode)
+		res.err = fmt.Errorf("k8s watch HTTP %d", resp.StatusCode)
+		return res
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	nextRV = resourceVersion
 
 	for scanner.Scan() {
+		watchdog.Reset(idle)
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
 		var ev watchEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			return nextRV, false, err
+			res.err = err
+			return res
 		}
+		res.healthy = true
 		switch ev.Type {
 		case "ERROR":
 			var st k8sStatus
 			if err := json.Unmarshal(ev.Object, &st); err == nil && st.Code == http.StatusGone {
-				return "", true, nil
+				res.nextRV = ""
+				res.relist = true
+				return res
 			}
-			return nextRV, true, fmt.Errorf("k8s watch error event: %s", string(ev.Object))
+			res.relist = true
+			res.err = fmt.Errorf("k8s watch error event: %s", string(ev.Object))
+			return res
 		case "BOOKMARK":
 			var sl endpointSlice
 			if err := json.Unmarshal(ev.Object, &sl); err == nil && sl.Metadata.ResourceVersion != "" {
-				nextRV = sl.Metadata.ResourceVersion
+				res.nextRV = sl.Metadata.ResourceVersion
 			}
 		case "ADDED", "MODIFIED":
 			var sl endpointSlice
 			if err := json.Unmarshal(ev.Object, &sl); err != nil {
-				return nextRV, false, err
+				res.err = err
+				return res
 			}
 			if sl.Metadata.ResourceVersion != "" {
-				nextRV = sl.Metadata.ResourceVersion
+				res.nextRV = sl.Metadata.ResourceVersion
 			}
 			byName[sl.Metadata.Name] = sl
 			onChange()
 		case "DELETED":
 			var sl endpointSlice
 			if err := json.Unmarshal(ev.Object, &sl); err != nil {
-				return nextRV, false, err
+				res.err = err
+				return res
 			}
 			if sl.Metadata.ResourceVersion != "" {
-				nextRV = sl.Metadata.ResourceVersion
+				res.nextRV = sl.Metadata.ResourceVersion
 			}
 			delete(byName, sl.Metadata.Name)
 			onChange()
 		}
 	}
-	if scanErr := scanner.Err(); scanErr != nil {
-		return nextRV, false, scanErr
+	res.err = scanner.Err()
+	if stderrors.Is(res.err, bufio.ErrTooLong) {
+		// Resuming at the same resourceVersion would hit the same oversized
+		// event forever: rebuild from a fresh List instead.
+		res.relist = true
 	}
-	return nextRV, false, nil
+	return res
 }
 
 func (r *Registry) listSlices(ctx context.Context, ns, svc string) (*endpointSliceList, error) {
-	u := r.buildSliceURL(ns, svc, false, "")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	resp, err := r.doGet(ctx, r.buildSliceURL(ns, svc, false, ""))
 	if err != nil {
-		return nil, errors.Wrap(errors.CodeInvalidArgument, "invalid k8s EndpointSlice URL", err)
-	}
-	r.setAuthHeaders(req)
-
-	resp, err := r.client.Do(req)
-	if err != nil {
+		if _, ok := err.(*errors.Error); ok {
+			return nil, err
+		}
 		return nil, errors.Wrap(errors.CodeUnavailable, "k8s EndpointSlice list request failed", err).
 			WithRetryable(true)
 	}
@@ -495,16 +607,51 @@ func (r *Registry) buildSliceURL(ns, svc string, watch bool, resourceVersion str
 			q.Set("resourceVersion", resourceVersion)
 		}
 		q.Set("allowWatchBookmarks", "true")
+		q.Set("timeoutSeconds", strconv.Itoa(max(1, int(r.opts.WatchTimeout/time.Second))))
 	}
 	return fmt.Sprintf("%s/apis/discovery.k8s.io/v1/namespaces/%s/endpointslices?%s",
 		r.opts.APIServer, url.PathEscape(ns), q.Encode())
 }
 
-func (r *Registry) setAuthHeaders(req *http.Request) {
-	req.Header.Set("Accept", "application/json")
-	if r.opts.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+r.opts.Token)
+// doGet issues an authenticated GET. When the token was loaded from a file
+// and the server answers 401, the token file is re-read and the request is
+// retried once (rotated projected ServiceAccount tokens).
+func (r *Registry) doGet(ctx context.Context, u string) (*http.Response, error) {
+	send := func(force bool) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, errors.Wrap(errors.CodeInvalidArgument, "invalid k8s API URL", err)
+		}
+		req.Header.Set("Accept", "application/json")
+		if tok := r.bearerToken(force); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		return r.client.Do(req)
 	}
+	resp, err := send(false)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || !r.opts.tokenFromFile {
+		return resp, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return send(true)
+}
+
+// bearerToken returns the current token, re-reading the token file when it
+// was loaded from disk and either force is set or TokenRefreshInterval elapsed.
+// A failed or empty re-read keeps the previous token.
+func (r *Registry) bearerToken(force bool) string {
+	r.tokenMu.Lock()
+	defer r.tokenMu.Unlock()
+	if r.opts.tokenFromFile && (force || time.Since(r.tokenReadAt) >= r.opts.TokenRefreshInterval) {
+		if raw, err := os.ReadFile(r.opts.TokenPath); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				r.token = tok
+			}
+		}
+		r.tokenReadAt = time.Now()
+	}
+	return r.token
 }
 
 func (r *Registry) parseTarget(target string) (ns, svc, portName string) {
@@ -600,11 +747,11 @@ type endpointSlice struct {
 }
 
 type k8sEndpoint struct {
-	Addresses  []string         `json:"addresses"`
-	Conditions k8sConditions    `json:"conditions"`
-	NodeName   *string          `json:"nodeName,omitempty"`
-	Zone       *string          `json:"zone,omitempty"`
-	TargetRef  *k8sTargetRef    `json:"targetRef,omitempty"`
+	Addresses  []string      `json:"addresses"`
+	Conditions k8sConditions `json:"conditions"`
+	NodeName   *string       `json:"nodeName,omitempty"`
+	Zone       *string       `json:"zone,omitempty"`
+	TargetRef  *k8sTargetRef `json:"targetRef,omitempty"`
 }
 
 type k8sConditions struct {
@@ -643,14 +790,27 @@ func extractEndpointsFromMap(m map[string]endpointSlice, ns, svc, portName strin
 	for _, sl := range m {
 		items = append(items, sl)
 	}
-	return extractEndpoints(items, ns, svc, portName, defaultPort)
+	// Slices lacking the requested named port contribute no endpoints; a
+	// watcher simply observes the (possibly empty) remaining set.
+	eps, _ := extractEndpoints(items, ns, svc, portName, defaultPort)
+	return eps
 }
 
-func extractEndpoints(items []endpointSlice, ns, svc, portName string, defaultPort int) []naming.Endpoint {
+// extractEndpoints returns ready endpoints. Slices without the requested
+// named port are skipped; if that leaves no endpoints at all, the missing-port
+// error is returned so callers can tell misconfiguration from an empty service.
+func extractEndpoints(items []endpointSlice, ns, svc, portName string, defaultPort int) ([]naming.Endpoint, error) {
 	var out []naming.Endpoint
+	var portErr error
 	seenAddr := make(map[string]struct{})
 	for _, sl := range items {
-		port := selectPort(sl.Ports, portName, defaultPort)
+		port, err := selectPort(sl.Ports, portName, defaultPort)
+		if err != nil {
+			if portErr == nil {
+				portErr = errors.Newf(errors.CodeNotFound, "k8s EndpointSlice %s/%s has no port named %q", ns, sl.Metadata.Name, portName)
+			}
+			continue
+		}
 		for _, ep := range sl.Endpoints {
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 				continue
@@ -700,26 +860,34 @@ func extractEndpoints(items []endpointSlice, ns, svc, portName string, defaultPo
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Address < out[j].Address
 	})
-	return out
+	if len(out) == 0 && portErr != nil {
+		return nil, portErr
+	}
+	return out, nil
 }
 
-func selectPort(ports []k8sPort, portName string, defaultPort int) int {
+// selectPort picks the slice port. An EndpointSlice without ports means "all
+// ports" and yields defaultPort. When portName is set it must match one of
+// the slice's ports; falling back to another port would silently route
+// traffic to the wrong listener, so a missing named port is an error.
+func selectPort(ports []k8sPort, portName string, defaultPort int) (int, error) {
 	if len(ports) == 0 {
-		return defaultPort
+		return defaultPort, nil
 	}
 	if portName != "" {
 		for _, p := range ports {
 			if p.Name != nil && *p.Name == portName && p.Port != nil && *p.Port > 0 {
-				return int(*p.Port)
+				return int(*p.Port), nil
 			}
 		}
+		return 0, errors.Newf(errors.CodeNotFound, "named port %q not found", portName)
 	}
 	for _, p := range ports {
 		if p.Port != nil && *p.Port > 0 {
-			return int(*p.Port)
+			return int(*p.Port), nil
 		}
 	}
-	return defaultPort
+	return defaultPort, nil
 }
 
 func cloneEndpoints(eps []naming.Endpoint) []naming.Endpoint {

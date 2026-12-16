@@ -286,9 +286,14 @@ type filterCacheKey struct {
 	sideEffect contract.SideEffect
 }
 
+// maxFilterCacheEntries caps compiled per-operation interceptor lists cached
+// per FilterChain snapshot; calls beyond the cap are matched uncached.
+const maxFilterCacheEntries = 4096
+
 type filterSnapshot struct {
-	specs []FilterSpec
-	cache sync.Map // map[filterCacheKey][]Interceptor
+	specs     []FilterSpec
+	cache     sync.Map // map[filterCacheKey][]Interceptor
+	cacheSize atomic.Int64
 }
 
 // FilterChain manages an atomic hot-reloadable snapshot of FilterSpecs with per-operation
@@ -375,7 +380,14 @@ func (c *FilterChain) Resolve(info CallInfo) []Interceptor {
 			matched = append(matched, spec.Interceptor)
 		}
 	}
-	snap.cache.Store(key, matched)
+	// Only cache calls resolved against a contract Operation: unresolved calls
+	// (e.g. Unimplemented with peer-supplied method names) would otherwise let
+	// remote input grow the cache without bound. A hard cap guards the rest.
+	if info.Operation != nil && snap.cacheSize.Load() < maxFilterCacheEntries {
+		if _, loaded := snap.cache.LoadOrStore(key, matched); !loaded {
+			snap.cacheSize.Add(1)
+		}
+	}
 	return matched
 }
 

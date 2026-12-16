@@ -35,3 +35,17 @@ func TestWholeBodyFramer(t *testing.T) {
 		t.Fatalf("expected CodeResourceExhausted on oversized write, got %v", err)
 	}
 }
+
+// TestWholeBodyZeroMaxBytesDefaults verifies maxBytes <= 0 selects the
+// transport defaults on both read and write.
+func TestWholeBodyZeroMaxBytesDefaults(t *testing.T) {
+	t.Parallel()
+	big := bytes.Repeat([]byte("a"), transport.DefaultMaxRecvMsgSize+1)
+	if _, err := wholebody.New().ReadPacket(bytes.NewReader(big), 0); errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("read: expected RESOURCE_EXHAUSTED, got %v", err)
+	}
+	big = bytes.Repeat([]byte("a"), transport.DefaultMaxSendMsgSize+1)
+	if err := wholebody.New().WritePacket(io.Discard, &transport.Packet{Payload: big}, 0); errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("write: expected RESOURCE_EXHAUSTED, got %v", err)
+	}
+}

@@ -31,15 +31,16 @@
    - `plugin/security/jwt/`：仅允许 `github.com/golang-jwt/jwt/v5`。
 3. **禁止引入第三方 RPC 框架**：除 `test/interop/` 外，任何 `.go` 与 `go.mod` 禁止出现 `google.golang.org/grpc` 或 `connectrpc.com/connect`。
 4. **`core/` 严格无环 DAG**：Level 0 → Level 5 只允许向下依赖（仅 `codec→transport`、`server→peer`、`app→plugin` 同层许可例外，详见 [architecture.md](architecture.md)）。
-5. **有界传输与解压**：自定义 Framer 与 Compressor 必须执行 `MaxRecvMsgSize`/`MaxSendMsgSize`/`MaxDecompressedSize` 并返回 `errors.CodeResourceExhausted`。
-6. **DDD 领域隔离（若存在 `internal/domain/`）**：`internal/domain/` 禁止导入 `internal/{application,interfaces,infrastructure}`、`github.com/argos-io/argos/plugin*` 及 `core/{app,client,protocol,server,transport}`。
+5. **有界传输与解压**：自定义 Framer 与 Compressor 必须执行 `MaxRecvMsgSize`/`MaxSendMsgSize`/`MaxDecompressedSize` 并返回 `errors.CodeResourceExhausted`；原生 `PacketStream` 由 `transport.LimitRecv` 统一兜底。
+6. **零环境变量依赖与严格时长**：禁止在框架与插件中读取进程环境变量（含 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*`）；所有时长配置必须带显式单位（如 `"5s"`，`0` 除外）。
+7. **DDD 领域隔离（若存在 `internal/domain/`）**：`internal/domain/` 禁止导入 `internal/{application,interfaces,infrastructure}`、`github.com/argos-io/argos/plugin*` 及 `core/{app,client,protocol,server,transport}`。
 
 ---
 
 ## 3. 标准操作 Playbooks
 
 ### Playbook A：新增业务接口与协议暴露
-1. 在 `.proto` 或 JSON Schema 定义 `Service` / `Operation`，标注 `side_effect`、`idempotent`、`sensitive` 与 HTTP/MQ 绑定。
+1. 在 `.proto` 或 JSON Schema 定义 `Service` / `Operation`，标注 `side_effect`、`idempotent`、`sensitive` 与 HTTP/MQ 绑定（注：未填写 `side_effect` 且 `idempotent == false` 的操作对 Agent 保守视为潜在破坏性操作，自动标记 `destructiveHint: true` 并在 RBAC 走破坏性保护）。
 2. 执行 `go run ./cmd/argos validate --input <schema> --json` 确认无规则冲突。
 3. 执行 `go run ./cmd/argos gen --input <schema> --out <dir> --pkg <pkg> --json`（Protobuf 实体使用 `--external-types`）。
 4. 注册业务实现时，如需单端口暴露多协议，将 `httpjson.NewProtocol()` 置于 `server.WithProtocols(...)` **末尾**，且在注册业务后调用 `mcpProto.BindServer(srv)`。
@@ -56,9 +57,9 @@
 3. 若涉及嵌套子模块依赖新增，确保该模块 `go.mod` 与引用方都具备相对 `replace` 指向并能通过 `GOWORK=off go test -C <mod> -race -count=1 ./...`。
 
 ### Playbook D：运行时排障与配置溯源
-- 排查配置未生效：`go run ./cmd/argos config explain --config <optional.yaml> --set <k=v> --json` 或请求运行中 Admin `GET /introspect/config`。
-- 排查服务契约与 Tool Schema 投影：`GET /introspect/manifest` 或 `go run ./cmd/argos inspect --addr <admin_addr> --json`。
-- 快速冒烟远端服务：`go run ./cmd/argos call --protocol connect|grpc|httpjson|binary --addr <host:port> --service <svc> --method <meth> --data '<json>' --json`。
+- 排查配置未生效：`go run ./cmd/argos config explain --config <optional.yaml> --set <k=v> --json` 或请求运行中 Admin `GET /introspect/config`（若 Admin 配置了 `Auth`，附带对应凭证头）。
+- 排查服务契约与 Tool Schema 投影：`GET /introspect/manifest` 或 `go run ./cmd/argos inspect --addr <admin_addr> --timeout 10s --json`（在线自省支持 `--timeout`，离线模式传 `--input <schema>`）。
+- 快速冒烟远端服务：`go run ./cmd/argos call --protocol httpjson|mcp-http|binary --addr <host:port> --service <svc> --method <meth> --data '<json>' --timeout 10s --json`。
 
 ---
 
@@ -79,10 +80,11 @@
 
 - 确定性退出码：
   - `0`：成功
-  - `2`：参数或配置语法/Schema 错误
-  - `3`：契约校验或 `--check` 代码生成一致性失败
-  - `4`：远端 `argos call` 返回业务/协议错误
-  - `5`：`argos doctor` 架构/依赖/DDD 边界检查失败
+  - `1`：`ExitInternal`（未分类内部错误或 I/O 失败）
+  - `2`：`ExitUsageOrConfig`（参数或配置语法/Schema 错误）
+  - `3`：`ExitValidation`（契约校验或 `--check` 代码生成一致性失败）
+  - `4`：`ExitCallError`（远端 `argos call` 返回业务/协议错误）
+  - `5`：`ExitDoctorFailed`（`argos doctor` 架构/依赖/DDD 边界检查失败）
 
 ---
 

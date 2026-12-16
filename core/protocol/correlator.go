@@ -204,19 +204,10 @@ func (f *FIFOCorrelator) Enqueue() (*FIFOPending, error) {
 	}
 	ch := make(chan pendingResult, 1)
 	f.queue = append(f.queue, ch)
-	return &FIFOPending{
-		ch: ch,
-		cancel: func() {
-			f.mu.Lock()
-			for i, item := range f.queue {
-				if item == ch {
-					f.queue = append(f.queue[:i], f.queue[i+1:]...)
-					break
-				}
-			}
-			f.mu.Unlock()
-		},
-	}, nil
+	// A cancelled waiter deliberately keeps its queue slot: the peer still
+	// answers in order, and the buffered channel absorbs that reply so it is
+	// never misdelivered to the next waiter.
+	return &FIFOPending{ch: ch}, nil
 }
 
 // ResolveNext delivers pkt to the oldest queued waiter.

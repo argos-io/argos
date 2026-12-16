@@ -104,4 +104,3 @@ func TestMetadataRouterAndConsistentHash(t *testing.T) {
 		t.Fatalf("expected ConsistentHash to distribute keys across endpoints, saw %+v", seen)
 	}
 }
-

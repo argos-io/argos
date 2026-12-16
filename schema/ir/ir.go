@@ -360,7 +360,7 @@ func GenerateToolsManifest(doc *contract.Document) ([]byte, error) {
 				OutputSchema: op.OutputSchema,
 				Annotations: map[string]bool{
 					"readOnlyHint":    op.SideEffect == contract.SideEffectReadOnly,
-					"destructiveHint": op.SideEffect == contract.SideEffectDestructive,
+					"destructiveHint": op.IsPotentiallyDestructiveForAgent(),
 					"idempotentHint":  op.Idempotent,
 				},
 			})

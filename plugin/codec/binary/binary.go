@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"io"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -116,9 +115,9 @@ func (p *Protocol) NewFramer() transport.Framer {
 	return lengthprefixed.Framer{}
 }
 
-func (p *Protocol) Codec() codec.EnvelopeCodec        { return p.codec }
-func (p *Protocol) CodecRegistry() *codec.Registry    { return p.reg }
-func (p *Protocol) Handshaker() protocol.Handshaker   { return nil }
+func (p *Protocol) Codec() codec.EnvelopeCodec              { return p.codec }
+func (p *Protocol) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return p.ctrl }
 
 // ControlHandler handles L2 Ping/Pong control frames without hitting business handlers.
@@ -445,19 +444,57 @@ func parseFrame(raw []byte, maxBytes int) (ftype, flags uint8, streamID uint64, 
 
 // MuxClientTransport multiplexes unlimited concurrent RPCs over a single persistent
 // ByteStream (TCP/UDS/MemPipe) using lengthprefixed framing and ID Correlator.
+//
+// When the shared connection breaks, every call pending on it fails with a
+// retryable UNAVAILABLE error and the connection is discarded; the next call
+// transparently redials.
 type MuxClientTransport struct {
 	underlying transport.ClientTransport
 	maxRecv    int
 	maxSend    int
 
-	mu         sync.Mutex
-	closed     bool
-	connPS     transport.PacketStream
-	writeMu    sync.Mutex
-	respCorr   *protocol.Correlator[uint64]
-	pingCorr   *protocol.Correlator[uint64]
-	nextID     atomic.Uint64
-	readerDone chan struct{}
+	mu     sync.Mutex
+	closed bool
+	conn   *muxConn
+	nextID atomic.Uint64
+}
+
+// muxConn is the per-connection state of a MuxClientTransport. Correlators
+// are scoped to one connection so a broken connection can be torn down
+// without poisoning calls made on its replacement.
+type muxConn struct {
+	ps       transport.PacketStream
+	writeMu  sync.Mutex
+	respCorr *protocol.Correlator[uint64]
+	pingCorr *protocol.Correlator[uint64]
+	done     chan struct{}
+	failOnce sync.Once
+}
+
+// fail tears the connection down exactly once, rejecting all pending calls.
+func (c *muxConn) fail(err error) {
+	c.failOnce.Do(func() {
+		_ = c.ps.Close()
+		c.respCorr.Close(err)
+		c.pingCorr.Close(err)
+	})
+}
+
+func (c *muxConn) write(ctx context.Context, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.ps.WritePacket(ctx, &transport.Packet{Payload: payload})
+}
+
+// isLocalWriteRejection reports write failures raised before any byte reached
+// the wire (context already done, MaxSendMsgSize exceeded, invalid packet);
+// the shared connection is still intact after these.
+func isLocalWriteRejection(err error) bool {
+	switch errors.CodeOf(err) {
+	case errors.CodeCanceled, errors.CodeDeadlineExceeded, errors.CodeResourceExhausted, errors.CodeInvalidArgument:
+		return true
+	}
+	return false
 }
 
 // NewMuxClientTransport creates a multiplexed PacketStream transport over underlying ByteStream ClientTransport.
@@ -466,8 +503,6 @@ func NewMuxClientTransport(underlying transport.ClientTransport) *MuxClientTrans
 		underlying: underlying,
 		maxRecv:    transport.DefaultMaxRecvMsgSize,
 		maxSend:    transport.DefaultMaxSendMsgSize,
-		respCorr:   protocol.NewCorrelator[uint64](),
-		pingCorr:   protocol.NewCorrelator[uint64](),
 	}
 }
 
@@ -477,37 +512,54 @@ func (m *MuxClientTransport) OpenByteStream(context.Context, transport.Target, t
 	return nil, errors.New(errors.CodeUnimplemented, "MuxClientTransport exposes multiplexed PacketStreams")
 }
 
-func (m *MuxClientTransport) ensureConn(ctx context.Context, target transport.Target) (transport.PacketStream, error) {
+func (m *MuxClientTransport) ensureConn(ctx context.Context, target transport.Target) (*muxConn, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New(errors.CodeUnavailable, "mux client transport closed")
 	}
-	if m.connPS != nil {
-		return m.connPS, nil
+	if m.conn != nil {
+		return m.conn, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.From(err)
 	}
 	// Dial with background context so connection survives individual request ctx cancellation.
 	bs, err := m.underlying.OpenByteStream(context.Background(), target, transport.StreamHead{Scheme: "argos-bin"})
 	if err != nil {
 		return nil, err
 	}
-	ps := transport.Frame(bs, lengthprefixed.Framer{}, m.maxRecv, m.maxSend)
-	m.connPS = ps
-	m.readerDone = make(chan struct{})
-	go m.readLoop(ps, m.readerDone)
-	return ps, nil
+	c := &muxConn{
+		ps:       transport.Frame(bs, lengthprefixed.Framer{}, m.maxRecv, m.maxSend),
+		respCorr: protocol.NewCorrelator[uint64](),
+		pingCorr: protocol.NewCorrelator[uint64](),
+		done:     make(chan struct{}),
+	}
+	m.conn = c
+	go m.readLoop(c)
+	return c, nil
 }
 
-func (m *MuxClientTransport) readLoop(ps transport.PacketStream, done chan struct{}) {
-	defer close(done)
+// connLost discards c (if it is still current) and fails its pending calls
+// with a retryable UNAVAILABLE error so callers may retry on a fresh dial.
+func (m *MuxClientTransport) connLost(c *muxConn, cause error) {
+	m.mu.Lock()
+	if m.conn == c {
+		m.conn = nil
+	}
+	m.mu.Unlock()
+	err := errors.Wrap(errors.CodeUnavailable, "mux connection lost", cause).
+		WithDomain(errors.DomainProtocol).
+		WithRetryable(true)
+	c.fail(err)
+}
+
+func (m *MuxClientTransport) readLoop(c *muxConn) {
+	defer close(c.done)
 	for {
-		pkt, err := ps.ReadPacket(context.Background())
+		pkt, err := c.ps.ReadPacket(context.Background())
 		if err != nil {
-			if err == io.EOF {
-				err = errors.New(errors.CodeUnavailable, "mux connection closed")
-			}
-			m.respCorr.Close(err)
-			m.pingCorr.Close(err)
+			m.connLost(c, err)
 			return
 		}
 		if len(pkt.Payload) < headerLength || string(pkt.Payload[:4]) != magicBytes {
@@ -517,50 +569,51 @@ func (m *MuxClientTransport) readLoop(ps transport.PacketStream, done chan struc
 		sid := binary.BigEndian.Uint64(pkt.Payload[7:15])
 		switch ftype {
 		case FramePong:
-			m.pingCorr.Resolve(sid, pkt)
+			c.pingCorr.Resolve(sid, pkt)
 		case FrameResponse:
-			m.respCorr.Resolve(sid, pkt)
+			c.respCorr.Resolve(sid, pkt)
 		}
 	}
 }
 
 // SendPing sends an L2 FramePing over the multiplexed connection and awaits FramePong.
 func (m *MuxClientTransport) SendPing(ctx context.Context, target transport.Target) error {
-	ps, err := m.ensureConn(ctx, target)
+	c, err := m.ensureConn(ctx, target)
 	if err != nil {
 		return err
 	}
 	sid := m.nextID.Add(1)
-	pending, err := m.pingCorr.Register(sid)
+	pending, err := c.pingCorr.Register(sid)
 	if err != nil {
 		return err
 	}
-	pingBytes := encodeRawFrame(FramePing, 0, sid, nil, nil)
-	m.writeMu.Lock()
-	err = ps.WritePacket(ctx, &transport.Packet{Payload: pingBytes})
-	m.writeMu.Unlock()
-	if err != nil {
+	if err := c.write(ctx, encodeRawFrame(FramePing, 0, sid, nil, nil)); err != nil {
 		pending.Cancel()
-		return err
+		if isLocalWriteRejection(err) {
+			return err
+		}
+		m.connLost(c, err)
+		return errors.Wrap(errors.CodeUnavailable, "mux ping write failed", err).
+			WithDomain(errors.DomainProtocol).WithRetryable(true)
 	}
 	_, err = pending.Wait(ctx)
 	return err
 }
 
 func (m *MuxClientTransport) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
-	ps, err := m.ensureConn(ctx, target)
+	c, err := m.ensureConn(ctx, target)
 	if err != nil {
 		return nil, err
 	}
 	sid := m.nextID.Add(1)
-	pending, err := m.respCorr.Register(sid)
+	pending, err := c.respCorr.Register(sid)
 	if err != nil {
 		return nil, err
 	}
 	return &muxPacketStream{
 		ctx:     ctx,
 		mux:     m,
-		connPS:  ps,
+		conn:    c,
 		sid:     sid,
 		head:    head,
 		pending: pending,
@@ -574,17 +627,16 @@ func (m *MuxClientTransport) Close(ctx context.Context) error {
 		return nil
 	}
 	m.closed = true
-	ps := m.connPS
-	done := m.readerDone
+	c := m.conn
+	m.conn = nil
 	m.mu.Unlock()
 
-	if ps != nil {
-		_ = ps.Close()
-	}
-	m.respCorr.Close(errors.New(errors.CodeUnavailable, "mux transport closed"))
-	m.pingCorr.Close(errors.New(errors.CodeUnavailable, "mux transport closed"))
-	if done != nil {
-		<-done
+	if c != nil {
+		c.fail(errors.New(errors.CodeUnavailable, "mux transport closed").WithDomain(errors.DomainProtocol))
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+		}
 	}
 	if m.underlying != nil {
 		return m.underlying.Close(ctx)
@@ -595,19 +647,19 @@ func (m *MuxClientTransport) Close(ctx context.Context) error {
 type muxPacketStream struct {
 	ctx     context.Context
 	mux     *MuxClientTransport
-	connPS  transport.PacketStream
+	conn    *muxConn
 	sid     uint64
 	head    transport.StreamHead
 	pending *protocol.Pending[uint64]
 	once    sync.Once
 }
 
-func (s *muxPacketStream) Context() context.Context                         { return s.ctx }
-func (s *muxPacketStream) Head() transport.StreamHead                       { return s.head }
+func (s *muxPacketStream) Context() context.Context                              { return s.ctx }
+func (s *muxPacketStream) Head() transport.StreamHead                            { return s.head }
 func (s *muxPacketStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (s *muxPacketStream) Trailers() message.Metadata                       { return nil }
-func (s *muxPacketStream) WriteTrailers(message.Metadata) error             { return nil }
-func (s *muxPacketStream) CloseWrite() error                                { return nil }
+func (s *muxPacketStream) Trailers() message.Metadata                            { return nil }
+func (s *muxPacketStream) WriteTrailers(message.Metadata) error                  { return nil }
+func (s *muxPacketStream) CloseWrite() error                                     { return nil }
 
 func (s *muxPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
 	if pkt == nil || len(pkt.Payload) < headerLength {
@@ -616,12 +668,14 @@ func (s *muxPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet
 	cp := bytes.Clone(pkt.Payload)
 	binary.BigEndian.PutUint64(cp[7:15], s.sid)
 
-	s.mux.writeMu.Lock()
-	err := s.connPS.WritePacket(ctx, &transport.Packet{Payload: cp})
-	s.mux.writeMu.Unlock()
-	if err != nil {
+	if err := s.conn.write(ctx, cp); err != nil {
 		s.pending.Cancel()
-		return err
+		if isLocalWriteRejection(err) {
+			return err
+		}
+		s.mux.connLost(s.conn, err)
+		return errors.Wrap(errors.CodeUnavailable, "mux write failed", err).
+			WithDomain(errors.DomainProtocol).WithRetryable(true)
 	}
 	return nil
 }

@@ -21,6 +21,11 @@ type ServerTransport struct {
 
 	mu     sync.Mutex
 	closed bool
+	// conns tracks every accepted connection that still has a running
+	// handler; the channel is closed when that handler returns.
+	conns map[net.Conn]chan struct{}
+	// cancelConns cancels the context handed to connection handlers.
+	cancelConns context.CancelFunc
 }
 
 // Listen creates a ServerTransport immediately bound to network ("tcp", "unix", etc.) and address.
@@ -35,6 +40,7 @@ func Listen(network, address string) (*ServerTransport, error) {
 	return &ServerTransport{
 		network:  network,
 		listener: ln,
+		conns:    make(map[net.Conn]chan struct{}),
 	}, nil
 }
 
@@ -45,14 +51,29 @@ func (s *ServerTransport) Addr() string {
 	return s.listener.Addr().String()
 }
 
+// Serve accepts connections until ctx is cancelled or Close is called.
+// Cancelling ctx is a hard stop: the listener and every open connection are
+// closed immediately. Graceful draining is performed via Close(ctx).
+// Serve returns only after every connection handler has returned.
 func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
 	if s.listener == nil {
 		return errors.New(errors.CodeFailedPrecondition, "tcp ServerTransport listener is nil")
 	}
 
-	stopWatcher := context.AfterFunc(ctx, func() {
-		_ = s.Close(context.Background())
-	})
+	// Handler contexts keep the Serve ctx values and cancellation, and are
+	// additionally cancelled when Close force-closes lingering connections.
+	connCtx, cancelConns := context.WithCancel(ctx)
+	defer cancelConns()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.cancelConns = cancelConns
+	s.mu.Unlock()
+
+	stopWatcher := context.AfterFunc(ctx, s.forceStop)
 	defer stopWatcher()
 
 	var wg sync.WaitGroup
@@ -70,11 +91,27 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 			return errors.Wrap(errors.CodeUnavailable, "accept failed", err)
 		}
 
+		done := make(chan struct{})
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.conns[conn] = done
+		s.mu.Unlock()
+
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+				close(done)
+			}()
 			bs := &connByteStream{
-				ctx:  ctx,
+				ctx:  connCtx,
 				conn: c,
 				head: transport.StreamHead{
 					Scheme: s.network,
@@ -84,7 +121,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 					},
 				},
 			}
-			onStream(ctx, bs)
+			onStream(connCtx, bs)
 		}(conn)
 	}
 }
@@ -93,17 +130,67 @@ func (s *ServerTransport) ServePackets(context.Context, func(context.Context, tr
 	return errors.New(errors.CodeUnimplemented, "tcptransport is a native ByteStream transport")
 }
 
-func (s *ServerTransport) Close(context.Context) error {
+// Close stops accepting new connections and waits for in-flight connection
+// handlers to return until ctx is done; it then cancels handler contexts and
+// force-closes the remaining connections so shutdown is always bounded by ctx.
+func (s *ServerTransport) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if s.listener != nil {
-		return s.listener.Close()
+	pending := make([]chan struct{}, 0, len(s.conns))
+	for _, done := range s.conns {
+		pending = append(pending, done)
 	}
-	return nil
+	s.mu.Unlock()
+
+	var closeErr error
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+			closeErr = errors.Wrap(errors.CodeInternal, "failed to close tcp listener", err)
+		}
+	}
+
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			s.forceStop()
+			if closeErr != nil {
+				return closeErr
+			}
+			return errors.From(ctx.Err())
+		}
+	}
+	return closeErr
+}
+
+// forceStop closes the listener, cancels handler contexts and closes every
+// tracked connection without waiting.
+func (s *ServerTransport) forceStop() {
+	s.mu.Lock()
+	s.closed = true
+	cancel := s.cancelConns
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 // ClientTransport dials TCP or UDS connections returning transport.ByteStreams.
@@ -129,6 +216,9 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 	}
 	conn, err := c.dialer.DialContext(ctx, netw, target.Address)
 	if err != nil {
+		if ae := errors.From(err); ae.Code == errors.CodeCanceled || ae.Code == errors.CodeDeadlineExceeded {
+			return nil, ae
+		}
 		return nil, errors.Wrap(errors.CodeUnavailable, "tcp dial failed", err).WithRetryable(true)
 	}
 	h := head.Clone()
@@ -158,8 +248,13 @@ type connByteStream struct {
 	ctx  context.Context
 	conn net.Conn
 
-	mu       sync.Mutex
-	head     transport.StreamHead
+	mu sync.Mutex
+	// head is the inbound/connection head (addresses, scheme) returned by
+	// Head(); it is never overwritten so remote_addr stays available.
+	head transport.StreamHead
+	// respHead records the last head passed to WriteHead. Raw TCP has no
+	// out-of-band head channel, so it is not transmitted.
+	respHead transport.StreamHead
 	trailers message.Metadata
 }
 
@@ -173,7 +268,7 @@ func (s *connByteStream) Head() transport.StreamHead {
 
 func (s *connByteStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.mu.Lock()
-	s.head = head.Clone()
+	s.respHead = head.Clone()
 	s.mu.Unlock()
 	return nil
 }
@@ -202,6 +297,12 @@ func (s *connByteStream) CloseWrite() error {
 	return nil
 }
 
+// Close closes the connection. It is idempotent and safe to call
+// concurrently with Read/Write (which then fail); closing an already-closed
+// connection (e.g. force-closed by ServerTransport.Close) returns nil.
 func (s *connByteStream) Close() error {
-	return s.conn.Close()
+	if err := s.conn.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+		return errors.Wrap(errors.CodeInternal, "tcp close failed", err)
+	}
+	return nil
 }

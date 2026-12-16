@@ -324,7 +324,7 @@ func TestConnectLoopbackPOSTGETTimeoutAndStreaming(t *testing.T) {
 		t.Fatalf("non-idempotent GET failed: %v", err)
 	}
 	_ = badGetResp.Body.Close()
-	if badGetResp.StatusCode != 404 {
+	if badGetResp.StatusCode != 501 {
 		t.Fatalf("expected error status on non-idempotent GET, got %d", badGetResp.StatusCode)
 	}
 

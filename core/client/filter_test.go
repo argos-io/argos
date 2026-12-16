@@ -58,13 +58,13 @@ type mockClientPS struct {
 	fail error
 }
 
-func (m *mockClientPS) Context() context.Context            { return m.ctx }
-func (m *mockClientPS) Head() transport.StreamHead          { return m.head }
+func (m *mockClientPS) Context() context.Context                              { return m.ctx }
+func (m *mockClientPS) Head() transport.StreamHead                            { return m.head }
 func (m *mockClientPS) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (m *mockClientPS) Trailers() message.Metadata          { return nil }
-func (m *mockClientPS) WriteTrailers(message.Metadata) error { return nil }
-func (m *mockClientPS) CloseWrite() error                   { return nil }
-func (m *mockClientPS) Close() error                        { return nil }
+func (m *mockClientPS) Trailers() message.Metadata                            { return nil }
+func (m *mockClientPS) WriteTrailers(message.Metadata) error                  { return nil }
+func (m *mockClientPS) CloseWrite() error                                     { return nil }
+func (m *mockClientPS) Close() error                                          { return nil }
 func (m *mockClientPS) WritePacket(_ context.Context, pkt *transport.Packet) error {
 	if m.fail != nil {
 		return m.fail
@@ -106,7 +106,7 @@ func (t *mockClientTr) OpenPacketStream(ctx context.Context, target transport.Ta
 	}
 	return &mockClientPS{ctx: ctx, head: head, resp: make(chan *transport.Packet, 4), fail: fail}, nil
 }
-func (t *mockClientTr) IsSingleSession() bool     { return false }
+func (t *mockClientTr) IsSingleSession() bool       { return false }
 func (t *mockClientTr) Close(context.Context) error { return nil }
 
 type seqRegistry struct {

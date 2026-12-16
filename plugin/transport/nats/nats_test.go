@@ -250,6 +250,7 @@ func TestNATSCloudEventsAsyncRequestReply(t *testing.T) {
 		natstransport.WithURL(url),
 		natstransport.WithSubject(reqSubject),
 		natstransport.WithQueueGroup("rpc-workers"),
+		natstransport.WithAllowedReplyPrefixes(replySubject),
 	)
 	if err != nil {
 		t.Fatalf("NewServerTransport failed: %v", err)

@@ -42,11 +42,28 @@ func WithEntries(entries ...KeyEntry) Option {
 	}
 }
 
+// DelegationHeader is the client-supplied metadata key that may carry the
+// human principal an Agent acts on behalf of. It is ignored unless explicitly
+// trusted via WithTrustedDelegationHeader / config key "trust_delegation_header".
+const DelegationHeader = "x-delegated-by"
+
+// WithTrustedDelegationHeader opts in to copying the client-supplied
+// x-delegated-by header into Identity.DelegatedBy for authenticated Agent
+// principals. The header is unauthenticated input (any key holder can set any
+// value), so enable it only when the key holder is trusted to assert
+// delegation (e.g. a first-party gateway that already verified the human).
+func WithTrustedDelegationHeader(trust bool) Option {
+	return func(a *Authenticator) {
+		a.trustDelegation = trust
+	}
+}
+
 // Authenticator validates API keys with constant-time comparison and supports hot key rotation.
 type Authenticator struct {
-	mu         sync.RWMutex
-	headerName string
-	entries    []KeyEntry
+	mu              sync.RWMutex
+	headerName      string
+	entries         []KeyEntry
+	trustDelegation bool
 }
 
 var (
@@ -87,6 +104,12 @@ func (a *Authenticator) Reload(_ context.Context, cfg config.Decoder) error {
 		a.headerName = h
 		a.mu.Unlock()
 	}
+	if _, ok := cfg.Get("trust_delegation_header"); ok {
+		trust := cfg.Bool("trust_delegation_header", false)
+		a.mu.Lock()
+		a.trustDelegation = trust
+		a.mu.Unlock()
+	}
 	return nil
 }
 
@@ -94,6 +117,7 @@ func (a *Authenticator) Authenticate(_ context.Context, meta map[string][]string
 	a.mu.RLock()
 	headerName := a.headerName
 	entries := a.entries
+	trustDelegation := a.trustDelegation
 	a.mu.RUnlock()
 
 	raw := lookupHeader(meta, headerName)
@@ -122,8 +146,13 @@ func (a *Authenticator) Authenticate(_ context.Context, meta map[string][]string
 	}
 
 	id := cloneIdentity(matched.Identity)
-	if del := lookupHeader(meta, "x-delegated-by"); del != "" {
-		id.DelegatedBy = del
+	// x-delegated-by is caller-controlled: by default the configured identity
+	// is authoritative and the header is ignored (prevents spoofed audit
+	// trails). Only trusted Agent keys may assert a delegating principal.
+	if trustDelegation && id.Type == security.PrincipalAgent {
+		if del := strings.TrimSpace(lookupHeader(meta, DelegationHeader)); del != "" {
+			id.DelegatedBy = del
+		}
 	}
 	return &id, nil
 }

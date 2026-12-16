@@ -4,8 +4,11 @@ package peer
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -141,6 +144,24 @@ func WithPacketFilterChain(chain *transport.PacketFilterChain) Option {
 	}
 }
 
+// WithLogger sets the logger used for recovered handler panics.
+func WithLogger(logger *slog.Logger) Option {
+	return func(p *Peer) {
+		if logger != nil {
+			p.logger = logger
+		}
+	}
+}
+
+// WithExposeInternalErrors controls whether UNKNOWN / INTERNAL / DATA_LOSS
+// messages, Detail.Debug payloads and causes are sent to the remote peer
+// verbatim. Default false (sanitized via errors.Sanitize, original logged).
+func WithExposeInternalErrors(expose bool) Option {
+	return func(p *Peer) {
+		p.exposeInternal = expose
+	}
+}
+
 // WithClassifier customizes correlation ID extraction for non-Argos protocols (e.g. JSON-RPC id).
 func WithClassifier(fn Classifier) Option {
 	return func(p *Peer) { p.classifier = fn }
@@ -170,6 +191,9 @@ type Peer struct {
 	readyOnce sync.Once
 	readyCh   chan struct{}
 	readyErr  error
+	logger    *slog.Logger
+
+	exposeInternal bool
 }
 
 // New creates a new symmetric Peer over ps using proto.
@@ -252,7 +276,7 @@ func (p *Peer) Handle(spec *contract.OperationSpec, h pipeline.Handler) error {
 		return errors.New(errors.CodeInvalidArgument, "peer: handler cannot be nil")
 	}
 	if err := p.contracts.Register(spec); err != nil {
-		return errors.Wrap(errors.CodeAlreadyExists, "peer: failed to register contract", err)
+		return registerError("peer: failed to register contract", err)
 	}
 	p.mu.Lock()
 	p.handlers[spec.Operation.FullMethod()] = h
@@ -277,6 +301,7 @@ func (p *Peer) Run(ctx context.Context) error {
 	}
 
 	p.ps = p.packetFilters.WrapPacketStream(p.ps, p.proto.Name(), "", "")
+	p.ps = transport.LimitRecv(p.ps, p.proto.CodecRegistry().EffectiveMaxRecvSize())
 
 	if hs := p.proto.Handshaker(); hs != nil {
 		var (
@@ -299,18 +324,39 @@ func (p *Peer) Run(ctx context.Context) error {
 	}
 	p.markReady(nil)
 
+	// Inbound handler ctx: cancelled when the connection breaks (read error
+	// other than a clean io.EOF); handlers are still awaited before Run returns.
+	handlerCtx, cancelHandlers := context.WithCancel(ctx)
+	defer cancelHandlers()
 	defer func() {
 		p.inFlight.Wait()
 	}()
+	// Framed streams block in the transport reader without observing ctx;
+	// closing the stream on cancellation honors Run's "until ctx cancels" contract.
+	stopCancelWatch := context.AfterFunc(ctx, func() { _ = p.ps.Close() })
+	defer stopCancelWatch()
 
 	for {
 		pkt, err := p.ps.ReadPacket(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				p.correlator.Close(errors.From(ctx.Err()))
+				return nil
+			}
+			if err == io.EOF {
+				p.correlator.Close(errors.Wrap(errors.CodeUnavailable, "peer connection closed", err).
+					WithDomain(errors.DomainFramework).WithRetryable(true))
+				return nil
+			}
+			cancelHandlers()
 			p.correlator.Close(err)
-			if err == io.EOF || errors.CodeOf(err) == errors.CodeCanceled {
+			if errors.CodeOf(err) == errors.CodeCanceled {
 				return nil
 			}
 			return err
+		}
+		if pkt == nil {
+			continue
 		}
 
 		if ch := p.proto.ControlHandler(); ch != nil {
@@ -333,7 +379,7 @@ func (p *Peer) Run(ctx context.Context) error {
 		p.inFlight.Add(1)
 		go func(inPkt *transport.Packet, id string) {
 			defer p.inFlight.Done()
-			p.handleInboundPacket(ctx, inPkt, id)
+			p.handleInboundPacket(handlerCtx, inPkt, id)
 		}(pkt, corrID)
 	}
 }
@@ -363,10 +409,19 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 	callInfo := p.buildCallInfo(pipeline.StagePeerOutbound, env, spec, sess)
 	callCtx := pipeline.WithCallInfo(ctx, callInfo)
 
+	// A caller-pinned correlation id is honored; otherwise every attempt
+	// (e.g. retries re-invoking base) gets a fresh id so a late reply to an
+	// abandoned attempt can never resolve a newer one.
+	pinnedCorrID := env.Meta.Get(HeaderCorrelationID)
+
 	base := func(callCtx context.Context, reqEnv *message.Envelope) (*message.Envelope, error) {
-		if reqEnv.Meta == nil {
-			reqEnv.Meta = make(message.Metadata)
+		// Never mutate the caller's envelope metadata.
+		attemptEnv := *reqEnv
+		attemptEnv.Meta = reqEnv.Meta.Clone()
+		if attemptEnv.Meta == nil {
+			attemptEnv.Meta = make(message.Metadata)
 		}
+		reqEnv = &attemptEnv
 		if reqEnv.Pattern == message.PatternOneWay {
 			pkt, err := p.proto.Codec().EncodeRequest(callCtx, reqEnv, spec, p.proto.CodecRegistry())
 			if err != nil {
@@ -384,11 +439,11 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 			return nil, nil
 		}
 
-		corrID := reqEnv.Meta.Get(HeaderCorrelationID)
+		corrID := pinnedCorrID
 		if corrID == "" {
 			corrID = fmt.Sprintf("p-%d", p.nextSeq.Add(1))
-			reqEnv.Meta.Set(HeaderCorrelationID, corrID)
 		}
+		reqEnv.Meta.Set(HeaderCorrelationID, corrID)
 		reqEnv.Meta.Set(HeaderFrameKind, KindRequest)
 
 		pending, err := p.correlator.Register(corrID)
@@ -494,7 +549,7 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 	}
 
 	wrapped := p.inboundChain.WrapUnary(callInfo, h)
-	respEnv, respErr := wrapped(callCtx, env)
+	respEnv, respErr := p.callUnary(callCtx, wrapped, env, callInfo)
 	if env.Pattern == message.PatternOneWay {
 		return
 	}
@@ -542,7 +597,7 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 			respEnv.Meta.Set(HeaderCorrelationID, corrID)
 		}
 	}
-	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, respErr, spec, p.proto.CodecRegistry())
+	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, p.wireErr(ctx, respErr), spec, p.proto.CodecRegistry())
 	if err != nil {
 		return
 	}
@@ -569,4 +624,50 @@ func defaultClassifier(pkt *transport.Packet) (string, bool) {
 	id := pkt.Headers.Get(HeaderCorrelationID)
 	isResp := pkt.Headers.Get(HeaderFrameKind) == KindResponse
 	return id, isResp
+}
+
+// registerError maps contract.Registry sentinel errors onto canonical codes.
+func registerError(msg string, err error) error {
+	if stderrors.Is(err, contract.ErrInvalidSpec) {
+		return errors.Wrap(errors.CodeInvalidArgument, msg, err)
+	}
+	return errors.Wrap(errors.CodeAlreadyExists, msg, err)
+}
+
+// callUnary invokes an inbound handler chain with a last-resort panic guard so
+// a handler panic becomes INTERNAL instead of crashing the process.
+func (p *Peer) callUnary(ctx context.Context, h pipeline.Handler, env *message.Envelope, info pipeline.CallInfo) (resp *message.Envelope, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger := p.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("argos: recovered peer handler panic",
+				"service", info.Service, "method", info.Method, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			resp, err = nil, errors.New(errors.CodeInternal, "internal error").WithDomain(errors.DomainFramework)
+		}
+	}()
+	return h(ctx, env)
+}
+
+// wireErr sanitizes errors sent to the remote peer unless exposeInternal is set.
+func (p *Peer) wireErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if p.exposeInternal {
+		return err
+	}
+	pub := errors.Sanitize(err)
+	if errors.IsOpaque(pub.Code) {
+		logger := p.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		ci, _ := pipeline.CallInfoFromContext(ctx)
+		logger.Error("argos: internal error returned to peer",
+			"service", ci.Service, "method", ci.Method, "code", pub.Code.String(), "error", err.Error())
+	}
+	return pub
 }

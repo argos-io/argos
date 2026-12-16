@@ -3,6 +3,7 @@
 package ratelimit
 
 import (
+	"container/list"
 	"context"
 	"sync"
 	"time"
@@ -12,116 +13,257 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/plugin/governance/internal/cfgval"
 )
 
-// Policy configures token-bucket QPS and concurrent request limits.
+const (
+	// maxRetryAfter caps the RetryAfter hint advertised on token exhaustion.
+	maxRetryAfter = time.Hour
+	// DefaultMaxKeys caps per-key buckets via LRU eviction.
+	DefaultMaxKeys = 10_000
+	// DefaultIdleTTL evicts inactive per-key buckets after this idle period.
+	DefaultIdleTTL = 10 * time.Minute
+)
+
+// Policy configures token-bucket QPS, concurrency limits, and optional per-key bounds.
 type Policy struct {
-	Rate          float64 // Tokens per second (<= 0 disables token bucket).
-	Burst         int     // Bucket capacity (>= 1 when Rate > 0).
-	MaxConcurrent int     // Max active in-flight calls (<= 0 disables concurrency cap).
+	Rate          float64       // Tokens per second (<= 0 disables token bucket).
+	Burst         int           // Bucket capacity (>= 1 when Rate > 0).
+	MaxConcurrent int           // Max active in-flight calls (<= 0 disables concurrency cap).
+	MaxKeys       int           // Max tracked keys for per-key limiting before LRU eviction (default 10000).
+	IdleTTL       time.Duration // Evict idle per-key buckets after this duration (default 10m).
+	// KeyFunc, when non-nil, partitions rate/concurrency limits per extracted key
+	// inside Interceptor(). Returning "" falls back to the shared default bucket.
+	KeyFunc func(ctx context.Context, req *message.Envelope) string
+}
+
+type bucketState struct {
+	key        string
+	tokens     float64
+	last       time.Time
+	inFlight   int
+	lastAccess time.Time
+	lruElem    *list.Element
 }
 
 // Limiter enforces Policy atomically and safely across goroutines.
+// It supports both a zero-allocation shared bucket (Allow) and bounded per-key
+// buckets with LRU + idle TTL eviction (AllowKey / Policy.KeyFunc).
 type Limiter struct {
 	mu       sync.Mutex
 	policy   Policy
-	tokens   float64
-	last     time.Time
-	inFlight int
+	def      bucketState
+	entries  map[string]*bucketState
+	lru      *list.List
 	allowed  int64
 	rejected int64
 }
 
-// New constructs an isolated Limiter.
-func New(policy Policy) *Limiter {
+func normalizePolicy(policy Policy) Policy {
 	if policy.Rate > 0 && policy.Burst <= 0 {
 		policy.Burst = 1
 	}
+	if policy.MaxKeys <= 0 {
+		policy.MaxKeys = DefaultMaxKeys
+	}
+	if policy.IdleTTL <= 0 {
+		policy.IdleTTL = DefaultIdleTTL
+	}
+	return policy
+}
+
+// New constructs an isolated Limiter.
+func New(policy Policy) *Limiter {
+	p := normalizePolicy(policy)
+	now := time.Now()
 	return &Limiter{
-		policy: policy,
-		tokens: float64(policy.Burst),
-		last:   time.Now(),
+		policy: p,
+		def: bucketState{
+			tokens:     float64(p.Burst),
+			last:       now,
+			lastAccess: now,
+		},
+		entries: make(map[string]*bucketState),
+		lru:     list.New(),
 	}
 }
 
 // UpdatePolicy hot-swaps the rate and concurrency parameters without losing current bucket headroom.
 func (l *Limiter) UpdatePolicy(policy Policy) {
-	if policy.Rate > 0 && policy.Burst <= 0 {
-		policy.Burst = 1
-	}
+	policy = normalizePolicy(policy)
 	now := time.Now()
 	l.mu.Lock()
 	prevRate := l.policy.Rate
-	l.refillLocked(now)
-	l.policy = policy
-	if prevRate <= 0 && policy.Rate > 0 {
-		l.tokens = float64(policy.Burst)
-	} else if policy.Burst > 0 && l.tokens > float64(policy.Burst) {
-		l.tokens = float64(policy.Burst)
+	if policy.KeyFunc == nil {
+		policy.KeyFunc = l.policy.KeyFunc
 	}
+	l.refillBucketLocked(&l.def, now)
+	for _, b := range l.entries {
+		l.refillBucketLocked(b, now)
+	}
+	l.policy = policy
+	adjust := func(b *bucketState) {
+		if prevRate <= 0 && policy.Rate > 0 {
+			b.tokens = float64(policy.Burst)
+		} else if policy.Burst > 0 && b.tokens > float64(policy.Burst) {
+			b.tokens = float64(policy.Burst)
+		}
+	}
+	adjust(&l.def)
+	for _, b := range l.entries {
+		adjust(b)
+	}
+	l.evictLocked(now)
 	l.mu.Unlock()
 }
 
-// Reload implements plugin.Reloader for dynamic limit tuning.
+// Reload implements plugin.Reloader for dynamic limit tuning. cfg fully replaces the
+// current Policy (absent keys reset to zero); malformed values return a canonical
+// CodeInvalidArgument error and leave the current Policy untouched.
 func (l *Limiter) Reload(_ context.Context, cfg config.Decoder) error {
-	l.UpdatePolicy(policyFromDecoder(cfg))
+	p, err := policyFromDecoder(Policy{}, cfg)
+	if err != nil {
+		return err
+	}
+	l.UpdatePolicy(p)
 	return nil
 }
 
-func (l *Limiter) refillLocked(now time.Time) {
+func (l *Limiter) refillBucketLocked(b *bucketState, now time.Time) {
 	if l.policy.Rate <= 0 {
-		l.last = now
+		b.last = now
 		return
 	}
-	if now.After(l.last) {
-		elapsed := now.Sub(l.last).Seconds()
-		l.tokens += elapsed * l.policy.Rate
+	if now.After(b.last) {
+		elapsed := now.Sub(b.last).Seconds()
+		b.tokens += elapsed * l.policy.Rate
 		burst := float64(max(1, l.policy.Burst))
-		if l.tokens > burst {
-			l.tokens = burst
+		if b.tokens > burst {
+			b.tokens = burst
 		}
-		l.last = now
+		b.last = now
 	}
 }
 
-// Allow attempts to acquire a token and concurrency slot.
+func (l *Limiter) evictLocked(now time.Time) {
+	if len(l.entries) == 0 {
+		return
+	}
+	// 1. Evict idle buckets past IdleTTL (never evict keys with active in-flight calls).
+	for el := l.lru.Back(); el != nil; {
+		prev := el.Prev()
+		b := el.Value.(*bucketState)
+		if now.Sub(b.lastAccess) < l.policy.IdleTTL {
+			break
+		}
+		if b.inFlight == 0 {
+			l.lru.Remove(el)
+			delete(l.entries, b.key)
+		}
+		el = prev
+	}
+	// 2. Enforce MaxKeys LRU cap while preserving keys with active in-flight calls.
+	if len(l.entries) <= l.policy.MaxKeys {
+		return
+	}
+	for el := l.lru.Back(); el != nil && len(l.entries) > l.policy.MaxKeys; {
+		prev := el.Prev()
+		b := el.Value.(*bucketState)
+		if b.inFlight == 0 {
+			l.lru.Remove(el)
+			delete(l.entries, b.key)
+		}
+		el = prev
+	}
+}
+
+func (l *Limiter) getOrCreateBucketLocked(key string, now time.Time) *bucketState {
+	if b, ok := l.entries[key]; ok {
+		b.lastAccess = now
+		if b.lruElem != nil {
+			l.lru.MoveToFront(b.lruElem)
+		}
+		return b
+	}
+	b := &bucketState{
+		key:        key,
+		tokens:     float64(l.policy.Burst),
+		last:       now,
+		lastAccess: now,
+	}
+	b.lruElem = l.lru.PushFront(b)
+	l.entries[key] = b
+	l.evictLocked(now)
+	return b
+}
+
+// Allow attempts to acquire a token and concurrency slot on the shared default bucket.
 // When permitted, callers MUST invoke the returned release function upon completion.
 func (l *Limiter) Allow() (release func(), retryAfter time.Duration, ok bool) {
+	return l.AllowKey("")
+}
+
+// AllowKey attempts to acquire a token and concurrency slot for key (empty key uses
+// the shared default bucket). Per-key state is bounded by Policy.MaxKeys and Policy.IdleTTL.
+// When permitted, callers MUST invoke the returned release function upon completion.
+func (l *Limiter) AllowKey(key string) (release func(), retryAfter time.Duration, ok bool) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.policy.MaxConcurrent > 0 && l.inFlight >= l.policy.MaxConcurrent {
+	var b *bucketState
+	if key == "" {
+		b = &l.def
+	} else {
+		b = l.getOrCreateBucketLocked(key, now)
+	}
+
+	if l.policy.MaxConcurrent > 0 && b.inFlight >= l.policy.MaxConcurrent {
 		l.rejected++
 		return nil, 50 * time.Millisecond, false
 	}
 
 	if l.policy.Rate > 0 {
-		l.refillLocked(now)
-		if l.tokens < 1.0 {
-			waitSec := (1.0 - l.tokens) / l.policy.Rate
-			wait := time.Duration(waitSec * float64(time.Second))
+		l.refillBucketLocked(b, now)
+		if b.tokens < 1.0 {
+			waitNanos := (1.0 - b.tokens) / l.policy.Rate * float64(time.Second)
+			// Clamp in the float domain: tiny rates would overflow time.Duration.
+			wait := maxRetryAfter
+			if waitNanos < float64(maxRetryAfter) {
+				wait = time.Duration(waitNanos)
+			}
 			if wait < time.Millisecond {
 				wait = time.Millisecond
 			}
 			l.rejected++
 			return nil, wait, false
 		}
-		l.tokens -= 1.0
+		b.tokens -= 1.0
 	}
 
-	l.inFlight++
+	b.inFlight++
 	l.allowed++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
-			if l.inFlight > 0 {
-				l.inFlight--
+			if b.inFlight > 0 {
+				b.inFlight--
 			}
+			b.lastAccess = time.Now()
 			l.mu.Unlock()
 		})
 	}, 0, true
+}
+
+func (l *Limiter) keyFor(ctx context.Context, req *message.Envelope) string {
+	l.mu.Lock()
+	fn := l.policy.KeyFunc
+	l.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return fn(ctx, req)
 }
 
 // Interceptor returns a pipeline.Interceptor enforcing this Limiter on Unary and Stream calls.
@@ -129,7 +271,7 @@ func (l *Limiter) Interceptor() pipeline.Interceptor {
 	return pipeline.FuncInterceptor{
 		Unary: func(next pipeline.Handler) pipeline.Handler {
 			return func(ctx context.Context, req *message.Envelope) (*message.Envelope, error) {
-				release, wait, ok := l.Allow()
+				release, wait, ok := l.AllowKey(l.keyFor(ctx, req))
 				if !ok {
 					return nil, errors.New(errors.CodeResourceExhausted, "rate limit exceeded").
 						WithDomain(errors.DomainFramework).
@@ -143,7 +285,7 @@ func (l *Limiter) Interceptor() pipeline.Interceptor {
 		},
 		Stream: func(next pipeline.StreamHandler) pipeline.StreamHandler {
 			return func(ctx context.Context, s pipeline.Stream) error {
-				release, wait, ok := l.Allow()
+				release, wait, ok := l.AllowKey(l.keyFor(ctx, nil))
 				if !ok {
 					return errors.New(errors.CodeResourceExhausted, "concurrency/rate limit exceeded").
 						WithDomain(errors.DomainFramework).
@@ -163,13 +305,15 @@ func (l *Limiter) Inspect() any {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.refillLocked(now)
+	l.evictLocked(now)
+	l.refillBucketLocked(&l.def, now)
 	return map[string]any{
 		"rate":           l.policy.Rate,
 		"burst":          l.policy.Burst,
 		"max_concurrent": l.policy.MaxConcurrent,
-		"tokens":         l.tokens,
-		"in_flight":      l.inFlight,
+		"tokens":         l.def.tokens,
+		"in_flight":      l.def.inFlight,
+		"tracked_keys":   len(l.entries),
 		"allowed":        l.allowed,
 		"rejected":       l.rejected,
 	}
@@ -182,7 +326,11 @@ func Descriptor() *plugin.Descriptor {
 		Version:     "0.1.0",
 		Description: "Standard zero-dep token bucket and concurrency rate limiter",
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
-			return &filterPlugin{defaultPolicy: policyFromDecoder(cfg)}, nil
+			p, err := policyFromDecoder(Policy{}, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return &filterPlugin{defaultPolicy: p}, nil
 		},
 	}
 }
@@ -190,50 +338,138 @@ func Descriptor() *plugin.Descriptor {
 type filterPlugin struct {
 	defaultPolicy Policy
 	mu            sync.RWMutex
-	instances     []*Limiter
+	instances     []*filter
 }
 
+var (
+	_ plugin.FilterFactory = (*filterPlugin)(nil)
+	_ plugin.Inspector     = (*filterPlugin)(nil)
+)
+
+// NewFilter creates a Limiter-backed filter. Per-rule cfg keys overlay the plugin-level defaults.
 func (fp *filterPlugin) NewFilter(_ context.Context, cfg config.Decoder) (pipeline.Interceptor, error) {
-	p := fp.defaultPolicy
-	if cfg != nil {
-		p = policyFromDecoder(cfg)
+	p, err := policyFromDecoder(fp.defaultPolicy, cfg)
+	if err != nil {
+		return nil, err
 	}
 	lim := New(p)
+	f := &filter{owner: fp, lim: lim, ic: lim.Interceptor()}
 	fp.mu.Lock()
-	fp.instances = append(fp.instances, lim)
+	fp.instances = append(fp.instances, f)
 	fp.mu.Unlock()
-	return lim.Interceptor(), nil
+	return f, nil
+}
+
+func (fp *filterPlugin) remove(f *filter) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	for i, cur := range fp.instances {
+		if cur == f {
+			fp.instances = append(fp.instances[:i], fp.instances[i+1:]...)
+			return
+		}
+	}
 }
 
 func (fp *filterPlugin) Inspect() any {
 	fp.mu.RLock()
 	defer fp.mu.RUnlock()
 	if len(fp.instances) == 1 {
-		return fp.instances[0].Inspect()
+		return fp.instances[0].lim.Inspect()
 	}
 	out := make([]any, len(fp.instances))
-	for i, lim := range fp.instances {
-		out[i] = lim.Inspect()
+	for i, f := range fp.instances {
+		out[i] = f.lim.Inspect()
 	}
 	return out
 }
 
-func policyFromDecoder(cfg config.Decoder) Policy {
-	var p Policy
+// filter is the managed Interceptor handed to *app.App. It implements plugin.Reloader
+// so config changes retune the existing Limiter in place (no new instance per reload),
+// plugin.Inspector for /introspect, and plugin.Stopper so retired filters are dropped
+// from the owning plugin's instance list.
+type filter struct {
+	owner *filterPlugin
+	lim   *Limiter
+	ic    pipeline.Interceptor
+}
+
+var (
+	_ pipeline.Interceptor = (*filter)(nil)
+	_ plugin.Reloader      = (*filter)(nil)
+	_ plugin.Inspector     = (*filter)(nil)
+	_ plugin.Stopper       = (*filter)(nil)
+)
+
+func (f *filter) WrapUnary(next pipeline.Handler) pipeline.Handler { return f.ic.WrapUnary(next) }
+
+func (f *filter) WrapStream(next pipeline.StreamHandler) pipeline.StreamHandler {
+	return f.ic.WrapStream(next)
+}
+
+// Reload validates cfg (overlaid on the plugin defaults) and swaps the policy in place.
+func (f *filter) Reload(_ context.Context, cfg config.Decoder) error {
+	p, err := policyFromDecoder(f.owner.defaultPolicy, cfg)
+	if err != nil {
+		return err
+	}
+	f.lim.UpdatePolicy(p)
+	return nil
+}
+
+func (f *filter) Inspect() any { return f.lim.Inspect() }
+
+func (f *filter) Stop(context.Context) error {
+	f.owner.remove(f)
+	return nil
+}
+
+// policyFromDecoder overlays keys present in cfg onto base, rejecting malformed values
+// with a canonical CodeInvalidArgument error.
+func policyFromDecoder(base Policy, cfg config.Decoder) (Policy, error) {
+	p := base
 	if cfg == nil {
-		return p
+		return p, nil
 	}
-	if v, ok := cfg.Get("rate"); ok {
-		switch tv := v.(type) {
-		case float64:
-			p.Rate = tv
-		case int:
-			p.Rate = float64(tv)
-		case int64:
-			p.Rate = float64(tv)
+	if f, ok, err := cfgval.Float(cfg, "rate"); err != nil {
+		return Policy{}, err
+	} else if ok {
+		if f < 0 {
+			return Policy{}, cfgval.Invalid("rate", "must not be negative (0 disables the token bucket)")
 		}
+		p.Rate = f
 	}
-	p.Burst = cfg.Int("burst", 0)
-	p.MaxConcurrent = cfg.Int("max_concurrent", 0)
-	return p
+	if n, ok, err := cfgval.Int(cfg, "burst"); err != nil {
+		return Policy{}, err
+	} else if ok {
+		if n < 0 {
+			return Policy{}, cfgval.Invalid("burst", "must not be negative")
+		}
+		p.Burst = n
+	}
+	if n, ok, err := cfgval.Int(cfg, "max_concurrent"); err != nil {
+		return Policy{}, err
+	} else if ok {
+		if n < 0 {
+			return Policy{}, cfgval.Invalid("max_concurrent", "must not be negative (0 disables the concurrency cap)")
+		}
+		p.MaxConcurrent = n
+	}
+	if n, ok, err := cfgval.Int(cfg, "max_keys"); err != nil {
+		return Policy{}, err
+	} else if ok {
+		if n < 0 {
+			return Policy{}, cfgval.Invalid("max_keys", "must not be negative")
+		}
+		p.MaxKeys = n
+	}
+	if d, ok, err := cfgval.Duration(cfg, "idle_ttl"); err != nil {
+		return Policy{}, err
+	} else if ok {
+		if d < 0 {
+			return Policy{}, cfgval.Invalid("idle_ttl", "must not be negative")
+		}
+		p.IdleTTL = d
+	}
+	return p, nil
 }

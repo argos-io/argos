@@ -152,11 +152,11 @@ func runDemo(ctx context.Context) (map[string]any, error) {
 	evCanceled := <-rt.canceledEvts
 
 	return map[string]any{
-		"order_id":        canceled.OrderID,
-		"final_status":    canceled.Status,
-		"event_created":   evCreated,
-		"event_canceled":  evCanceled,
-		"broker_acked":    rt.broker.AckedCount(),
+		"order_id":       canceled.OrderID,
+		"final_status":   canceled.Status,
+		"event_created":  evCreated,
+		"event_canceled": evCanceled,
+		"broker_acked":   rt.broker.AckedCount(),
 	}, nil
 }
 

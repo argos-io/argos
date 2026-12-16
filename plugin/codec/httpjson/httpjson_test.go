@@ -23,11 +23,11 @@ import (
 )
 
 type createOrderReq struct {
-	OrgID     string `json:"org_id"`
-	DryRun    bool   `json:"dry_run"`
-	TraceTag  string `json:"trace_tag"`
-	Item      string `json:"item"`
-	Quantity  int    `json:"quantity"`
+	OrgID    string `json:"org_id"`
+	DryRun   bool   `json:"dry_run"`
+	TraceTag string `json:"trace_tag"`
+	Item     string `json:"item"`
+	Quantity int    `json:"quantity"`
 }
 
 func (r *createOrderReq) BindParam(source contract.ParamSource, name string, values []string) error {

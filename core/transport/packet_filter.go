@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+
+	"github.com/argos-io/argos/core/errors"
 )
 
 // PacketDirection identifies whether a PacketFilter intercepts inbound reads or outbound writes.
@@ -215,7 +217,9 @@ func (c *PacketFilterChain) resolve(protocol string, dir PacketDirection) []Pack
 	return out
 }
 
-// WrapPacketStream wraps ps with c's active filters. If no filters are configured, ps is returned directly.
+// WrapPacketStream wraps ps with c's active filters. If no filters are configured
+// at wrap time, ps is returned directly (zero overhead); filters installed later
+// via Replace therefore only apply to streams opened after the reload.
 func (c *PacketFilterChain) WrapPacketStream(ps PacketStream, protocol, peerAddr, localAddr string) PacketStream {
 	if c == nil || ps == nil || !c.HasFilters() {
 		return ps
@@ -237,11 +241,25 @@ type filteredPacketStream struct {
 	localAddr string
 }
 
+// ReadPacket runs inbound filters. A filter returning (nil, nil) drops the
+// packet; the stream then transparently reads the next one.
 func (f *filteredPacketStream) ReadPacket(ctx context.Context) (*Packet, error) {
-	filters := f.chain.resolve(f.protocol, PacketDirectionInbound)
-	if len(filters) == 0 {
-		return f.PacketStream.ReadPacket(ctx)
+	for {
+		filters := f.chain.resolve(f.protocol, PacketDirectionInbound)
+		if len(filters) == 0 {
+			return f.PacketStream.ReadPacket(ctx)
+		}
+		pkt, err := f.readFiltered(ctx, filters)
+		if pkt != nil || err != nil {
+			return pkt, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.From(err)
+		}
 	}
+}
+
+func (f *filteredPacketStream) readFiltered(ctx context.Context, filters []PacketFilter) (*Packet, error) {
 	info := PacketInfo{
 		Direction: PacketDirectionInbound,
 		Protocol:  f.protocol,

@@ -12,16 +12,16 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/errors` | `Code`、`Domain`、`Detail`、`Error` | `CodeOK` ~ `CodeUnauthenticated`（16 个规范码对齐 gRPC/Connect）、`DomainFramework`、`DomainProtocol`、`DomainBusiness`、`New`、`Newf`、`Wrap`、`From`、`CodeOf`、`IsRetryable`、`ParseCode` |
+| `core/errors` | `Code`、`Domain`、`Detail`、`Error` | `CodeOK` ~ `CodeUnauthenticated`（16 个规范码对齐 gRPC/Connect）、`DomainFramework`、`DomainProtocol`、`DomainBusiness`、`New`、`Newf`、`Wrap`、`From`、`CodeOf`、`IsRetryable`、`ParseCode`、`PublicMessage`、`IsOpaque`、`Sanitize` |
 | `core/message` | `Pattern`、`Metadata`、`SessionView`、`Delivery`、`NackOptions`、`Envelope` | `PatternUnary` / `PatternOneWay` / `PatternServerStream` / `PatternClientStream` / `PatternBidiStream`、`EnsureMetadata` |
-| `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry` |
-| `core/security` | `PrincipalType`、`Identity`、`Action`、`Authenticator`、`Authorizer`、`Redactor` | `PrincipalAnonymous` / `PrincipalHuman` / `PrincipalService` / `PrincipalAgent`、`WithIdentity`、`IdentityFromContext` |
+| `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry`、`(*Operation).IsPotentiallyDestructiveForAgent` |
+| `core/security` | `PrincipalType`、`Identity`、`Action`（含 `Idempotent`）、`Authenticator`、`Authorizer`、`Redactor` | `PrincipalAnonymous` / `PrincipalHuman` / `PrincipalService` / `PrincipalAgent`、`WithIdentity`、`IdentityFromContext` |
 
 ### Level 1（配置、可观测与命名抽象）
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/config` | `SourceKind`、`Mutability`、`FieldMeta`、`Entry`、`Decoder`、`Parser`、`Store` | `SourceDefault` / `SourceFile` / `SourceEnv` / `SourceFlag` / `SourceOverride`、`MutabilityStatic` / `MutabilityDynamic`、`NewStore` |
+| `core/config` | `SourceKind`、`Mutability`、`FieldMeta`、`Entry`、`Decoder`（`Duration` 返回 `(time.Duration, error)`）、`Parser`、`Store` | `SourceDefault` / `SourceFile` / `SourceFlag` / `SourceOverride`（零环境变量层）、`MutabilityStatic` / `MutabilityDynamic`、`NewStore`、`NewMapDecoder`、`ParseDuration`、`IsSensitiveName`、`(*Store).MarkSensitive`、`MaxListIndex` |
 | `core/telemetry` | `SpanKind`、`Attr`、`SpanContext`、`Span`、`Tracer`、`Meter`、`Propagator`、`Provider` | `WithSpanContext`、`SpanContextFromContext`、`WrapSlogHandler`、`NoopProvider` |
 | `core/naming` | `Endpoint`、`Event`、`Feedback`、`Registry`、`Router`、`LoadBalancer`、`Selector` | `Selector.Pick` / `Selector.Feedback` |
 
@@ -29,7 +29,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/transport` | `StreamHead`、`Packet`、`ByteStream`、`PacketStream`、`Framer`、`Target`、`ServerTransport`、`ClientTransport`、`PacketDirection`、`PacketInfo`、`PacketHandler`、`PacketFilter`、`FuncPacketFilter`、`PacketMatcher`、`PacketFilterSpec`、`PacketFilterChain` | `DefaultMaxRecvMsgSize` / `DefaultMaxSendMsgSize`、`WithStreamHead`、`StreamHeadFromContext`、`Frame`、`PeekByteStream`、`PacketDirectionInbound`/`Outbound`、`SortPacketFilterSpecs`、`NewPacketFilterChain` |
+| `core/transport` | `StreamHead`、`Packet`、`ByteStream`、`PacketStream`、`Framer`、`Target`、`ServerTransport`、`ClientTransport`、`PacketDirection`、`PacketInfo`、`PacketHandler`、`PacketFilter`、`FuncPacketFilter`、`PacketMatcher`、`PacketFilterSpec`、`PacketFilterChain` | `DefaultMaxRecvMsgSize` / `DefaultMaxSendMsgSize`、`WithStreamHead`、`StreamHeadFromContext`、`Frame`、`LimitRecv`、`PeekByteStream`、`PacketDirectionInbound`/`Outbound`、`SortPacketFilterSpecs`、`NewPacketFilterChain` |
 | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`Registry`、`EnvelopeCodec`、`IdentityCompressor`、`RawSerializer`<br>可选流扩展：`StreamHeadResolver`、`StreamFinalizer`、`StreamEOFHandler`、`StreamHeadPreparer` | `NewRegistry` |
 | `core/pipeline` | `Handler`、`Middleware`、`Stream`、`StreamHandler`、`StreamMiddleware`、`Interceptor`、`FuncInterceptor`<br>编排扩展：`Stage`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter` | `StageServer`、`StageClientLogical`、`StageClientAttempt`、`StagePeerInbound`、`StagePeerOutbound`、`PriorityRecovery`..`PriorityRedact`、`WithStreamContext`、`WithCallInfo`、`CallInfoFromContext`、`Chain`、`ChainStream`、`NewFilterChain` |
 
@@ -45,16 +45,16 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数 |
 | :--- | :--- | :--- |
-| `core/server` | `Option`、`Server` | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithLogger`、`WithTelemetry` |
-| `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
-| `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithClassifier` |
+| `core/server` | `Option`、`Server` | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
+| `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`CloseStream`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
+| `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithClassifier`、`WithLogger`、`WithExposeInternalErrors` |
 
 ### Level 5（静态插件与容器）
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
 | `core/plugin` | `Kind`、`Ref`、`Instance`、`Resolver`、`Factory`、`Descriptor`、`Catalog`<br>生命周期/扩展：`Starter`、`ReadyChecker`、`Reloader`、`Stopper`、`Inspector`、`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` | `KindTransport`/`Framer`/`Codec`/`Serializer`/`Compressor`/`Interceptor`/`Filter`/`Registry`/`Router`/`LoadBalancer`/`ConfigSource`/`Telemetry`/`Security`/`Admin`、`NewCatalog`、`TopoSort` |
-| `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`、`WithEnabledPlugins`、`WithPluginInstance`、`WithServers`、`WithClient`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
+| `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`、`WithEnabledPlugins`（自动拉起传递 `DependsOn` 依赖）、`WithPluginInstance`、`WithServers`、`WithClient`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
 
 ---
 
@@ -64,31 +64,31 @@
 
 | 能力域 | Import 路径 | 核心导出 |
 | :--- | :--- | :--- |
-| **Transport** | `plugin/transport/http` | `Listen`、`NewClientTransport`、`WithProtocols(http1, http2, h2c)`、`WithTLS`、`WithClientTLS`、`WithForceH2C` |
+| **Transport** | `plugin/transport/http` | `Listen`、`NewClientTransport`、`WithProtocols(http1, http2, h2c)`、`WithTLS`、`WithReadHeaderTimeout`、`WithIdleTimeout`、`WithMaxHeaderBytes`、`WithClientTLS`、`WithForceH2C` |
 | | `plugin/transport/tcp` | `Listen(network, addr)`、`NewClientTransport(defaultNetwork)`（支持 TCP 与 UDS） |
 | | `plugin/transport/stdio` | `NewServer(r, w)`、`NewClient(r, w)` |
 | **Codec** | `plugin/codec/grpc` | `NewProtocol(opts...)`（原生支持 gRPC + gRPC-Web；`WithRegistry`、`WithWebMode`、`WithCodecName`、`WithCompressor`、`WithForceH2C`） |
 | | `plugin/codec/connect` | `NewProtocol(opts...)`（Connect Unary POST/GET + Connect Streaming） |
-| | `plugin/codec/httpjson` | `NewProtocol(opts...)`（HTTP/REST `ParamBinder` + `WithClientSSE()`） |
-| | `plugin/codec/mcp` | `NewStdioProtocol`、`NewStreamableHTTPProtocol`、`BindServer`、`WithServerInfo`、`WithToolLookup` |
+| | `plugin/codec/httpjson` | `NewProtocol(opts...)`（严格声明式 `HTTP.Params` + `ParamBinder` + `WithClientSSE()`） |
+| | `plugin/codec/mcp` | `NewStdioProtocol`、`NewStreamableHTTPProtocol`、`BindServer`、`WithServerInfo`、`WithToolLookup`、`WithSessionIdleTTL`、`WithMaxSessions`、`WithAllowedOrigins`、`WithRequireSession` |
 | | `plugin/codec/binary` | `NewProtocol(opts...)`、`WithMuxClient`、`NewMuxClientTransport` |
 | | `plugin/codec/cloudevents` | `NewProtocol(source, reg)`、`NewRequestReplyClient` |
 | | `plugin/codec/json` / `gzip` | `jsoncodec.Serializer{}` / `gzipcodec.Compressor{}`（含 `MaxDecompressedSize` 防护） |
 | **Framer** | `plugin/framer/{lengthprefixed,ndjson,sse,wholebody}` | 各协议帧切分器（统一强制执行 `MaxRecvMsgSize` / `MaxSendMsgSize`） |
 | **Governance** | `plugin/governance/recovery` | `New(logger)` |
 | | `plugin/governance/timeout` | `ClientInterceptor(defaultTimeout)`、`ServerInterceptor(defaultTimeout, maxTimeout)` |
-| | `plugin/governance/retry` | `ClientInterceptor(Policy{...})` |
+| | `plugin/governance/retry` | `ClientInterceptor(Policy{..., MaxRetryAfter})`、`DefaultMaxRetryAfter` |
 | | `plugin/governance/hedging` | `ClientInterceptor(Policy{...})` |
-| | `plugin/governance/breaker` | `New(Policy{...})`、`Descriptor()`、`(*Breaker).Interceptor()`、`(*Breaker).StateOf` |
-| | `plugin/governance/ratelimit` | `New(Policy{...})`、`Descriptor()`、`(*Limiter).UpdatePolicy`、`(*Limiter).Reload` |
-| | `plugin/governance/errmap` | `Is`、`As[T]`、`Func`、`New(rules...)`、`(*Mapper).WithFallback`、`Map`、`Interceptor`、`Filters` |
+| | `plugin/governance/breaker` | `New(Policy{..., Buckets, MaxKeys, IdleTTL})`、`Descriptor()`、`(*Breaker).Interceptor()`、`(*Breaker).StateOf` |
+| | `plugin/governance/ratelimit` | `New(Policy{..., KeyFunc, MaxKeys, IdleTTL})`、`Descriptor()`、`(*Limiter).AllowKey`、`(*Limiter).UpdatePolicy`、`(*Limiter).Reload` |
+| | `plugin/governance/errmap` | `Is`、`As[T]`、`Func`、`GenericMessage`、`New(rules...)`、`(*Mapper).WithFallback`、`Map`、`Interceptor`、`Filters` |
 | **Naming** | `plugin/naming/static` | `NewRegistry`、`RoundRobin{}`、`NewP2CEWMA()`、`NewMetadataRouter(rules...)`、`NewConsistentHash(metaKey, replicas)` |
 | | `plugin/naming/dns` | `NewRegistry(opts...)` |
-| **Security** | `plugin/security/apikey` | `NewAuthenticator(opts...)`、`ServerInterceptor(auth)` |
+| **Security** | `plugin/security/apikey` | `NewAuthenticator(opts...)`、`WithTrustedDelegationHeader`、`ServerInterceptor(auth)` |
 | | `plugin/security/mtls` | `NewReloader(cert, cas)` |
-| | `plugin/security/rbac` | `NewAuthorizer(opts...)`、`WithRules`、`WithAgentApprovalHook`、`ServerInterceptor` |
+| | `plugin/security/rbac` | `NewAuthorizer(opts...)`、`WithRules`、`WithAgentApprovalHook`、`WithLogger`、`ServerInterceptor` |
 | | `plugin/security/redact` | `Mask`、`NewRedactor(extraFields...)` |
-| **Admin** | `plugin/admin` | `NewServer(Options{ListenAddr, App, GovernanceProviders, EnablePprof})` |
+| **Admin** | `plugin/admin` | `NewServer(Options{ListenAddr, App, GovernanceProviders, EnablePprof, Auth, Logger})` |
 
 ---
 
@@ -97,14 +97,14 @@
 | 模块目录 & Import 前缀 | 外部依赖约束 | 核心导出 |
 | :--- | :--- | :--- |
 | `plugin/codec/proto` | 仅 `google.golang.org/protobuf` | `Serializer{}`、`JSONSerializer{}`、`NewRegistry()`、`NewGRPCProtocol`、`NewGRPCWebProtocol`、`NewConnectProtocol`、Detail/Any 编解码助手 |
-| `plugin/config/yaml` | 仅 `gopkg.in/yaml.v3` | `Parser{}`（`config.Parser`）、`ReloadFile(ctx, target, path)` |
-| `plugin/telemetry/otel` | OpenTelemetry SDK (`v1.48.0`) | `NewProvider(Options{...})`、`ServerInterceptor(tp, redactor)`、`ClientInterceptor(tp, redactor)` |
-| `plugin/transport/ws` | `github.com/coder/websocket` | `Listen`、`NewClientTransport`、`Descriptor()`、`NewConnectProtocol`（RFC 008 `connectrpc.1+proto`/`+json`） |
-| `plugin/transport/nats` | `nats.go`（测试用 `nats-server/v2`） | `NewServerTransport`、`NewClientTransport`、`Descriptor()`（Core NATS + JetStream `Delivery`） |
-| `plugin/transport/kafka` | `franz-go`（测试用 `kfake`） | `NewServerTransport`、`NewClientTransport`、`Descriptor()`（Consumer Group `CommitRecords` `Delivery`） |
-| `plugin/naming/k8s` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`NewInCluster(opts...)`、`Descriptor()`（K8s `EndpointSlice` List + Watch） |
-| `plugin/naming/etcd` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`Descriptor()`（etcd v3 HTTP/JSON KV/Lease/Watch） |
-| `plugin/security/jwt` | 仅 `github.com/golang-jwt/jwt/v5` | `NewAuthenticator`、`NewFromConfig`、`ServerInterceptor`、`Descriptor()`、`(*Authenticator).RefreshJWKS`、`(*Authenticator).Filters` |
+| `plugin/config/yaml` | 仅 `gopkg.in/yaml.v3` | `MaxConfigSize`、`Parser{}`（`config.Parser`，16 MiB 上限 + 单文档校验）、`ReloadFile(ctx, target, path)` |
+| `plugin/telemetry/otel` | OpenTelemetry SDK (`v1.48.0`) | `NewProvider(Options{..., Sampler, SpanLimits, Logger})`、`WithRequestBodyLogging`、`ServerInterceptor(tp, redactor, opts...)`、`ClientInterceptor(tp, redactor)`（零 `OTEL_*` 环境变量隐式读取） |
+| `plugin/transport/ws` | `github.com/coder/websocket` | `Listen`、`WithAllowedOrigins`、`NewClientTransport`、`Descriptor()`、`NewConnectProtocol`（RFC 008 `connectrpc.1+proto`/`+json`） |
+| `plugin/transport/nats` | `nats.go`（测试用 `nats-server/v2`） | `NewServerTransport`、`NewClientTransport`、`WithMaxRedeliveries`、`WithAllowedReplyPrefixes`、`WithStreamUpdate`、`WithLogger`、`Descriptor()`（Core NATS + JetStream `Delivery`） |
+| `plugin/transport/kafka` | `franz-go`（测试用 `kfake`） | `NewServerTransport`、`NewClientTransport`、`WithMaxRedeliveries`、`WithAllowedReplyPrefixes`、`WithLogger`、`Descriptor()`（Consumer Group 连续水位线提交 `Delivery`） |
+| `plugin/naming/k8s` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`NewInCluster(opts...)`、`DefaultInClusterAPIServer`、`WithProxy`、`Descriptor()`（K8s `EndpointSlice` List + Watch，零环境变量读取） |
+| `plugin/naming/etcd` | **0 第三方依赖（仅标准库）** | `New(opts...)`、`WithProxy`、`Descriptor()`（etcd v3 HTTP/JSON KV/Lease/Watch，零环境变量读取） |
+| `plugin/security/jwt` | 仅 `github.com/golang-jwt/jwt/v5` | `NewAuthenticator`、`NewFromConfig`、`WithJWKSRefreshCooldown`、`WithJWKSFailureBackoff`、`ServerInterceptor`、`Descriptor()`、`(*Authenticator).RefreshJWKS`、`(*Authenticator).Filters` |
 
 ---
 

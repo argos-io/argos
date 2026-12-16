@@ -73,18 +73,18 @@ flowchart TD
 | **L0** | `core/message` | `Pattern`、`Metadata`、`Envelope`、`Delivery`、`SessionView`（只读视图） | 仅 Go 标准库 |
 | **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec` | 仅 Go 标准库 |
 | **L0** | `core/security` | `Identity`（`Human`/`Service`/`Agent`）与 `Context` 存取辅助、RBAC/Redact 接口 | 仅 Go 标准库 |
-| **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 与 `ARGOS_*` 环境变量覆盖、`Source` 溯源 | L0 |
+| **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 覆盖（零环境变量层）、严格 `Duration` 单位解析、敏感路径掩码与 `Source` 溯源 | L0 |
 | **L1** | `core/telemetry` | 极简可观测钩子与 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
 | **L1** | `core/naming` | `Endpoint`、`Registry`、`Router`、`LoadBalancer`、`Selector` 接口 | L0 |
-| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`、`Frame()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
+| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`、`Frame()` 与 `LimitRecv()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
 | **L2** | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`EnvelopeCodec`、`Registry`（含大小上限保护） | L0 (`errors`, `message`, `contract`), L2 (`transport`) |
 | **L2** | `core/pipeline` | `Handler`、`Stream`、`Interceptor`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter`、`WithStreamContext` | L0 (`errors`, `message`, `contract`), L1 (`naming`) |
 | **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`envelope5`、`binmeta` | L0–L2 |
-| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke`/单向通知与注册 `Handle` 响应反向请求） | L0–L3 |
-| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定、全路径 Filter 接管与 Graceful Drain | L0–L3, `core/peer` |
-| **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离（含 `OpenStream`/`DoStream`）、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3, `core/peer` |
+| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke`/单向通知与注册 `Handle` 响应反向请求，内置 panic 兜底与错误卫生 `errors.Sanitize`） | L0–L3 |
+| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定、握手超时/单连接并发上限、错误卫生与 Graceful Drain（超时强关活跃流） | L0–L3, `core/peer` |
+| **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离（含 `OpenStream`/`DoStream`/`CloseStream`）、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3, `core/peer` |
 | **L5** | `core/plugin` | `Kind`（含 `KindFilter`）、`Ref`、`Descriptor`、`Factory`、`Catalog`、生命周期接口及 `FilterProvider`/`FilterFactory`/`PacketFilter*` | L0–L4 |
-| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动、Filter/PacketFilter 动态编排与热更、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
+| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动（自动拉起传递 `DependsOn`）、`ConfigSchema` 敏感字段自动注册、Filter/PacketFilter 动态编排与热更、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
 
 > **关键设计约束**：`security.Identity` 严格通过 `context.Context` 传递，**不写入 `message.Envelope`**；连接级只读状态通过 `core/message.SessionView` 接口挂接，避免 L0 `message` 与 L0 `security`/L3 `protocol` 产生循环依赖。
 
@@ -572,7 +572,7 @@ argos/
 │   ├── contract-and-agent-dx.md
 │   ├── governance-observability-security.md
 │   ├── testing-and-acceptance.md
-│   └── adr/                        # ADR-0001 ~ ADR-0008
+│   └── adr/                        # ADR-0001 ~ ADR-0010
 ├── core/                           # [go.mod] 0 第三方依赖（仅标准库）
 │   ├── errors/
 │   ├── message/

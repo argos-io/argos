@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -107,6 +108,43 @@ func WithPacketFilterChain(chain *transport.PacketFilterChain) Option {
 	}
 }
 
+// DefaultHandshakeTimeout bounds protocol peek, negotiation and Handshaker
+// exchange for each accepted stream.
+const DefaultHandshakeTimeout = 10 * time.Second
+
+// WithHandshakeTimeout bounds the time an accepted stream may spend in protocol
+// peek, negotiation and Handshaker exchange before it is force-closed. d <= 0
+// disables the bound. Streams whose Close is a no-op (e.g. stdio) are unaffected.
+func WithHandshakeTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		s.handshakeTimeout = d
+	}
+}
+
+// DefaultMaxConcurrentRequestsPerConn bounds concurrently executing unary
+// requests on one multiplexed connection.
+const DefaultMaxConcurrentRequestsPerConn = 1024
+
+// WithMaxConcurrentRequestsPerConn bounds concurrently executing unary requests
+// per connection. When the bound is reached the Server stops reading from that
+// connection (backpressure) until a request completes; no request is dropped.
+// n <= 0 disables the bound.
+func WithMaxConcurrentRequestsPerConn(n int) Option {
+	return func(s *Server) {
+		s.maxConnConcurrency = n
+	}
+}
+
+// WithExposeInternalErrors controls whether UNKNOWN / INTERNAL / DATA_LOSS
+// error messages, Detail.Debug payloads and causes are sent to remote callers
+// verbatim. Default false: they are replaced by errors.PublicMessage and the
+// original is logged. Enable only in development.
+func WithExposeInternalErrors(expose bool) Option {
+	return func(s *Server) {
+		s.exposeInternal = expose
+	}
+}
+
 // WithLogger sets the Server logger.
 func WithLogger(logger *slog.Logger) Option {
 	return func(s *Server) {
@@ -144,23 +182,46 @@ type Server struct {
 	unaryHandlers  map[string]pipeline.Handler
 	streamHandlers map[string]pipeline.StreamHandler
 
+	admitMu  sync.Mutex // serializes in-flight admission with the draining flip
 	draining atomic.Bool
 	inFlight sync.WaitGroup
 	serveWg  sync.WaitGroup
+
+	handshakeTimeout   time.Duration
+	maxConnConcurrency int
+	exposeInternal     bool
+
+	// baseCtx is the Server-owned parent of every connection context; it is
+	// cancelled when connections are force-closed (Drain completion/deadline
+	// or Serve ctx cancellation).
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	connMu     sync.Mutex
+	conns      map[*connToken]struct{}
+	connsShut  bool
+}
+
+// connToken tracks one live accepted stream for forced closure.
+type connToken struct {
+	close func() error
 }
 
 // New constructs an isolated Server instance.
 func New(opts ...Option) *Server {
 	s := &Server{
-		contracts:      contract.NewRegistry(),
-		negotiator:     protocol.NewNegotiator(),
-		filterChain:    pipeline.NewFilterChain(),
-		packetFilters:  transport.NewPacketFilterChain(),
-		telemetry:      telemetry.NoopProvider(nil),
-		logger:         slog.Default(),
-		unaryHandlers:  make(map[string]pipeline.Handler),
-		streamHandlers: make(map[string]pipeline.StreamHandler),
+		contracts:          contract.NewRegistry(),
+		negotiator:         protocol.NewNegotiator(),
+		filterChain:        pipeline.NewFilterChain(),
+		packetFilters:      transport.NewPacketFilterChain(),
+		telemetry:          telemetry.NoopProvider(nil),
+		logger:             slog.Default(),
+		unaryHandlers:      make(map[string]pipeline.Handler),
+		streamHandlers:     make(map[string]pipeline.StreamHandler),
+		handshakeTimeout:   DefaultHandshakeTimeout,
+		maxConnConcurrency: DefaultMaxConcurrentRequestsPerConn,
+		conns:              make(map[*connToken]struct{}),
 	}
+	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -253,7 +314,7 @@ func (s *Server) RegisterUnary(spec *contract.OperationSpec, h pipeline.Handler)
 		return errors.New(errors.CodeInvalidArgument, "RegisterUnary requires non-nil spec and handler")
 	}
 	if err := s.contracts.Register(spec); err != nil {
-		return errors.Wrap(errors.CodeAlreadyExists, "failed to register unary contract", err)
+		return registerError("failed to register unary contract", err)
 	}
 	s.mu.Lock()
 	s.unaryHandlers[spec.Operation.FullMethod()] = h
@@ -267,7 +328,7 @@ func (s *Server) RegisterStream(spec *contract.OperationSpec, h pipeline.StreamH
 		return errors.New(errors.CodeInvalidArgument, "RegisterStream requires non-nil spec and handler")
 	}
 	if err := s.contracts.Register(spec); err != nil {
-		return errors.Wrap(errors.CodeAlreadyExists, "failed to register stream contract", err)
+		return registerError("failed to register stream contract", err)
 	}
 	s.mu.Lock()
 	s.streamHandlers[spec.Operation.FullMethod()] = h
@@ -276,67 +337,178 @@ func (s *Server) RegisterStream(spec *contract.OperationSpec, h pipeline.StreamH
 }
 
 // Serve runs all configured ServerTransports until ctx cancels or transports stop.
+// If any transport fails, the remaining transports are cancelled and the first
+// error is returned. When ctx is cancelled or a transport fails, every live
+// connection is cancelled and force-closed and the Server cannot Serve again.
 func (s *Server) Serve(ctx context.Context) error {
 	if len(s.transports) == 0 {
 		return nil
 	}
-	errCh := make(chan error, len(s.transports)*2)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	s.admitMu.Lock()
+	if s.draining.Load() {
+		s.admitMu.Unlock()
+		return errors.New(errors.CodeFailedPrecondition, "server is draining; Serve refused")
+	}
+	s.connMu.Lock()
+	shut := s.connsShut
+	s.connMu.Unlock()
+	if shut {
+		s.admitMu.Unlock()
+		return errors.New(errors.CodeFailedPrecondition, "server is shut down; Serve refused")
+	}
+	s.serveWg.Add(2 * len(s.transports))
+	s.admitMu.Unlock()
+	stopForce := context.AfterFunc(ctx, s.forceCloseConns)
+	defer stopForce()
+
+	var (
+		errOnce  sync.Once
+		firstErr error
+	)
+	report := func(err error) {
+		if err == nil || errors.CodeOf(err) == errors.CodeUnimplemented || stderrors.Is(err, context.Canceled) {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
 	for _, tr := range s.transports {
 		t := tr
-		s.serveWg.Add(1)
 		go func() {
 			defer s.serveWg.Done()
-			err := t.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
+			report(t.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
 				s.handleByteStream(sCtx, bs)
-			})
-			if err != nil && errors.CodeOf(err) != errors.CodeUnimplemented && !stderrors.Is(err, context.Canceled) {
-				errCh <- err
-			}
+			}))
 		}()
-
-		s.serveWg.Add(1)
 		go func() {
 			defer s.serveWg.Done()
-			err := t.ServePackets(ctx, func(sCtx context.Context, ps transport.PacketStream) {
+			report(t.ServePackets(ctx, func(sCtx context.Context, ps transport.PacketStream) {
 				s.handlePacketStreamEntry(sCtx, ps)
-			})
-			if err != nil && errors.CodeOf(err) != errors.CodeUnimplemented && !stderrors.Is(err, context.Canceled) {
-				errCh <- err
-			}
+			}))
 		}()
 	}
 
 	s.serveWg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			return err
-		}
+	return firstErr
+}
+
+// admit registers one in-flight operation unless the server is draining.
+// Admission and the draining flip share admitMu so inFlight.Add never races
+// Drain's inFlight.Wait.
+func (s *Server) admit() bool {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	if s.draining.Load() {
+		return false
 	}
-	return nil
+	s.inFlight.Add(1)
+	return true
+}
+
+func errDraining() error {
+	return errors.New(errors.CodeUnavailable, "server is draining").
+		WithDomain(errors.DomainFramework).
+		WithRetryable(true)
 }
 
 // Drain marks the server as draining, closes all ServerTransports to stop new accepts,
-// and waits for all in-flight operations to finish or ctx to expire.
+// and waits for all in-flight operations to finish. Once in-flight work is done
+// (or ctx expires) every remaining connection — idle keep-alive, long-lived TCP,
+// abandoned streams — is cancelled and force-closed so Drain always terminates.
 func (s *Server) Drain(ctx context.Context) error {
+	s.admitMu.Lock()
 	s.draining.Store(true)
+	s.admitMu.Unlock()
 	for _, tr := range s.transports {
 		_ = tr.Close(ctx)
 	}
 
-	done := make(chan struct{})
+	inFlightDone := make(chan struct{})
 	go func() {
 		s.inFlight.Wait()
-		s.serveWg.Wait()
-		close(done)
+		close(inFlightDone)
 	}()
-
 	select {
-	case <-done:
-		return nil
+	case <-inFlightDone:
 	case <-ctx.Done():
+		s.forceCloseConns()
 		return errors.Wrap(errors.CodeDeadlineExceeded, "server drain timed out with in-flight work remaining", ctx.Err())
 	}
+
+	// No new work can be admitted; the remaining connections are idle.
+	s.forceCloseConns()
+	serveDone := make(chan struct{})
+	go func() {
+		s.serveWg.Wait()
+		close(serveDone)
+	}()
+	select {
+	case <-serveDone:
+		return nil
+	case <-ctx.Done():
+		return errors.Wrap(errors.CodeDeadlineExceeded, "server drain timed out waiting for transports to stop", ctx.Err())
+	}
+}
+
+// forceCloseConns cancels every connection context and closes every tracked
+// stream. Subsequently accepted streams are closed immediately.
+func (s *Server) forceCloseConns() {
+	s.connMu.Lock()
+	s.connsShut = true
+	toks := make([]*connToken, 0, len(s.conns))
+	for t := range s.conns {
+		toks = append(toks, t)
+	}
+	clear(s.conns)
+	s.connMu.Unlock()
+	s.baseCancel()
+	for _, t := range toks {
+		_ = t.close()
+	}
+}
+
+// trackConn registers a live stream. It returns ok=false (and the caller must
+// close the stream) once connections have been force-closed.
+func (s *Server) trackConn(closeFn func() error) (untrack func(), ok bool) {
+	tok := &connToken{close: closeFn}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.connsShut {
+		return nil, false
+	}
+	s.conns[tok] = struct{}{}
+	return func() {
+		s.connMu.Lock()
+		delete(s.conns, tok)
+		s.connMu.Unlock()
+	}, true
+}
+
+// connContext derives a connection ctx cancelled by either the transport ctx or
+// the Server-owned base ctx.
+func (s *Server) connContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(s.baseCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// handshakeGuard force-closes the stream if peek/negotiation/handshake does not
+// complete within handshakeTimeout. The returned func stops the guard and
+// reports whether the handshake finished in time.
+func (s *Server) handshakeGuard(closeFn func() error) func() bool {
+	if s.handshakeTimeout <= 0 {
+		return func() bool { return true }
+	}
+	t := time.AfterFunc(s.handshakeTimeout, func() { _ = closeFn() })
+	return t.Stop
 }
 
 func (s *Server) handleByteStream(ctx context.Context, bs transport.ByteStream) {
@@ -344,10 +516,20 @@ func (s *Server) handleByteStream(ctx context.Context, bs transport.ByteStream) 
 		return
 	}
 	defer bs.Close()
+	untrack, ok := s.trackConn(bs.Close)
+	if !ok {
+		return
+	}
+	defer untrack()
+	ctx, cancel := s.connContext(ctx)
+	defer cancel()
+	handshakeDone := s.handshakeGuard(bs.Close)
 
 	proto, peekedBS, err := s.negotiator.MatchByteStream(bs, 64)
 	if err != nil {
-		_ = bs.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{"status": "501"}})
+		if handshakeDone() {
+			_ = bs.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{"status": "501"}})
+		}
 		return
 	}
 	var framer transport.Framer
@@ -357,11 +539,12 @@ func (s *Server) handleByteStream(ctx context.Context, bs transport.ByteStream) 
 		framer = proto.NewFramer()
 	}
 	if framer == nil {
+		handshakeDone()
 		return
 	}
 	reg := proto.CodecRegistry()
 	ps := transport.Frame(peekedBS, framer, reg.EffectiveMaxRecvSize(), reg.EffectiveMaxSendSize())
-	s.servePacketStream(ctx, proto, ps)
+	s.servePacketStream(ctx, proto, ps, handshakeDone)
 }
 
 func (s *Server) handlePacketStreamEntry(ctx context.Context, ps transport.PacketStream) {
@@ -369,30 +552,60 @@ func (s *Server) handlePacketStreamEntry(ctx context.Context, ps transport.Packe
 		return
 	}
 	defer ps.Close()
+	untrack, ok := s.trackConn(ps.Close)
+	if !ok {
+		return
+	}
+	defer untrack()
+	ctx, cancel := s.connContext(ctx)
+	defer cancel()
+	handshakeDone := s.handshakeGuard(ps.Close)
 
 	proto, err := s.negotiator.MatchPacketStream(ps)
 	if err != nil {
+		handshakeDone()
 		return
 	}
-	s.servePacketStream(ctx, proto, ps)
+	s.servePacketStream(ctx, proto, ps, handshakeDone)
 }
 
-func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol, ps transport.PacketStream) {
+func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol, ps transport.PacketStream, handshakeDone func() bool) {
 	headPeer, headLocal := headAddrs(ps.Head())
 	ps = s.packetFilters.WrapPacketStream(ps, proto.Name(), headPeer, headLocal)
+	ps = transport.LimitRecv(ps, proto.CodecRegistry().EffectiveMaxRecvSize())
 	ctx = transport.WithStreamHead(ctx, ps.Head())
 
 	var session message.SessionView
 	if hs := proto.Handshaker(); hs != nil {
+		hsCtx, hsCancel := ctx, context.CancelFunc(func() {})
+		if s.handshakeTimeout > 0 {
+			hsCtx, hsCancel = context.WithTimeout(ctx, s.handshakeTimeout)
+		}
 		var err error
-		session, err = hs.ServerHandshake(ctx, ps)
+		session, err = hs.ServerHandshake(hsCtx, ps)
+		hsCancel()
 		if err != nil {
+			handshakeDone()
 			return
 		}
 	}
+	if !handshakeDone() {
+		return
+	}
+
+	// Handler ctx: cancelled when the connection breaks (a read error other
+	// than a clean io.EOF half-close). In-flight handlers are still awaited
+	// before the connection is released; cancelHandlers is deferred before
+	// connWg.Wait so it runs after the wait on clean exits.
+	ctx, cancelHandlers := context.WithCancel(ctx)
+	defer cancelHandlers()
 
 	var connWg sync.WaitGroup
 	var writeMu sync.Mutex
+	var connSem chan struct{}
+	if s.maxConnConcurrency > 0 {
+		connSem = make(chan struct{}, s.maxConnConcurrency)
+	}
 	var headWritten bool
 	defer connWg.Wait()
 
@@ -419,7 +632,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		if encTarget == nil {
 			encTarget = reqEnv
 		}
-		respPkt, encErr := proto.Codec().EncodeResponse(errCtx, encTarget, outErr, reqSpec, reg)
+		respPkt, encErr := proto.Codec().EncodeResponse(errCtx, encTarget, s.wireErr(outErr, info), reqSpec, reg)
 		if encErr == nil {
 			if cid != "" {
 				if respPkt.Headers == nil {
@@ -439,7 +652,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			writeMu.Lock()
 			hw := headWritten
 			writeMu.Unlock()
-			endPkt, encErr := sf.EncodeStreamEnd(streamCtx, ps, hw, streamErr, reqSpec, reg)
+			endPkt, encErr := sf.EncodeStreamEnd(streamCtx, ps, hw, s.wireErr(streamErr, callInfoOf(streamCtx)), reqSpec, reg)
 			if encErr == nil && endPkt != nil {
 				writeMu.Lock()
 				_ = writeResponsePacket(streamCtx, ps, endPkt, &headWritten)
@@ -448,7 +661,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			return
 		}
 		if streamErr != nil {
-			respPkt, encErr := proto.Codec().EncodeResponse(streamCtx, reqEnv, streamErr, reqSpec, reg)
+			respPkt, encErr := proto.Codec().EncodeResponse(streamCtx, reqEnv, s.wireErr(streamErr, callInfoOf(streamCtx)), reqSpec, reg)
 			if encErr == nil {
 				writeMu.Lock()
 				_ = writeResponsePacket(streamCtx, ps, respPkt, &headWritten)
@@ -477,7 +690,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			dispatchError(callCtx, callInfo, headEnv, headSpec, headErr, "", reg)
 			return
 		}
-		if headSpec != nil && isStreamingPattern(headSpec.Operation.Pattern) {
+		if headSpec != nil && headSpec.Operation != nil && isStreamingPattern(headSpec.Operation.Pattern) {
 			callInfo := buildServerCallInfo(proto.Name(), headEnv, headSpec, session, ps)
 			callCtx, cancelDl := applyDeadlineMeta(pipeline.WithCallInfo(ctx, callInfo), headEnv.Meta)
 			defer cancelDl()
@@ -492,7 +705,10 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				return
 			}
 
-			s.inFlight.Add(1)
+			if !s.admit() {
+				dispatchError(callCtx, callInfo, headEnv, headSpec, errDraining(), "", reg)
+				return
+			}
 			st := &serverPipelineStream{
 				ctx:         callCtx,
 				ps:          ps,
@@ -504,46 +720,21 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				first:       nil,
 				writeMu:     &writeMu,
 				headWritten: &headWritten,
+				control:     proto.ControlHandler(),
 			}
 			wrapped := s.filterChain.WrapStream(callInfo, streamH)
-			streamErr := wrapped(callCtx, st)
+			streamErr := s.callStream(callCtx, wrapped, st, callInfo)
 			finalizeStream(callCtx, streamErr, headEnv, headSpec, reg)
 			s.inFlight.Done()
 			return
 		}
 	}
 
-	for {
-		if s.draining.Load() {
-			return
-		}
-		pkt, err := ps.ReadPacket(ctx)
-		if err != nil {
-			var ae *errors.Error
-			if err != io.EOF && !stderrors.Is(err, context.Canceled) && stderrors.As(err, &ae) && ae.Code != errors.CodeCanceled && ae.Code != errors.CodeUnavailable {
-				reqEnv := &message.Envelope{
-					Service: ps.Head().Path,
-					Meta:    ps.Head().Headers.Clone(),
-				}
-				respPkt, encErr := proto.Codec().EncodeResponse(ctx, reqEnv, ae, nil, proto.CodecRegistry())
-				if encErr == nil {
-					writeMu.Lock()
-					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
-					writeMu.Unlock()
-				}
-			}
-			return
-		}
-		if ch := proto.ControlHandler(); ch != nil {
-			handled, err := ch.HandleControl(ctx, ps, pkt)
-			if err != nil {
-				return
-			}
-			if handled {
-				continue
-			}
-		}
-
+	// dispatchPacket decodes and dispatches one request packet. inStream marks
+	// packets demultiplexed from inside an active stream's Recv. It returns
+	// true when the connection loop must stop.
+	var dispatchPacket func(pkt *transport.Packet, inStream bool) bool
+	dispatchPacket = func(pkt *transport.Packet, inStream bool) bool {
 		reg := proto.CodecRegistry()
 		env, spec, decodeErr := proto.Codec().DecodeRequest(ctx, ps, pkt, s.contracts, reg)
 		if env == nil {
@@ -568,7 +759,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 
 		if decodeErr != nil {
 			dispatchError(callCtx, callInfo, env, spec, decodeErr, corrID, reg)
-			continue
+			return false
 		}
 
 		fullMethod := env.Service + "/" + env.Method
@@ -578,14 +769,23 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		s.mu.RUnlock()
 
 		// Stream handlers own the PacketStream until completion.
-		if isStream || (spec != nil && isStreamingPattern(spec.Operation.Pattern)) {
+		if isStream || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)) {
+			if inStream {
+				busy := errors.New(errors.CodeUnavailable, "connection is owned by an active stream; open a new connection for nested streams").
+					WithDomain(errors.DomainFramework).WithRetryable(true)
+				dispatchError(callCtx, callInfo, env, spec, busy, corrID, reg)
+				return false
+			}
 			if !isStream {
 				unimpl := errors.Newf(errors.CodeUnimplemented, "stream handler %s not found", fullMethod)
 				dispatchError(callCtx, callInfo, env, spec, unimpl, corrID, reg)
-				return
+				return true
+			}
+			if !s.admit() {
+				dispatchError(callCtx, callInfo, env, spec, errDraining(), corrID, reg)
+				return true
 			}
 			streamCtx, cancelDl := applyDeadlineMeta(callCtx, env.Meta)
-			s.inFlight.Add(1)
 			st := &serverPipelineStream{
 				ctx:         streamCtx,
 				ps:          ps,
@@ -597,32 +797,52 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				first:       env,
 				writeMu:     &writeMu,
 				headWritten: &headWritten,
+				control:     proto.ControlHandler(),
+				corrID:      corrID,
+				demux:       func(p *transport.Packet) bool { return dispatchPacket(p, true) },
 			}
 			wrapped := s.filterChain.WrapStream(callInfo, streamH)
-			streamErr := wrapped(streamCtx, st)
+			streamErr := s.callStream(streamCtx, wrapped, st, callInfo)
 			finalizeStream(streamCtx, streamErr, env, spec, reg)
 			cancelDl()
 			s.inFlight.Done()
-			return
+			return true
 		}
 
 		if !isUnary {
 			unimpl := errors.Newf(errors.CodeUnimplemented, "unary handler %s not found", fullMethod)
 			dispatchError(callCtx, callInfo, env, spec, unimpl, corrID, reg)
-			continue
+			return false
 		}
 
-		s.inFlight.Add(1)
+		// Per-connection backpressure: stop reading until a slot frees up.
+		if connSem != nil {
+			select {
+			case connSem <- struct{}{}:
+			case <-ctx.Done():
+				return true
+			}
+		}
+		if !s.admit() {
+			if connSem != nil {
+				<-connSem
+			}
+			dispatchError(callCtx, callInfo, env, spec, errDraining(), corrID, reg)
+			return true
+		}
 		connWg.Add(1)
 		go func(reqCtx context.Context, info pipeline.CallInfo, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, h pipeline.Handler, cid string) {
 			defer s.inFlight.Done()
 			defer connWg.Done()
+			if connSem != nil {
+				defer func() { <-connSem }()
+			}
 
 			dlCtx, cancelDl := applyDeadlineMeta(reqCtx, reqEnv.Meta)
 			defer cancelDl()
 
 			wrapped := s.filterChain.WrapUnary(info, h)
-			respEnv, respErr := wrapped(dlCtx, reqEnv)
+			respEnv, respErr := s.callUnary(dlCtx, wrapped, reqEnv, info)
 			if reqEnv.Pattern == message.PatternOneWay {
 				return
 			}
@@ -636,7 +856,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
 				}
 			}
-			respPkt, encErr := proto.Codec().EncodeResponse(dlCtx, respEnv, respErr, reqSpec, reg)
+			respPkt, encErr := proto.Codec().EncodeResponse(dlCtx, respEnv, s.wireErr(respErr, info), reqSpec, reg)
 			if encErr != nil {
 				return
 			}
@@ -651,6 +871,49 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			_ = writeResponsePacket(dlCtx, ps, respPkt, &headWritten)
 			writeMu.Unlock()
 		}(callCtx, callInfo, env, spec, unaryH, corrID)
+		return false
+	}
+
+	for {
+		if s.draining.Load() {
+			return
+		}
+		pkt, err := ps.ReadPacket(ctx)
+		if err != nil {
+			if err != io.EOF {
+				cancelHandlers()
+			}
+			var ae *errors.Error
+			if err != io.EOF && !stderrors.Is(err, context.Canceled) && stderrors.As(err, &ae) && ae.Code != errors.CodeCanceled && ae.Code != errors.CodeUnavailable {
+				reqEnv := &message.Envelope{
+					Service: ps.Head().Path,
+					Meta:    ps.Head().Headers.Clone(),
+				}
+				respPkt, encErr := proto.Codec().EncodeResponse(ctx, reqEnv, s.wireErr(ae, pipeline.CallInfo{}), nil, proto.CodecRegistry())
+				if encErr == nil {
+					writeMu.Lock()
+					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
+					writeMu.Unlock()
+				}
+			}
+			return
+		}
+		if pkt == nil {
+			continue
+		}
+		if ch := proto.ControlHandler(); ch != nil {
+			handled, err := ch.HandleControl(ctx, ps, pkt)
+			if err != nil {
+				return
+			}
+			if handled {
+				continue
+			}
+		}
+
+		if dispatchPacket(pkt, false) {
+			return
+		}
 	}
 }
 
@@ -666,8 +929,14 @@ func applyDeadlineMeta(ctx context.Context, meta message.Metadata) (context.Cont
 	if err != nil || ms <= 0 {
 		return ctx, func() {}
 	}
+	if ms > int64(maxDeadline/time.Millisecond) {
+		ms = int64(maxDeadline / time.Millisecond)
+	}
 	return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 }
+
+// maxDeadline clamps peer-supplied deadlines so ms→Duration cannot overflow.
+const maxDeadline = 100 * 365 * 24 * time.Hour
 
 func headAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
 	if len(h.Attrs) == 0 {
@@ -766,6 +1035,12 @@ type serverPipelineStream struct {
 	first       *message.Envelope
 	writeMu     *sync.Mutex
 	headWritten *bool
+	// control consumes L2 control frames before they reach the handler.
+	control protocol.ControlHandler
+	// corrID is the stream's own correlation id; packets carrying a different
+	// non-empty correlation id are multiplexed calls handed to demux.
+	corrID string
+	demux  func(*transport.Packet) bool
 }
 
 func (s *serverPipelineStream) Context() context.Context     { return s.ctx }
@@ -779,12 +1054,37 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 		s.first = nil
 		return env, nil
 	}
-	pkt, err := s.ps.ReadPacket(s.ctx)
-	if err != nil {
-		if err == io.EOF {
-			return nil, io.EOF
+	var pkt *transport.Packet
+	for {
+		p, err := s.ps.ReadPacket(s.ctx)
+		if err != nil {
+			if err == io.EOF {
+				return nil, io.EOF
+			}
+			return nil, err
 		}
-		return nil, err
+		if p == nil {
+			continue
+		}
+		if s.control != nil {
+			handled, cerr := s.control.HandleControl(s.ctx, s.ps, p)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if handled {
+				continue
+			}
+		}
+		if s.demux != nil {
+			if cid := p.Headers.Get(peer.HeaderCorrelationID); cid != "" && cid != s.corrID {
+				if s.demux(p) {
+					return nil, io.EOF
+				}
+				continue
+			}
+		}
+		pkt = p
+		break
 	}
 	env, _, err := s.codec.DecodeRequest(s.ctx, s.ps, pkt, s.contracts, s.reg)
 	if err != nil {
@@ -802,4 +1102,62 @@ func (s *serverPipelineStream) Send(msg *message.Envelope) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return writeResponsePacket(s.ctx, s.ps, pkt, s.headWritten)
+}
+
+// registerError maps contract.Registry sentinel errors onto canonical codes.
+func registerError(msg string, err error) error {
+	if stderrors.Is(err, contract.ErrInvalidSpec) {
+		return errors.Wrap(errors.CodeInvalidArgument, msg, err)
+	}
+	return errors.Wrap(errors.CodeAlreadyExists, msg, err)
+}
+
+// callUnary invokes a handler chain with a last-resort panic guard so a
+// handler panic becomes INTERNAL instead of crashing the process.
+func (s *Server) callUnary(ctx context.Context, h pipeline.Handler, env *message.Envelope, info pipeline.CallInfo) (resp *message.Envelope, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp, err = nil, s.recovered(r, info)
+		}
+	}()
+	return h(ctx, env)
+}
+
+// callStream invokes a stream handler chain with a last-resort panic guard.
+func (s *Server) callStream(ctx context.Context, h pipeline.StreamHandler, st pipeline.Stream, info pipeline.CallInfo) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = s.recovered(r, info)
+		}
+	}()
+	return h(ctx, st)
+}
+
+func (s *Server) recovered(r any, info pipeline.CallInfo) error {
+	s.logger.Error("argos: recovered handler panic",
+		"service", info.Service, "method", info.Method, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+	return errors.New(errors.CodeInternal, "internal error").WithDomain(errors.DomainFramework)
+}
+
+// wireErr converts err into the form sent to the remote caller. Unless
+// WithExposeInternalErrors(true) is set, opaque errors are logged and replaced
+// by a generic message, and debug details/causes are stripped.
+func (s *Server) wireErr(err error, info pipeline.CallInfo) error {
+	if err == nil {
+		return nil
+	}
+	if s.exposeInternal {
+		return err
+	}
+	pub := errors.Sanitize(err)
+	if errors.IsOpaque(pub.Code) {
+		s.logger.Error("argos: internal error returned to caller",
+			"service", info.Service, "method", info.Method, "code", pub.Code.String(), "error", err.Error())
+	}
+	return pub
+}
+
+func callInfoOf(ctx context.Context) pipeline.CallInfo {
+	ci, _ := pipeline.CallInfoFromContext(ctx)
+	return ci
 }

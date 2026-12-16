@@ -14,8 +14,8 @@ import (
 )
 
 var (
-	errOrderNotFound   = stderrors.New("order not found")
-	errConflictState   = stderrors.New("order already canceled")
+	errOrderNotFound = stderrors.New("order not found")
+	errConflictState = stderrors.New("order already canceled")
 )
 
 type domainValidationErr struct {
@@ -49,6 +49,17 @@ func TestMapperIsAsPassthroughFallbackAndFilter(t *testing.T) {
 	if ae.Code != argoserr.CodeNotFound || ae.Domain != argoserr.DomainBusiness || ae.Remediation == "" {
 		t.Fatalf("unexpected Is mapping: %+v", ae)
 	}
+	// Without WithMessage the external message is a generic per-code text; the raw
+	// error text ("repo lookup: ...") is only reachable internally via Cause.
+	if ae.Message != "not found" || strings.Contains(ae.Message, "repo lookup") {
+		t.Fatalf("Is mapping leaked internal error text: %q", ae.Message)
+	}
+	if !stderrors.Is(mapped, errOrderNotFound) || ae.Cause == nil {
+		t.Fatalf("original error must be preserved as Cause: %+v", ae)
+	}
+	if got := errmap.GenericMessage(argoserr.CodeAlreadyExists); got != "already exists" {
+		t.Fatalf("unexpected generic message: %q", got)
+	}
 
 	// 2. Typed errors.As rule
 	typedMapped := m.Map(domainValidationErr{Field: "item", Reason: "must not be empty"})
@@ -76,7 +87,7 @@ func TestMapperIsAsPassthroughFallbackAndFilter(t *testing.T) {
 	_, uErr := ic.WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
 		return nil, errConflictState
 	})(t.Context(), &message.Envelope{})
-	if argoserr.CodeOf(uErr) != argoserr.CodeFailedPrecondition {
+	if argoserr.CodeOf(uErr) != argoserr.CodeFailedPrecondition || argoserr.From(uErr).Message != "order has already been canceled" {
 		t.Fatalf("expected CodeFailedPrecondition on Unary, got %v", uErr)
 	}
 

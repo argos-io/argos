@@ -4,6 +4,7 @@ package timeout
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"time"
 
@@ -63,10 +64,12 @@ func ServerInterceptor(defaultTimeout, maxTimeout time.Duration) pipeline.Interc
 					if err != nil {
 						return nil, errors.Newf(errors.CodeInvalidArgument, "invalid propagated deadline %q", raw)
 					}
-					if ms <= 0 {
+					if ms == 0 {
 						return nil, errors.New(errors.CodeDeadlineExceeded, "propagated deadline expired")
 					}
-					applied = time.Duration(ms) * time.Millisecond
+					if d, ok := millisToDuration(ms); ok {
+						applied = d
+					}
 				}
 				if maxTimeout > 0 && (applied <= 0 || applied > maxTimeout) {
 					applied = maxTimeout
@@ -84,10 +87,12 @@ func ServerInterceptor(defaultTimeout, maxTimeout time.Duration) pipeline.Interc
 				applied := defaultTimeout
 				if raw := s.Meta().Get(message.MetaDeadline); raw != "" {
 					if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
-						if ms <= 0 {
+						if ms == 0 {
 							return errors.New(errors.CodeDeadlineExceeded, "propagated deadline expired")
 						}
-						applied = time.Duration(ms) * time.Millisecond
+						if d, ok := millisToDuration(ms); ok {
+							applied = d
+						}
 					}
 				}
 				if maxTimeout > 0 && (applied <= 0 || applied > maxTimeout) {
@@ -102,4 +107,21 @@ func ServerInterceptor(defaultTimeout, maxTimeout time.Duration) pipeline.Interc
 			}
 		},
 	}
+}
+
+// maxMillis is the largest millisecond count representable as a time.Duration.
+const maxMillis = int64(math.MaxInt64 / int64(time.Millisecond))
+
+// millisToDuration converts a propagated millisecond budget into a time.Duration.
+// Negative values are malformed and ignored (ok=false, so the server default applies);
+// values beyond the time.Duration range are clamped instead of overflowing into a
+// negative or tiny timeout. The result is still subject to the server maxTimeout clamp.
+func millisToDuration(ms int64) (time.Duration, bool) {
+	if ms < 0 {
+		return 0, false
+	}
+	if ms > maxMillis {
+		ms = maxMillis
+	}
+	return time.Duration(ms) * time.Millisecond, true
 }

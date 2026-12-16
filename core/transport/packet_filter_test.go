@@ -16,13 +16,13 @@ type stubPacketStream struct {
 	written []*transport.Packet
 }
 
-func (s *stubPacketStream) Context() context.Context            { return context.Background() }
-func (s *stubPacketStream) Head() transport.StreamHead          { return s.head }
+func (s *stubPacketStream) Context() context.Context                              { return context.Background() }
+func (s *stubPacketStream) Head() transport.StreamHead                            { return s.head }
 func (s *stubPacketStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (s *stubPacketStream) Trailers() message.Metadata          { return nil }
-func (s *stubPacketStream) WriteTrailers(message.Metadata) error { return nil }
-func (s *stubPacketStream) CloseWrite() error                   { return nil }
-func (s *stubPacketStream) Close() error                        { return nil }
+func (s *stubPacketStream) Trailers() message.Metadata                            { return nil }
+func (s *stubPacketStream) WriteTrailers(message.Metadata) error                  { return nil }
+func (s *stubPacketStream) CloseWrite() error                                     { return nil }
+func (s *stubPacketStream) Close() error                                          { return nil }
 
 func (s *stubPacketStream) ReadPacket(context.Context) (*transport.Packet, error) {
 	if len(s.reads) == 0 {

@@ -27,6 +27,7 @@ const (
 	KindSerializer   Kind = "serializer"
 	KindCompressor   Kind = "compressor"
 	KindInterceptor  Kind = "interceptor"
+	KindFilter       Kind = "filter"
 	KindRegistry     Kind = "registry"
 	KindRouter       Kind = "router"
 	KindLoadBalancer Kind = "loadbalancer"
@@ -99,10 +100,12 @@ type PacketFilterFactory interface {
 
 ### 2.1 启动阶段（Topological Initialization）
 
-1. 解析所有目标插件的 `DependsOn` 边，使用 Kahn 算法执行拓扑排序；若检测到环依赖或缺失依赖，启动立即失败并返回精确的依赖环路径与修复建议。
-2. 按拓扑正序逐个调用 `Factory` 实例化，然后按同顺序执行 `Starter.Start(ctx)`（确保 Config/Telemetry/Security 先于 Transport 和业务对外服务就绪）。
-3. 收集并编排 `FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` 与 `KindInterceptor`/`KindFilter` 实例，按 Stage 原子绑定到所有 `Server`、`Client` 与 `Peer`。
-4. 轮询全部实现 `ReadyChecker` 的插件，`Ready(ctx)` 全部通过后将 `/readyz` 置为 `200 OK`。
+1. **目标集合与传递依赖展开**：若通过 `app.WithEnabledPlugins(refs...)` 显式指定启用清单，容器保持严格 allow-list 语义，同时沿 `DependsOn` 边做广度优先搜索自动拉起所需传递依赖（支持从预绑定实例或 `plugin.Catalog` 解析）；若缺失任何依赖，启动立即失败并返回 `CodeFailedPrecondition` 与明确指向缺失 `Ref` 的 `Remediation`。
+2. 解析所有目标插件的 `DependsOn` 边，使用 Kahn 算法执行拓扑排序；若检测到环依赖，启动立即失败并返回精确依赖环路径与修复建议。
+3. **自动敏感字段注册**：遍历所有插件的 `Descriptor.ConfigSchema` JSON，递归提取标注了 `"writeOnly": true` 或 `"x-sensitive": true` 的属性路径并调用 `config.Store.MarkSensitive(...)`，确保敏感配置在 `Explain()` 与 `/introspect/config` 中自动脱敏。
+4. 按拓扑正序逐个调用 `Factory` 实例化，然后按同顺序执行 `Starter.Start(ctx)`（确保 Config/Telemetry/Security 先于 Transport 和业务对外服务就绪）。
+5. 收集并编排 `FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` 与 `KindInterceptor`/`KindFilter` 实例，按 Stage 原子绑定到所有 `Server`、`Client` 与 `Peer`（未配置 `PacketFilter` 时热路径零开销）。
+6. 轮询全部实现 `ReadyChecker` 的插件，`Ready(ctx)` 全部通过后将 `/readyz` 置为 `200 OK`。
 
 ### 2.2 优雅停机状态机（Reverse-Order Graceful Shutdown）
 
@@ -113,35 +116,41 @@ flowchart TD
     S2 --> S3["PreDrainWait (等待上游客户端感知摘流窗口)"]
     S3 --> S4["StopAccept (ServerTransport 停止接收新流 / MQ 停止拉取新消息)"]
     S4 --> S5["DrainInFlight (等待所有在途 Unary / Stream / Delivery 完成)"]
-    S5 -->|"全部完成 或 DrainTimeout 到期"| S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop 含工厂创建的 Filter)"]
+    S5 -->|"全部完成 或 DrainTimeout 到期 (强制关闭残余活跃流)"| S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop 含工厂创建的 Filter)"]
     S6 --> S7["FlushTelemetry (强制 Flush OTel Traces/Metrics/Logs)"]
     S7 --> S8["Stopped (释放全部资源并返回)"]
 ```
 
-> **确定性验证保证**：上述停机时序（包括 `PreDrainWait` 与 `DrainTimeout` 边界超时强退）在测试中通过 Go 1.27 `testing/synctest` 以虚拟时间精确覆盖，零等待抖动。
+> **确定性验证保证**：上述停机时序（包括 `PreDrainWait`、`DrainTimeout` 到期强制关闭残余活跃连接与在途取消）在测试中通过 Go 1.27 `testing/synctest` 以虚拟时间精确覆盖，零等待抖动。
 
 ---
 
-## 3. 配置架构：零配置文件优先 + 单一 YAML 格式
+## 3. 配置架构：零配置文件优先、零环境变量依赖与单一 YAML 格式
 
 ### 3.1 核心原则
 
-1. **零配置文件一等公民**：框架与示例程序在没有任何配置文件的情况下，**仅靠内置合理默认值 + 执行参数 / Go Options** 即可完整启动与运行。
-2. **单一可选配置文件格式**：全仓仅约定 **YAML**（`.yaml` / `.yml`）作为唯一可选配置文件格式，解析器隔离在独立模块 `plugin/config/yaml/` 中。`core/config` 保持 **100% 标准库零第三方依赖**，仅负责树状路径索引、类型转换、Flag/Env 解析、Schema 校验与来源追踪。
-3. **无与伦比的参数覆盖灵活性**：所有配置项均通过带 Tag 的强类型 Go Struct 定义，同时自动支持：
+1. **零配置文件一等公民与零环境变量依赖**：框架与全仓插件在没有任何配置文件、且**不读取任何进程环境变量**（无 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*` 隐式依赖，详见 [ADR-0010](adr/0010-zero-env-config-governance-and-protocol-security.md)）的情况下，仅靠内置合理默认值 + Go Options / CLI 执行参数即可完整确定地启动与运行。
+2. **单一可选配置文件格式**：全仓仅约定 **YAML**（`.yaml` / `.yml`）作为唯一可选配置文件格式，解析器隔离在独立模块 `plugin/config/yaml/` 中（强制 16 MiB `MaxConfigSize` 上限并拒绝多文档 `---` 流）。`core/config` 保持 **100% 标准库零第三方依赖**，负责树状路径索引、类型转换、CLI Flag/`--set` 解析、Schema 校验与来源追踪。
+3. **显式参数覆盖灵活性与严格时长校验**：
    - 常用顶层 CLI 快捷参数（如 `--listen`、`--log-level`、`--otel-endpoint`、`--config`）；
-   - 通用点路径覆盖参数 **`--set key.path=value`**（可重复指定，支持 `filters.server[0].config.qps=100` 等数组索引路径、嵌套映射与布尔/时长解析，直接替代整份配置文件）；
-   - 统一前缀环境变量 **`ARGOS_<PATH>`**（`.` 与 `-` 转为 `_` 并大写，如 `ARGOS_SERVER_LISTEN=:9090`）。
+   - 通用点路径覆盖参数 **`--set key.path=value`**（可重复指定，支持 `filters.server[0].config.qps=100` 等数组索引路径、嵌套映射与布尔/时长解析，受 `MaxListIndex=1024` 保护防稀疏数组 OOM）；
+   - **严格时长解析（`Decoder.Duration` / `config.ParseDuration`）**：返回 `(time.Duration, error)`，接受带单位的字符串（如 `"5s"`、`"250ms"`）、`time.Duration` 及数值 `0`；**拒绝任何非零无单位裸数字**（如 `5` 或 `100`），返回 `CodeInvalidArgument` 与 `Remediation`，根除秒/毫秒/纳秒单位歧义。
 
 ### 3.2 严格覆盖优先级与来源溯源
 
 优先级由低到高严格固定：
 
-$$\text{Code Defaults} < \text{Optional YAML File (\texttt{--config})} < \text{Env (\texttt{ARGOS\_*})} < \text{CLI Flags / \texttt{--set}} < \text{Explicit Go Overrides}$$
+$$\text{Code Defaults} < \text{Optional YAML File (\texttt{--config})} < \text{CLI Flags / \texttt{--set}} < \text{Explicit Go Overrides}$$
 
 `core/config` 为每个解析出的配置项记录元信息 `{Value, SourceKind, SourceLocation, Mutability, Sensitive}`，支撑：
 - CLI 指令 `argos config explain --json`；
-- 运行时自省端点 `GET /introspect/config`（带 `sensitive: true` 标记的密码/密钥自动输出为 `"***REDACTED***"`）。
+- 运行时自省端点 `GET /introspect/config`。
+
+敏感值自动脱敏为 `"***REDACTED***"` 的四重判定来源（命中任意一项即脱敏，且不破坏字段原有 Schema/Mutability）：
+1. `FieldMeta.Sensitive == true`；
+2. 字段路径经 `Store.MarkSensitive(paths...)` 显式标记（覆盖其整个子树，且随 `Clone()` 保留）；
+3. 插件 `Descriptor.ConfigSchema` JSON 含 `"writeOnly": true` 或 `"x-sensitive": true`（由 `App.Start` 自动提取注册）；
+4. 路径名匹配内置启发式规则 `config.IsSensitiveName(path)`（如 `password`、`secret`、`token`、`api_key`、`private_key`、`credential`、`authorization`、`cookie` 等常见凭证段）。
 
 ### 3.3 `static` 与 `dynamic` 配置变更与热更新（Hot Reload）
 
@@ -149,6 +158,10 @@ $$\text{Code Defaults} < \text{Optional YAML File (\texttt{--config})} < \text{E
 
 | 变更分类 | 典型配置项 | 热更新触发时的行为 |
 | :--- | :--- | :--- |
-| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表、`filters.*` / `filters.packet` 编排规则 | `config.Store` 计算配置 Diff，向匹配路径且实现 `plugin.Reloader` 的插件投递新配置并原子重组 `FilterChain` / `PacketFilterChain`；**未变更的 Filter 规则自动复用原实例以保留限流桶/熔断窗口**，变更且不可复用者先原子切换再停机销毁旧实例 |
-| **`static`（仅启动期生效）** | 监听端口/网络协议类型、启用/卸载的底层传输插件拓扑、mTLS 根运行模式 | 检测到 `static` 字段变更时，**拒绝静默生效**，在审计日志与 `/introspect/config`（或 reload 返回错误）中明确提示需重启或重建实例，确保运行时一致性 |
+| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表、`filters.*` / `filters.packet` 编排规则 | `config.Store.Reload` 在克隆草稿上验证并计算 Diff，先验证无 `static` 冲突，再在回调中通知匹配路径且实现 `plugin.Reloader` 的插件并原子重组 `FilterChain` / `PacketFilterChain`；**未变更的 Filter 规则自动复用原实例以保留限流桶/熔断窗口**，变更且不可复用者先原子切换再停机销毁旧实例 |
+| **`static`（仅启动期生效）** | 监听端口/网络协议类型、启用/卸载的底层传输插件拓扑、mTLS 根运行模式 | 检测到 `static` 字段变更时，**拒绝静默生效**，在审计日志与 reload 返回错误中明确提示需重启或重建实例，确保运行时一致性 |
+
+> **活视图 `Decoder` 与 Best-Effort 热更契约**：
+> - `Store.Reload` 传入 `onApply` / `plugin.Reloader.Reload` 的 `config.Decoder` 在回调期间读取新配置草稿，一旦 `Reload` 结束（无论提交成功或中止），该 `Decoder` 自动切换为指向宿主 `Store` 的**实时活视图**——插件若在 `Start` 或 `Reload` 阶段缓存了 `Decoder` 句柄，后续读取始终看到最新已提交配置，绝不锁死在过期草稿快照。
+> - 多个 `Reloader` 协同更新时遵循 **Best-Effort（尽最大努力）语义**：若靠后的 `Reloader` 失败，`Store` 保持原配置不提交并返回错误，但靠前已成功的副作用型插件不保证自动事务回滚，因此插件应在 `Reload` 中先完成全部参数与证书校验再原子切换内部状态。
 

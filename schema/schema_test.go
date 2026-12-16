@@ -333,4 +333,3 @@ func TestExternalTypesRuntime(t *testing.T) {
 		t.Fatalf("ExternalTypes generated code failed to compile/test: %v\n%s", err, string(outCmd))
 	}
 }
-

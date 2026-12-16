@@ -47,9 +47,9 @@ go run ./cmd/argos gen --input ./proto/echo.proto --out ./gen/echov1 --pkg echov
 
 参考可运行示例：[examples/multiprotocol/main.go](../examples/multiprotocol/main.go)：
 
-- **Unary / OneWay Handler**：优先使用零反射泛型 [`server.RegisterTypedUnary`](../core/server/server.go#L205-L248)；若处理 OneWay MQ 消息或动态 Body，使用 `srv.RegisterUnary(spec, handler)`，并可通过 `pipeline.CallInfoFromContext(ctx)` 获取当前实际接入的 `Protocol`、`Operation`、`Attempt`、`PeerAddr` 等上下文。
+- **Unary / OneWay Handler**：优先使用零反射泛型 [`server.RegisterTypedUnary`](../core/server/server.go)；若处理 OneWay MQ 消息或动态 Body，使用 `srv.RegisterUnary(spec, handler)`，并可通过 `pipeline.CallInfoFromContext(ctx)` 获取当前实际接入的 `Protocol`、`Operation`、`Attempt`、`PeerAddr` 等上下文。
 - **Streaming Handler**：使用 `srv.RegisterStream(spec, streamHandler)`，通过 `pipeline.Stream` 的 `Send` / `Recv` / `CloseSend` 处理 `ServerStream`、`ClientStream` 或 `BidiStream`。
-- **强类型 Client 调用**：使用 [`client.Call`](../core/client/client.go#L280-L322)；流式交互使用 `cli.OpenStream` / `cli.DoStream`。
+- **强类型 Client 调用**：使用 [`client.Call`](../core/client/client.go)；流式交互使用 `cli.OpenStream`（配合 `defer client.CloseStream(st)` 释放底层流资源）或 `cli.DoStream`。
 
 ---
 
@@ -143,7 +143,7 @@ application := app.New(
 
 ### 5.1 业务级 `pipeline.FilterSpec` 与 `HookFilter`
 
-需要编写审计、鉴权、参数校验、指标等通用逻辑时，优先使用 [`pipeline.HookFilter`](../core/pipeline/filter.go#L412-L420) 或 `pipeline.FuncInterceptor` 并组装成 `pipeline.FilterSpec`：
+需要编写审计、鉴权、参数校验、指标等通用逻辑时，优先使用 [`pipeline.HookFilter`](../core/pipeline/filter.go) 或 `pipeline.FuncInterceptor` 并组装成 `pipeline.FilterSpec`：
 
 - **标准 `Priority` 波段（越小越靠外层）**：
   `PriorityRecovery (100)` < `PriorityTelemetry (200)` < `PriorityTimeout (300)` < `PriorityAuthN (400)` < `PriorityAuthZ (450)` < `PriorityRateLimit (500)` < `PriorityBreaker (520)` < `PriorityRetry (550)` < `PriorityValidate (600)` < `PriorityBusiness (700)` < `PriorityRedact (800)`。
@@ -166,21 +166,22 @@ application := app.New(
 
 ---
 
-## 6. 零配置优先、配置溯源与 Admin 自省
+## 6. 零配置优先、零环境变量依赖与 Admin 自省
 
-Argos 遵循**无配置文件即可生产启动**原则，且配置文件仅支持 **YAML**（[`plugin/config/yaml`](../plugin/config/yaml/yaml.go)）。
+Argos 遵循**无配置文件、无进程环境变量依赖即可生产启动**原则，且配置文件仅支持 **YAML**（[`plugin/config/yaml`](../plugin/config/yaml/yaml.go)，16 MiB 上限且仅允许单文档）。
 
 1. **配置优先级（高覆盖低）**：
-   `code_default`（默认值）< `file`（可选 `--config foo.yaml`）< `env`（`ARGOS_*` 环境变量）< `flag`（`--set key.path=val` 与注册别名）< `code_override`（Go 显式 `SetOverride`）。
-2. **字段变更边界（`static` vs `dynamic`）**：
-   运行期调用 `yamlconfig.ReloadFile(ctx, app, path)` 或 `app.Reload(...)` 时，若修改了标记 `MutabilityStatic`（如监听端口）的字段，框架会原子拒绝该次重载并返回错误；只有 `MutabilityDynamic` 字段（如限流阈值、Filter 列表、日志级别）允许热更新。
-3. **隔离 Admin 端口（`plugin/admin`）**：
-   建议始终为 [`admin.NewServer`](../plugin/admin/admin.go#L48-L65) 绑定单独端口（如 `127.0.0.1:9090`），避免业务公网入口意外暴露：
+   `code_default`（默认值）< `file`（可选 `--config foo.yaml`）< `flag`（`--set key.path=val` 与注册别名）< `code_override`（Go 显式 `SetOverride`）。全仓框架与插件不读取 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*` 等环境变量，需要代理或观测参数请通过显式 Option 传入。
+2. **严格时长单位与字段变更边界（`static` vs `dynamic`）**：
+   - 所有时长配置必须显式带单位（如 `"5s"`、`"250ms"`，仅 `0` 豁免），非零裸数字会直接返回 `CodeInvalidArgument`；
+   - 运行期调用 `yamlconfig.ReloadFile(ctx, app, path)` 或 `app.Reload(...)` 时，若修改了标记 `MutabilityStatic`（如监听端口）的字段，框架会原子拒绝该次重载并返回错误；只有 `MutabilityDynamic` 字段（如限流阈值、Filter 列表、日志级别）允许热更新，且缓存的 `config.Decoder` 自动保持指向最新已提交配置的活视图。
+3. **隔离且可鉴权的 Admin 端口（`plugin/admin`）**：
+   建议始终为 [`admin.NewServer`](../plugin/admin/admin.go) 绑定回环地址（如 `127.0.0.1:9090`），若需跨主机访问则配置 `Options.Auth`（未配置 `Auth` 且监听非回环地址时会输出 `Warn` 告警；`/healthz` 与 `/readyz` 默认豁免 `Auth`）：
    - `GET /healthz`：存活探针
    - `GET /readyz`：就绪探针（停机摘流期间立即返回 `503`）
    - `GET /debug/pprof/*`：Go 运行时性能剖析
    - `GET /introspect/manifest`：返回已加载插件 DAG、生效协议、注册服务与路由、Filter 链与 Agent Tool Manifest
-   - `GET /introspect/config`：返回生效配置全文与每字段来源（`Sensitive` 字段自动掩码）
+   - `GET /introspect/config`：返回生效配置全文与每字段来源（匹配 `Sensitive`、`IsSensitiveName`、`MarkSensitive` 或插件 `ConfigSchema` `writeOnly`/`x-sensitive` 的字段自动掩码）
    - `GET /introspect/governance`：返回熔断器状态与限流实时快照
 
 ---
@@ -189,7 +190,7 @@ Argos 遵循**无配置文件即可生产启动**原则，且配置文件仅支�
 
 新增传输、编解码、治理或命名插件时，请遵守以下规范：
 
-1. **零全局可变单例**：包级变量/函数仅允许提供无状态 `Descriptor()` 或构造器 `New(...)`，全部运行期状态（连接、缓存、计数器、后台 goroutine）必须封装在实例结构体内部，由 `*app.App` 托管生命周期。
+1. **零全局可变单例与零环境变量读取**：包级变量/函数仅允许提供无状态 `Descriptor()` 或构造器 `New(...)`，全部运行期状态（连接、缓存、计数器、后台 goroutine）必须封装在实例结构体内部，由 `*app.App` 托管生命周期；插件不得隐式调用 `os.Getenv` 或 `http.ProxyFromEnvironment`。
 2. **依赖隔离选型**：
    - 纯 Go 标准库可实现的扩展，直接放进 `plugin/` 根模块对应能力目录（保持 `plugin/go.mod` 零第三方依赖）；
    - 需要第三方驱动/SDK 的扩展，放在 `plugin/<能力>/<名称>/` 下并创建独立嵌套 `go.mod`，同时将该路径加入根目录 `go.work` 与 `.github/workflows/ci.yml`。
@@ -210,7 +211,10 @@ Argos 遵循**无配置文件即可生产启动**原则，且配置文件仅支�
    - 涉及超时、退避重试、熔断恢复窗口、对冲延迟、优雅停机的并发测试，使用 Go 1.27 标准库 **`testing/synctest.Test`**，禁止依赖脆弱的 `time.Sleep`。
 2. **高频避坑清单**：
    - **HTTP 协议协商顺序**：`httpjson.NewProtocol()` 一定要放 `server.WithProtocols` 的最后，否则会抢占 Connect/gRPC/MCP 流量。
+   - **HTTP/REST 严格参数绑定**：`httpjson` 仅绑定契约 `HTTP.Params` 中显式声明的 query/header/cookie/path 字段（未声明 `HTTP.Params` 时仅绑定路由路径参数），如需从 query/header 注入请求字段请在契约中明确声明 `HTTP.Params`。
+   - **Client `OpenStream` 资源释放**：手动调用 `cli.OpenStream(...)` 打开的流务必配合 `defer client.CloseStream(st)` 释放底层连接/传输资源（`cli.DoStream` 会自动回收）。
+   - **线级错误卫生**：`core/server` 与 `core/peer` 默认通过 `errors.Sanitize` 隐藏 `CodeInternal`/`CodeUnknown`/`CodeDataLoss` 的内部错误详情；本地排查如需原样透出，可显式开启 `WithExposeInternalErrors(true)`。
    - **HTTP 流式防死锁与压缩控制**：自定义 HTTP Client 必须设置 `http.Transport{DisableCompression: true}`，让 Codec 层显式掌控 `Content-Encoding` / `Grpc-Encoding` 并在空 Body 时跳过解压；双向/Client 流式使用异步 `Do()` + `io.Pipe()`。
-   - **非幂等操作保护**：除非 IR 明确声明 `Idempotent: true`（或调用方显式传 `client.WithIdempotent(true)`），`retry` / `hedging` 拦截器与 Connect GET 都会拒绝放行，避免重复扣款等副作用。
-   - **MQ Request-Reply 回复路由**：服务端回包路由到 `mq.reply_to`；客户端发送请求必须写往目标主题 `mq.topic` / `subject`，不能在客户端误用 `mq.reply_to`（见 `plugin/transport/{nats,kafka}`）。
+   - **非幂等操作保护与 Agent 安全默认**：除非 IR 明确声明 `Idempotent: true`（或调用方显式传 `client.WithIdempotent(true)`），`retry` / `hedging` 拦截器与 Connect GET 都会拒绝放行；同时未声明 `side_effect` 且非幂等的操作对 `PrincipalAgent` 保守视为潜在破坏性操作。
+   - **MQ Request-Reply 回复路由与白名单**：服务端回包路由到 `mq.reply_to` 且须匹配 `WithAllowedReplyPrefixes` 白名单（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`）；客户端发送请求必须写往目标主题 `mq.topic` / `subject`，不能在客户端误用 `mq.reply_to`（见 `plugin/transport/{nats,kafka}`）。
    - **多模块工作区通配符**：根目录无 `go.mod`，因此 `go test ./plugin/...` 必须指向实际在 `go.work` 中注册的具体模块路径或配合各模块目录运行。

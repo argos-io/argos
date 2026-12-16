@@ -6,13 +6,14 @@ package kafkatransport
 import (
 	"context"
 	"crypto/tls"
+	stderrors "errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/argos-io/argos/core/config"
@@ -24,12 +25,12 @@ import (
 )
 
 const (
-	headerDLQReason        = "argos-dlq-reason"
-	headerDLQOriginTopic   = "argos-dlq-origin-topic"
-	headerDLQOriginPart    = "argos-dlq-partition"
-	headerDLQOriginOffset  = "argos-dlq-offset"
-	headerRedeliveryCount  = "argos-redelivery-count"
-	headerReplyTo          = "ce-replyto"
+	headerDLQReason       = "argos-dlq-reason"
+	headerDLQOriginTopic  = "argos-dlq-origin-topic"
+	headerDLQOriginPart   = "argos-dlq-partition"
+	headerDLQOriginOffset = "argos-dlq-offset"
+	headerRedeliveryCount = "argos-redelivery-count"
+	headerReplyTo         = "ce-replyto"
 )
 
 // Options configures Kafka ServerTransport and ClientTransport instances.
@@ -41,10 +42,130 @@ type Options struct {
 	MaxRecvMsgSize int
 	TLSConfig      *tls.Config
 	ClientOpts     []kgo.Opt
+	// MaxRedeliveries bounds Nack(Requeue) republishes per record; once
+	// exceeded the record is dead-lettered instead (default 5).
+	MaxRedeliveries int
+	// AllowedReplyPrefixes restricts server-side reply_to destination topics.
+	// When empty, only the service's own reply topic prefix (<Topic>.reply) is
+	// permitted; replies to other topics are dropped with a warning log.
+	AllowedReplyPrefixes []string
+	// Logger receives operational warnings such as skipped oversized records
+	// and fetch errors (defaults to slog.Default()).
+	Logger *slog.Logger
 }
+
+const (
+	defaultMaxRedeliveries = 5
+	fetchBackoffMin        = 20 * time.Millisecond
+	fetchBackoffMax        = 2 * time.Second
+	// defaultFlushTimeout bounds producer flushes on shutdown when the caller's
+	// context carries no deadline.
+	defaultFlushTimeout = 10 * time.Second
+	// oversizedDLQTimeout bounds dead-lettering an oversized record so a
+	// failing DLQ cannot stall consumption indefinitely.
+	oversizedDLQTimeout = 30 * time.Second
+)
 
 // Option customizes Kafka transport configuration.
 type Option func(*Options)
+
+// WithMaxRedeliveries bounds Nack(Requeue) republishes per record before the
+// record is dead-lettered (default 5).
+func WithMaxRedeliveries(n int) Option {
+	return func(o *Options) { o.MaxRedeliveries = n }
+}
+
+// WithAllowedReplyPrefixes configures the topic prefixes a ServerTransport is
+// allowed to publish reply_to responses to (pass "*" to permit any topic).
+// Defaults to "<Topic>.reply".
+func WithAllowedReplyPrefixes(prefixes ...string) Option {
+	return func(o *Options) {
+		o.AllowedReplyPrefixes = append([]string(nil), prefixes...)
+	}
+}
+
+// WithLogger sets the logger used for operational warnings.
+func WithLogger(l *slog.Logger) Option {
+	return func(o *Options) { o.Logger = l }
+}
+
+func (o Options) logger() *slog.Logger {
+	if o.Logger != nil {
+		return o.Logger
+	}
+	return slog.Default()
+}
+
+func (o Options) effectiveReplyPrefixes() []string {
+	if len(o.AllowedReplyPrefixes) > 0 {
+		return slices.Clone(o.AllowedReplyPrefixes)
+	}
+	if o.Topic != "" {
+		return []string{o.Topic + ".reply"}
+	}
+	return nil
+}
+
+func isAllowedReplyTarget(target string, prefixes []string) bool {
+	if target == "" {
+		return false
+	}
+	for _, p := range prefixes {
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return true
+		}
+		if strings.HasSuffix(p, ".") || strings.HasSuffix(p, "-") || strings.HasSuffix(p, "_") || strings.HasSuffix(p, "/") {
+			if strings.HasPrefix(target, p) {
+				return true
+			}
+			continue
+		}
+		if target == p ||
+			strings.HasPrefix(target, p+".") ||
+			strings.HasPrefix(target, p+"-") ||
+			strings.HasPrefix(target, p+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchBackoff is a per-pump exponential backoff for persistent fetch errors.
+type fetchBackoff struct{ cur time.Duration }
+
+func (b *fetchBackoff) reset() { b.cur = 0 }
+
+// wait sleeps for the next backoff step; it returns false if ctx ended first.
+func (b *fetchBackoff) wait(ctx context.Context) bool {
+	if b.cur == 0 {
+		b.cur = fetchBackoffMin
+	} else if b.cur *= 2; b.cur > fetchBackoffMax {
+		b.cur = fetchBackoffMax
+	}
+	t := time.NewTimer(b.cur)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// pollErrors classifies fetch errors: closed reports a closed client or
+// canceled context, err is the last other fetch error (if any).
+func pollErrors(fetches kgo.Fetches) (closed bool, err error) {
+	for _, fe := range fetches.Errors() {
+		if stderrors.Is(fe.Err, context.Canceled) || stderrors.Is(fe.Err, kgo.ErrClientClosed) {
+			return true, nil
+		}
+		err = fe.Err
+	}
+	return false, err
+}
 
 // WithBrokers sets seed broker addresses.
 func WithBrokers(brokers ...string) Option {
@@ -93,6 +214,9 @@ func defaultOptions(opts ...Option) Options {
 	if o.MaxRecvMsgSize <= 0 {
 		o.MaxRecvMsgSize = transport.DefaultMaxRecvMsgSize
 	}
+	if o.MaxRedeliveries <= 0 {
+		o.MaxRedeliveries = defaultMaxRedeliveries
+	}
 	if o.DLQTopic == "" {
 		if o.Topic != "" {
 			o.DLQTopic = o.Topic + ".dlq"
@@ -103,15 +227,20 @@ func defaultOptions(opts ...Option) Options {
 	return o
 }
 
-// ServerTransport consumes Kafka topic records as a PacketStream with explicit Ack commits.
+// ServerTransport consumes Kafka topic records as a PacketStream with explicit
+// per-partition contiguous watermark Ack commits (at-least-once semantics).
 type ServerTransport struct {
 	opts Options
 
 	mu           sync.Mutex
 	cl           *kgo.Client
+	tracker      *watermarkTracker
 	acceptCancel context.CancelFunc
-	closed       bool
-	stopped      chan struct{}
+	// flushCancel aborts ServePackets' final producer flush once Stop's
+	// context expires, so shutdown is bounded.
+	flushCancel context.CancelFunc
+	closed      bool
+	stopped     chan struct{}
 }
 
 var (
@@ -155,6 +284,14 @@ func (s *ServerTransport) Start(_ context.Context) error {
 		kgo.DisableAutoCommit(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AllowAutoTopicCreation(),
+		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			s.mu.Lock()
+			tr := s.tracker
+			s.mu.Unlock()
+			if tr != nil {
+				tr.revoke(revoked)
+			}
+		}),
 	}
 	if s.opts.Topic != "" {
 		kopts = append(kopts, kgo.ConsumeTopics(s.opts.Topic))
@@ -170,6 +307,9 @@ func (s *ServerTransport) Start(_ context.Context) error {
 			WithRetryable(true)
 	}
 	s.cl = cl
+	s.tracker = newWatermarkTracker(func(commitCtx context.Context, rec *kgo.Record) error {
+		return cl.CommitRecords(commitCtx, rec)
+	})
 	return nil
 }
 
@@ -205,20 +345,26 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 
 	s.mu.Lock()
 	cl := s.cl
+	tracker := s.tracker
 	opts := s.opts
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
 	acceptCtx, acceptCancel := context.WithCancel(ctx)
+	// Bounded by Stop(ctx) (flushCancel fires when Stop's context expires) and
+	// by defaultFlushTimeout when ServePackets ends without a Stop.
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), defaultFlushTimeout)
 	s.acceptCancel = acceptCancel
+	s.flushCancel = flushCancel
 	s.mu.Unlock()
 
 	defer func() {
 		acceptCancel()
 		if cl != nil {
-			_ = cl.Flush(context.Background())
+			_ = cl.Flush(flushCtx)
 		}
+		flushCancel()
 		s.mu.Lock()
 		select {
 		case <-s.stopped:
@@ -235,6 +381,7 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	go func() {
 		defer close(pktCh)
 		defer close(pumpDone)
+		var backoff fetchBackoff
 		for {
 			if acceptCtx.Err() != nil {
 				return
@@ -243,33 +390,31 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 			if acceptCtx.Err() != nil {
 				return
 			}
-			if errs := fetches.Errors(); len(errs) > 0 {
-				var fatalErr error
-				for _, fe := range errs {
-					if fe.Err == context.Canceled || fe.Err == kgo.ErrClientClosed {
-						return
-					}
-					fatalErr = fe.Err
-				}
-				if fatalErr != nil && fetches.NumRecords() == 0 {
-					time.Sleep(15 * time.Millisecond)
-					continue
-				}
+			closed, fetchErr := pollErrors(fetches)
+			if closed {
+				return
 			}
+			if fetchErr != nil && fetches.NumRecords() == 0 {
+				opts.logger().Warn("argos/kafka: fetch failed, backing off", "topic", opts.Topic, "error", fetchErr)
+				if !backoff.wait(acceptCtx) {
+					return
+				}
+				continue
+			}
+			backoff.reset()
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				rec := iter.Next()
+				tracker.track(rec)
 				if len(rec.Value) > opts.MaxRecvMsgSize {
-					select {
-					case errCh <- errors.Newf(errors.CodeResourceExhausted, "Kafka record size %d exceeds limit %d", len(rec.Value), opts.MaxRecvMsgSize).WithDomain(errors.DomainProtocol):
-					default:
-					}
-					return
+					skipOversizedRecord(acceptCtx, cl, tracker, rec, true, opts.DLQTopic, opts)
+					continue
 				}
-				pkt := packetFromKafkaRecord(rec, cl, opts.DLQTopic, true)
+				pkt := packetFromKafkaRecord(rec, cl, tracker, opts.DLQTopic, true, opts.MaxRedeliveries)
 				select {
 				case pktCh <- pkt:
 				case <-acceptCtx.Done():
+					tracker.untrack(rec)
 					// Never commit unread records; remaining consumer group members resume from the uncommitted offset.
 					return
 				}
@@ -278,10 +423,12 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	}()
 
 	ps := &kafkaPacketStream{
-		ctx:      ctx,
-		cl:       cl,
-		topic:    opts.Topic,
-		isServer: true,
+		ctx:                  ctx,
+		cl:                   cl,
+		topic:                opts.Topic,
+		isServer:             true,
+		allowedReplyPrefixes: opts.effectiveReplyPrefixes(),
+		logger:               opts.logger(),
 		head: transport.StreamHead{
 			Scheme: "kafka",
 			Path:   opts.Topic,
@@ -307,22 +454,27 @@ func (s *ServerTransport) Close(_ context.Context) error {
 }
 
 // Stop halts polling, waits for in-flight commits to flush, and closes the underlying Kafka client.
+// Waiting and flushing are bounded by ctx.
 func (s *ServerTransport) Stop(ctx context.Context) error {
 	_ = s.Close(ctx)
 	s.mu.Lock()
 	started := s.acceptCancel != nil
 	stopped := s.stopped
 	cl := s.cl
+	flushCancel := s.flushCancel
 	s.mu.Unlock()
 
 	if started {
 		select {
 		case <-stopped:
 		case <-ctx.Done():
+			if flushCancel != nil {
+				flushCancel()
+			}
 		}
 	}
 	if cl != nil {
-		_ = cl.Flush(context.Background())
+		_ = boundedFlush(ctx, cl)
 		cl.Close()
 		s.mu.Lock()
 		s.cl = nil
@@ -479,22 +631,40 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 	if c.opts.TLSConfig != nil {
 		kopts = append(kopts, kgo.DialTLSConfig(c.opts.TLSConfig))
 	}
+	// Raw franz-go options (SASL, custom dialers, TLS overrides) apply to
+	var tracker *watermarkTracker
+	if hasGroup {
+		kopts = append(kopts, kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			if tracker != nil {
+				tracker.revoke(revoked)
+			}
+		}))
+	}
+	// subscribe clients exactly as they do to the producer client.
+	kopts = append(kopts, c.opts.ClientOpts...)
 	subCl, err := kgo.NewClient(kopts...)
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed to create Kafka subscribe client", err)
+	}
+	if hasGroup {
+		tracker = newWatermarkTracker(func(commitCtx context.Context, rec *kgo.Record) error {
+			return subCl.CommitRecords(commitCtx, rec)
+		})
 	}
 
 	pktCh := make(chan *transport.Packet, 64)
 	errCh := make(chan error, 1)
 	subCtx, subCancel := context.WithCancel(ctx)
-	maxRecv := c.opts.MaxRecvMsgSize
+	opts := c.opts
+	maxRecv := opts.MaxRecvMsgSize
 	dlqTopic := topic + ".dlq"
-	if c.opts.DLQTopic != "" && topic == c.opts.Topic {
-		dlqTopic = c.opts.DLQTopic
+	if opts.DLQTopic != "" && topic == opts.Topic {
+		dlqTopic = opts.DLQTopic
 	}
 
 	go func() {
 		defer close(pktCh)
+		var backoff fetchBackoff
 		for {
 			if subCtx.Err() != nil {
 				return
@@ -503,20 +673,35 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 			if subCtx.Err() != nil {
 				return
 			}
+			closed, fetchErr := pollErrors(fetches)
+			if closed {
+				return
+			}
+			if fetchErr != nil && fetches.NumRecords() == 0 {
+				opts.logger().Warn("argos/kafka: subscribe fetch failed, backing off", "topic", topic, "error", fetchErr)
+				if !backoff.wait(subCtx) {
+					return
+				}
+				continue
+			}
+			backoff.reset()
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				rec := iter.Next()
-				if len(rec.Value) > maxRecv {
-					select {
-					case errCh <- errors.Newf(errors.CodeResourceExhausted, "Kafka record size %d exceeds limit %d", len(rec.Value), maxRecv):
-					default:
-					}
-					return
+				if tracker != nil {
+					tracker.track(rec)
 				}
-				pkt := packetFromKafkaRecord(rec, subCl, dlqTopic, hasGroup)
+				if len(rec.Value) > maxRecv {
+					skipOversizedRecord(subCtx, subCl, tracker, rec, hasGroup, dlqTopic, opts)
+					continue
+				}
+				pkt := packetFromKafkaRecord(rec, subCl, tracker, dlqTopic, hasGroup, opts.MaxRedeliveries)
 				select {
 				case pktCh <- pkt:
 				case <-subCtx.Done():
+					if tracker != nil {
+						tracker.untrack(rec)
+					}
 					return
 				}
 			}
@@ -541,16 +726,34 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 	}, nil
 }
 
-func (c *ClientTransport) Close(_ context.Context) error {
+// Close flushes buffered records and closes the producer client. The flush is
+// bounded by ctx, or by defaultFlushTimeout when ctx has no deadline, so an
+// unreachable broker cannot block shutdown forever.
+func (c *ClientTransport) Close(ctx context.Context) error {
 	c.mu.Lock()
 	cl := c.cl
 	c.cl = nil
 	c.mu.Unlock()
 	if cl != nil {
-		_ = cl.Flush(context.Background())
+		_ = boundedFlush(ctx, cl)
 		cl.Close()
 	}
 	return nil
+}
+
+// boundedFlush flushes cl, bounded by ctx or defaultFlushTimeout when ctx has
+// no deadline. Records still buffered when the bound expires are abandoned by
+// the subsequent Close.
+func boundedFlush(ctx context.Context, cl *kgo.Client) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultFlushTimeout)
+		defer cancel()
+	}
+	return cl.Flush(ctx)
 }
 
 func (c *ClientTransport) Stop(ctx context.Context) error {
@@ -583,6 +786,12 @@ func Descriptor() *plugin.Descriptor {
 				if dlq := cfg.String("dlq_topic", ""); dlq != "" {
 					opts = append(opts, WithDLQTopic(dlq))
 				}
+				if n := cfg.Int("max_recv_msg_size", 0); n > 0 {
+					opts = append(opts, WithMaxRecvMsgSize(n))
+				}
+				if n := cfg.Int("max_redeliveries", 0); n > 0 {
+					opts = append(opts, WithMaxRedeliveries(n))
+				}
 			}
 			return &ServerTransport{
 				opts:    defaultOptions(opts...),
@@ -593,21 +802,23 @@ func Descriptor() *plugin.Descriptor {
 }
 
 type kafkaPacketStream struct {
-	ctx      context.Context
-	cl       *kgo.Client
-	topic    string
-	isServer bool
-	maxSend  int
-	head     transport.StreamHead
-	trailers message.Metadata
-	pktCh    <-chan *transport.Packet
-	errCh    <-chan error
-	closeFun func()
-	mu       sync.Mutex
-	closed   bool
+	ctx                  context.Context
+	cl                   *kgo.Client
+	topic                string
+	isServer             bool
+	allowedReplyPrefixes []string
+	logger               *slog.Logger
+	maxSend              int
+	head                 transport.StreamHead
+	trailers             message.Metadata
+	pktCh                <-chan *transport.Packet
+	errCh                <-chan error
+	closeFun             func()
+	mu                   sync.Mutex
+	closed               bool
 }
 
-func (s *kafkaPacketStream) Context() context.Context { return s.ctx }
+func (s *kafkaPacketStream) Context() context.Context   { return s.ctx }
 func (s *kafkaPacketStream) Head() transport.StreamHead { return s.head.Clone() }
 func (s *kafkaPacketStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.mu.Lock()
@@ -668,6 +879,15 @@ func (s *kafkaPacketStream) WritePacket(ctx context.Context, pkt *transport.Pack
 		if topic == "" && pkt.Headers != nil {
 			topic = pkt.Headers.Get(headerReplyTo)
 		}
+		if topic != "" && !isAllowedReplyTarget(topic, s.allowedReplyPrefixes) {
+			logger := s.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("argos/kafka: dropping reply to disallowed reply_to topic",
+				"reply_to", topic, "allowed_prefixes", s.allowedReplyPrefixes)
+			return nil
+		}
 	}
 	if topic == "" && s.topic != "" && !s.isServer {
 		topic = s.topic
@@ -719,34 +939,226 @@ func (s *kafkaPacketStream) Close() error {
 	return nil
 }
 
+type topicPartition struct {
+	topic     string
+	partition int32
+}
+
+type partitionWindow struct {
+	commitMu sync.Mutex
+	pending  []*kgo.Record
+	settled  map[int64]*kgo.Record
+}
+
+// watermarkTracker enforces at-least-once Kafka offset commits under concurrent
+// processing. For each topic/partition, only the highest contiguous offset whose
+// preceding records have all settled (Ack, Nack-requeue, DeadLetter, or oversized
+// skip) is committed to the broker. Out-of-order settlements are buffered, and
+// unsettled or non-requeued Nacked records hold back the partition watermark.
+type watermarkTracker struct {
+	mu         sync.Mutex
+	partitions map[topicPartition]*partitionWindow
+	commitFn   func(context.Context, *kgo.Record) error
+}
+
+func newWatermarkTracker(commitFn func(context.Context, *kgo.Record) error) *watermarkTracker {
+	return &watermarkTracker{
+		partitions: make(map[topicPartition]*partitionWindow),
+		commitFn:   commitFn,
+	}
+}
+
+func (t *watermarkTracker) track(rec *kgo.Record) {
+	if t == nil || rec == nil {
+		return
+	}
+	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	pw, ok := t.partitions[tp]
+	if !ok {
+		pw = &partitionWindow{settled: make(map[int64]*kgo.Record)}
+		t.partitions[tp] = pw
+	}
+	if n := len(pw.pending); n > 0 && pw.pending[n-1].Offset >= rec.Offset {
+		// Already tracked or partition rewound after rebalance.
+		for _, p := range pw.pending {
+			if p.Offset == rec.Offset {
+				return
+			}
+		}
+	}
+	pw.pending = append(pw.pending, rec)
+}
+
+func (t *watermarkTracker) untrack(rec *kgo.Record) {
+	if t == nil || rec == nil {
+		return
+	}
+	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	pw, ok := t.partitions[tp]
+	if !ok {
+		return
+	}
+	delete(pw.settled, rec.Offset)
+	for i := len(pw.pending) - 1; i >= 0; i-- {
+		if pw.pending[i].Offset == rec.Offset {
+			pw.pending = append(pw.pending[:i], pw.pending[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *watermarkTracker) revoke(revoked map[string][]int32) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for topic, parts := range revoked {
+		for _, p := range parts {
+			delete(t.partitions, topicPartition{topic: topic, partition: p})
+		}
+	}
+}
+
+func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
+	if t == nil || rec == nil {
+		return nil
+	}
+	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
+	t.mu.Lock()
+	pw, ok := t.partitions[tp]
+	t.mu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	pw.commitMu.Lock()
+	defer pw.commitMu.Unlock()
+
+	t.mu.Lock()
+	if t.partitions[tp] != pw {
+		t.mu.Unlock()
+		return nil // partition was revoked while waiting
+	}
+	pw.settled[rec.Offset] = rec
+	var highRec *kgo.Record
+	for _, p := range pw.pending {
+		if _, done := pw.settled[p.Offset]; !done {
+			break
+		}
+		highRec = p
+	}
+	t.mu.Unlock()
+
+	if highRec == nil {
+		return nil // earlier record(s) still unsettled; buffered until watermark advances
+	}
+	if err := t.commitFn(ctx, highRec); err != nil {
+		return err
+	}
+
+	t.mu.Lock()
+	if t.partitions[tp] == pw {
+		cut := 0
+		for cut < len(pw.pending) && pw.pending[cut].Offset <= highRec.Offset {
+			delete(pw.settled, pw.pending[cut].Offset)
+			cut++
+		}
+		if cut > 0 {
+			pw.pending = pw.pending[cut:]
+		}
+	}
+	t.mu.Unlock()
+	return nil
+}
+
+// kafkaDelivery settles a Kafka record exactly once. mu serializes settlement
+// attempts and done is only set after every broker operation succeeded, so a
+// failed Ack/Nack/DeadLetter can be retried (or settled differently) later.
+// When tracker is non-nil, offset commits advance only along the contiguous
+// settled watermark for the record's partition (at-least-once semantics).
 type kafkaDelivery struct {
-	cl       *kgo.Client
-	rec      *kgo.Record
-	dlqTopic string
-	hasGroup bool
-	done     atomic.Bool
+	cl              *kgo.Client
+	tracker         *watermarkTracker
+	rec             *kgo.Record
+	dlqTopic        string
+	hasGroup        bool
+	maxRedeliveries int
+
+	mu   sync.Mutex
+	done bool
+	// produced records that the requeue/DLQ copy already exists, so a retry
+	// after a failed commit does not produce a duplicate.
+	produced bool
 }
 
 func (d *kafkaDelivery) Ack(ctx context.Context) error {
-	if !d.done.CompareAndSwap(false, true) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
 		return nil
 	}
+	if err := d.commitLocked(ctx, "Kafka CommitRecords failed"); err != nil {
+		return err
+	}
+	d.done = true
+	return nil
+}
+
+func (d *kafkaDelivery) commitLocked(ctx context.Context, msg string) error {
 	if !d.hasGroup {
 		return nil
 	}
-	if err := d.cl.CommitRecords(ctx, d.rec); err != nil {
-		d.done.Store(false)
-		return errors.Wrap(errors.CodeUnavailable, "Kafka CommitRecords failed", err).
+	var err error
+	if d.tracker != nil {
+		err = d.tracker.settle(ctx, d.rec)
+	} else {
+		err = d.cl.CommitRecords(ctx, d.rec)
+	}
+	if err != nil {
+		return errors.Wrap(errors.CodeUnavailable, msg, err).
 			WithRetryable(true)
 	}
 	return nil
 }
 
 func (d *kafkaDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
-	if !opts.Requeue || d.done.Load() {
+	if !opts.Requeue {
 		return nil
 	}
-	if opts.DelayMS > 0 {
+	d.mu.Lock()
+	if d.done {
+		d.mu.Unlock()
+		return nil
+	}
+	count := 1
+	hdrs := make([]kgo.RecordHeader, 0, len(d.rec.Headers)+1)
+	for _, h := range d.rec.Headers {
+		if h.Key == headerRedeliveryCount {
+			if n, err := strconv.Atoi(string(h.Value)); err == nil && n >= 0 {
+				count = n + 1
+			}
+			continue
+		}
+		hdrs = append(hdrs, kgo.RecordHeader{Key: h.Key, Value: slices.Clone(h.Value)})
+	}
+	maxRedeliveries := d.maxRedeliveries
+	if maxRedeliveries <= 0 {
+		maxRedeliveries = defaultMaxRedeliveries
+	}
+	if count > maxRedeliveries && !d.produced {
+		d.mu.Unlock()
+		// Bounded redelivery: a persistently failing record goes to the DLQ
+		// instead of being re-produced forever.
+		return d.DeadLetter(ctx, errors.Newf(errors.CodeResourceExhausted,
+			"Kafka redelivery limit %d exceeded", maxRedeliveries))
+	}
+	defer d.mu.Unlock()
+	if opts.DelayMS > 0 && !d.produced {
 		timer := time.NewTimer(time.Duration(opts.DelayMS) * time.Millisecond)
 		select {
 		case <-timer.C:
@@ -755,77 +1167,110 @@ func (d *kafkaDelivery) Nack(ctx context.Context, opts message.NackOptions) erro
 			return errors.From(ctx.Err())
 		}
 	}
-	count := 1
-	hdrs := make([]kgo.RecordHeader, 0, len(d.rec.Headers)+1)
-	for _, h := range d.rec.Headers {
-		if h.Key == headerRedeliveryCount {
-			if n, err := strconv.Atoi(string(h.Value)); err == nil {
-				count = n + 1
-			}
-			continue
+	if !d.produced {
+		hdrs = append(hdrs, kgo.RecordHeader{
+			Key:   headerRedeliveryCount,
+			Value: []byte(strconv.Itoa(count)),
+		})
+		repub := &kgo.Record{
+			Topic:   d.rec.Topic,
+			Key:     slices.Clone(d.rec.Key),
+			Value:   slices.Clone(d.rec.Value),
+			Headers: hdrs,
 		}
-		hdrs = append(hdrs, kgo.RecordHeader{Key: h.Key, Value: slices.Clone(h.Value)})
-	}
-	hdrs = append(hdrs, kgo.RecordHeader{
-		Key:   headerRedeliveryCount,
-		Value: []byte(strconv.Itoa(count)),
-	})
-	repub := &kgo.Record{
-		Topic:   d.rec.Topic,
-		Key:     slices.Clone(d.rec.Key),
-		Value:   slices.Clone(d.rec.Value),
-		Headers: hdrs,
-	}
-	if err := d.cl.ProduceSync(ctx, repub).FirstErr(); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "Kafka Nack requeue produce failed", err).
-			WithRetryable(true)
-	}
-	d.done.Store(true)
-	if d.hasGroup {
-		if err := d.cl.CommitRecords(ctx, d.rec); err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "Kafka Nack CommitRecords failed", err).
+		if err := d.cl.ProduceSync(ctx, repub).FirstErr(); err != nil {
+			return errors.Wrap(errors.CodeUnavailable, "Kafka Nack requeue produce failed", err).
 				WithRetryable(true)
 		}
+		d.produced = true
 	}
+	if err := d.commitLocked(ctx, "Kafka Nack CommitRecords failed"); err != nil {
+		return err
+	}
+	d.done = true
 	return nil
 }
 
 func (d *kafkaDelivery) Extend(context.Context, int64) error { return nil }
 
 func (d *kafkaDelivery) DeadLetter(ctx context.Context, reason error) error {
-	if !d.done.CompareAndSwap(false, true) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
 		return nil
 	}
-	hdrs := make([]kgo.RecordHeader, 0, len(d.rec.Headers)+4)
-	for _, h := range d.rec.Headers {
-		hdrs = append(hdrs, kgo.RecordHeader{Key: h.Key, Value: slices.Clone(h.Value)})
-	}
-	hdrs = append(hdrs,
-		kgo.RecordHeader{Key: headerDLQOriginTopic, Value: []byte(d.rec.Topic)},
-		kgo.RecordHeader{Key: headerDLQOriginPart, Value: []byte(fmt.Sprintf("%d", d.rec.Partition))},
-		kgo.RecordHeader{Key: headerDLQOriginOffset, Value: []byte(fmt.Sprintf("%d", d.rec.Offset))},
-	)
-	if reason != nil {
-		hdrs = append(hdrs, kgo.RecordHeader{Key: headerDLQReason, Value: []byte(reason.Error())})
-	}
-	dlqRec := &kgo.Record{
-		Topic:   d.dlqTopic,
-		Key:     slices.Clone(d.rec.Key),
-		Value:   slices.Clone(d.rec.Value),
-		Headers: hdrs,
-	}
-	if err := d.cl.ProduceSync(ctx, dlqRec).FirstErr(); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "Kafka DLQ produce failed", err)
-	}
-	if d.hasGroup {
-		if err := d.cl.CommitRecords(ctx, d.rec); err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "Kafka CommitRecords after DLQ failed", err)
+	if !d.produced {
+		if d.dlqTopic == "" {
+			return errors.New(errors.CodeFailedPrecondition, "Kafka DeadLetter requires a DLQ topic")
 		}
+		hdrs := make([]kgo.RecordHeader, 0, len(d.rec.Headers)+4)
+		for _, h := range d.rec.Headers {
+			hdrs = append(hdrs, kgo.RecordHeader{Key: h.Key, Value: slices.Clone(h.Value)})
+		}
+		hdrs = append(hdrs,
+			kgo.RecordHeader{Key: headerDLQOriginTopic, Value: []byte(d.rec.Topic)},
+			kgo.RecordHeader{Key: headerDLQOriginPart, Value: []byte(fmt.Sprintf("%d", d.rec.Partition))},
+			kgo.RecordHeader{Key: headerDLQOriginOffset, Value: []byte(fmt.Sprintf("%d", d.rec.Offset))},
+		)
+		if reason != nil {
+			hdrs = append(hdrs, kgo.RecordHeader{Key: headerDLQReason, Value: []byte(reason.Error())})
+		}
+		dlqRec := &kgo.Record{
+			Topic:   d.dlqTopic,
+			Key:     slices.Clone(d.rec.Key),
+			Value:   slices.Clone(d.rec.Value),
+			Headers: hdrs,
+		}
+		if err := d.cl.ProduceSync(ctx, dlqRec).FirstErr(); err != nil {
+			return errors.Wrap(errors.CodeUnavailable, "Kafka DLQ produce failed", err).
+				WithRetryable(true)
+		}
+		d.produced = true
 	}
+	if err := d.commitLocked(ctx, "Kafka CommitRecords after DLQ failed"); err != nil {
+		return err
+	}
+	d.done = true
 	return nil
 }
 
-func packetFromKafkaRecord(rec *kgo.Record, cl *kgo.Client, dlqTopic string, hasGroup bool) *transport.Packet {
+// skipOversizedRecord removes a record exceeding MaxRecvMsgSize without
+// stopping consumption: it is dead-lettered when a DLQ topic is configured
+// (and the record is not itself on the DLQ topic, to avoid loops), and settled
+// through the partition watermark tracker so an earlier in-flight record's
+// offset is never skipped.
+func skipOversizedRecord(ctx context.Context, cl *kgo.Client, tracker *watermarkTracker, rec *kgo.Record, hasGroup bool, dlqTopic string, opts Options) {
+	logger := opts.logger()
+	attrs := []any{
+		"code", errors.CodeResourceExhausted.String(),
+		"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset,
+		"size", len(rec.Value), "limit", opts.MaxRecvMsgSize,
+	}
+	var dlqErr error
+	if dlqTopic != "" && rec.Topic != dlqTopic {
+		dlqCtx, cancel := context.WithTimeout(ctx, oversizedDLQTimeout)
+		d := &kafkaDelivery{cl: cl, tracker: tracker, rec: rec, dlqTopic: dlqTopic, hasGroup: hasGroup}
+		dlqErr = d.DeadLetter(dlqCtx, errors.Newf(errors.CodeResourceExhausted,
+			"Kafka record size %d exceeds limit %d", len(rec.Value), opts.MaxRecvMsgSize))
+		cancel()
+		if dlqErr == nil {
+			logger.Warn("argos/kafka: oversized record dead-lettered", append(attrs, "dlq_topic", dlqTopic)...)
+			return
+		}
+	}
+	var commitErr error
+	if hasGroup {
+		if tracker != nil {
+			commitErr = tracker.settle(ctx, rec)
+		} else {
+			commitErr = cl.CommitRecords(ctx, rec)
+		}
+	}
+	logger.Warn("argos/kafka: skipping oversized record",
+		append(attrs, "dlq_error", dlqErr, "commit_error", commitErr)...)
+}
+
+func packetFromKafkaRecord(rec *kgo.Record, cl *kgo.Client, tracker *watermarkTracker, dlqTopic string, hasGroup bool, maxRedeliveries int) *transport.Packet {
 	hdrs := recordHeadersToMeta(rec.Headers)
 	attrs := map[string]string{
 		"mq.topic":     rec.Topic,
@@ -843,10 +1288,12 @@ func packetFromKafkaRecord(rec *kgo.Record, cl *kgo.Client, dlqTopic string, has
 		Attrs:   attrs,
 		Payload: slices.Clone(rec.Value),
 		Delivery: &kafkaDelivery{
-			cl:       cl,
-			rec:      rec,
-			dlqTopic: dlqTopic,
-			hasGroup: hasGroup,
+			cl:              cl,
+			tracker:         tracker,
+			rec:             rec,
+			dlqTopic:        dlqTopic,
+			hasGroup:        hasGroup,
+			maxRedeliveries: maxRedeliveries,
 		},
 	}
 }

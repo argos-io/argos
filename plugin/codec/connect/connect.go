@@ -137,9 +137,9 @@ func (p *Protocol) NewFramerForHead(head transport.StreamHead) transport.Framer 
 	return wholebody.New()
 }
 
-func (p *Protocol) Codec() codec.EnvelopeCodec        { return p.codec }
-func (p *Protocol) CodecRegistry() *codec.Registry    { return p.reg }
-func (p *Protocol) Handshaker() protocol.Handshaker   { return nil }
+func (p *Protocol) Codec() codec.EnvelopeCodec              { return p.codec }
+func (p *Protocol) CodecRegistry() *codec.Registry          { return p.reg }
+func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return nil }
 
 func (p *Protocol) outboundCodecName(reg *codec.Registry) string {
@@ -397,13 +397,13 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 	if spec != nil && spec.NewRequest != nil {
 		target := spec.NewRequest()
 		if err := ser.Unmarshal(payload, target); err != nil {
-			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, malformedRequestError(err)
 		}
 		body = target
 	} else if len(payload) > 0 {
 		m := make(map[string]any)
 		if err := ser.Unmarshal(payload, &m); err != nil {
-			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, malformedRequestError(err)
 		}
 		body = m
 	}
@@ -446,6 +446,9 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 	headers := make(message.Metadata)
 	if env != nil {
 		copyUserHeaders(env.Meta, headers, true)
+	}
+	if hasReqHead {
+		dropRequestEchoedSetCookie(headers, reqHead.Headers)
 	}
 
 	if respErr != nil {
@@ -1099,8 +1102,10 @@ func codeToConnectHTTPStatus(code errors.Code) int {
 		return 400
 	case errors.CodeDeadlineExceeded:
 		return 504
-	case errors.CodeNotFound, errors.CodeUnimplemented:
+	case errors.CodeNotFound:
 		return 404
+	case errors.CodeUnimplemented:
+		return 501
 	case errors.CodeAlreadyExists, errors.CodeAborted:
 		return 409
 	case errors.CodePermissionDenied:
@@ -1108,7 +1113,7 @@ func codeToConnectHTTPStatus(code errors.Code) int {
 	case errors.CodeResourceExhausted:
 		return 429
 	case errors.CodeFailedPrecondition:
-		return 412
+		return 400
 	case errors.CodeUnavailable:
 		return 503
 	case errors.CodeUnauthenticated:
@@ -1219,6 +1224,46 @@ func validateInboundBinaryHeaders(md message.Metadata) error {
 	return nil
 }
 
+// malformedRequestError classifies a request-body decode failure. Errors that
+// already carry a specific canonical code (e.g. RESOURCE_EXHAUSTED or
+// INVALID_ARGUMENT from the serializer) are kept; anything else is a client
+// error and maps to INVALID_ARGUMENT (HTTP 400 per the Connect spec).
+func malformedRequestError(err error) error {
+	e := errors.From(err)
+	switch e.Code {
+	case errors.CodeUnknown, errors.CodeInternal:
+		return errors.Wrap(errors.CodeInvalidArgument, "malformed request body", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	return e
+}
+
+// dropRequestEchoedSetCookie removes Set-Cookie values that also appear on the
+// inbound request: a client-supplied Set-Cookie must never be reflected back
+// as a response cookie (e.g. when core encodes an error against the request
+// envelope's metadata).
+func dropRequestEchoedSetCookie(dst message.Metadata, reqHeaders message.Metadata) {
+	vals, ok := dst["set-cookie"]
+	if !ok || len(reqHeaders) == 0 {
+		return
+	}
+	reqVals := reqHeaders.Values("set-cookie")
+	if len(reqVals) == 0 {
+		return
+	}
+	kept := vals[:0:0]
+	for _, v := range vals {
+		if !slices.Contains(reqVals, v) {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) == 0 {
+		delete(dst, "set-cookie")
+		return
+	}
+	dst["set-cookie"] = kept
+}
+
 func copyUserHeaders(src, dst message.Metadata, response bool) {
 	for k, vals := range src {
 		lk := strings.ToLower(k)
@@ -1241,18 +1286,30 @@ func copyUserHeaders(src, dst message.Metadata, response bool) {
 	}
 }
 
+// isReservedHeader reports headers that must not be copied from user
+// metadata: protocol-owned, hop-by-hop and framing headers in both
+// directions, plus (for responses) credentials and request-only headers that
+// would otherwise be reflected when core encodes an error against the
+// request envelope.
 func isReservedHeader(k string, response bool) bool {
-	if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "x-argos-") {
+	if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "x-argos-") || strings.HasPrefix(k, "proxy-") {
 		return true
 	}
 	switch k {
 	case "content-type", "content-length", "content-encoding", "accept-encoding",
 		"connect-protocol-version", "connect-timeout-ms", "connect-content-encoding",
-		"connect-accept-encoding", "host", "user-agent", "connection", "te":
+		"connect-accept-encoding", "host", "user-agent", "connection", "te",
+		"keep-alive", "trailer", "transfer-encoding", "upgrade":
 		return true
 	}
-	if !response && strings.HasPrefix(k, "trailer-") {
-		return false
+	if response {
+		switch k {
+		case "authorization", "proxy-authorization", "cookie", "forwarded":
+			return true
+		}
+		if strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "accept") {
+			return true
+		}
 	}
 	return false
 }

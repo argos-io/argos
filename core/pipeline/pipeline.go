@@ -127,4 +127,3 @@ func ApplyStream(h StreamHandler, interceptors ...Interceptor) StreamHandler {
 	}
 	return h
 }
-

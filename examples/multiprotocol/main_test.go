@@ -25,7 +25,7 @@ func TestMultiprotocolExampleSinglePortAllProtocolsAndAdmin(t *testing.T) {
 	ex, err := startExample(ctx, []string{
 		"--listen=127.0.0.1:0",
 		"--admin-listen=127.0.0.1:0",
-	}, nil, io.Discard)
+	}, io.Discard)
 	if err != nil {
 		t.Fatalf("startExample failed: %v", err)
 	}

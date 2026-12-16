@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -86,20 +87,72 @@ func (rr *RoundRobin) Pick(_ context.Context, _ message.Metadata, endpoints []na
 func (rr *RoundRobin) Report(naming.Feedback) {}
 
 // P2CEWMA implements Power-of-Two-Choices load balancing weighted by EWMA latency and error rate.
+//
+// Penalties decay over time: with no new feedback, an endpoint's latency
+// EWMA relaxes toward the neutral baseline and its error rate toward zero
+// with time constant PenaltyDecay, so an endpoint avoided after failures is
+// eventually probed again. Stats not updated for StatsTTL are pruned, which
+// drops endpoints that disappeared from discovery.
 type P2CEWMA struct {
-	mu    sync.Mutex
-	stats map[string]*ewmaStat
+	mu        sync.Mutex
+	stats     map[string]*ewmaStat
+	decay     time.Duration
+	ttl       time.Duration
+	lastPrune time.Time
 }
 
 type ewmaStat struct {
 	ewmaNS    float64
 	errorRate float64
+	updated   time.Time
 }
 
-func NewP2CEWMA() *P2CEWMA {
-	return &P2CEWMA{
-		stats: make(map[string]*ewmaStat),
+const (
+	// p2cNeutralNS is the cost baseline (1ms) for unseen or fully decayed endpoints.
+	p2cNeutralNS = 1e6
+	// DefaultP2CPenaltyDecay is the default time constant of penalty decay.
+	DefaultP2CPenaltyDecay = 10 * time.Second
+	// DefaultP2CStatsTTL is the default idle time after which stats are pruned.
+	DefaultP2CStatsTTL = 5 * time.Minute
+)
+
+// P2COption customizes a P2CEWMA load balancer.
+type P2COption func(*P2CEWMA)
+
+// WithPenaltyDecay sets the time constant with which latency/error penalties
+// decay toward the neutral baseline in the absence of feedback (default 10s).
+func WithPenaltyDecay(d time.Duration) P2COption {
+	return func(p *P2CEWMA) {
+		if d > 0 {
+			p.decay = d
+		}
 	}
+}
+
+// WithStatsTTL sets how long per-endpoint stats are kept without feedback
+// before being pruned (default 5m).
+func WithStatsTTL(d time.Duration) P2COption {
+	return func(p *P2CEWMA) {
+		if d > 0 {
+			p.ttl = d
+		}
+	}
+}
+
+// NewP2CEWMA creates a P2C-EWMA load balancer. The zero value is also usable
+// and behaves as if constructed with no options.
+func NewP2CEWMA(opts ...P2COption) *P2CEWMA {
+	p := &P2CEWMA{
+		stats: make(map[string]*ewmaStat),
+		decay: DefaultP2CPenaltyDecay,
+		ttl:   DefaultP2CStatsTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
 }
 
 func (p *P2CEWMA) Pick(_ context.Context, _ message.Metadata, endpoints []naming.Endpoint) (naming.Endpoint, error) {
@@ -115,9 +168,11 @@ func (p *P2CEWMA) Pick(_ context.Context, _ message.Metadata, endpoints []naming
 		j++
 	}
 
+	now := time.Now()
 	p.mu.Lock()
-	ci := p.costLocked(endpoints[i])
-	cj := p.costLocked(endpoints[j])
+	p.pruneLocked(now)
+	ci := p.costLocked(endpoints[i], now)
+	cj := p.costLocked(endpoints[j], now)
 	p.mu.Unlock()
 
 	if cj < ci {
@@ -138,28 +193,76 @@ func (p *P2CEWMA) Report(fb naming.Feedback) {
 		errSample = 1.0
 	}
 
+	now := time.Now()
 	p.mu.Lock()
+	if p.stats == nil {
+		p.stats = make(map[string]*ewmaStat)
+	}
 	st, ok := p.stats[key]
 	if !ok {
-		st = &ewmaStat{ewmaNS: lat, errorRate: errSample}
+		st = &ewmaStat{ewmaNS: lat, errorRate: errSample, updated: now}
 		p.stats[key] = st
 	} else {
-		st.ewmaNS = alpha*lat + (1-alpha)*st.ewmaNS
-		st.errorRate = alpha*errSample + (1-alpha)*st.errorRate
+		ewma, errRate := p.decayedLocked(st, now)
+		st.ewmaNS = alpha*lat + (1-alpha)*ewma
+		st.errorRate = alpha*errSample + (1-alpha)*errRate
+		st.updated = now
 	}
+	p.pruneLocked(now)
 	p.mu.Unlock()
 }
 
-func (p *P2CEWMA) costLocked(ep naming.Endpoint) float64 {
-	st, ok := p.stats[endpointKey(ep)]
-	if !ok {
-		return 1e6 // 1ms neutral baseline for unseen endpoints
+func (p *P2CEWMA) decayTau() time.Duration {
+	if p.decay <= 0 {
+		return DefaultP2CPenaltyDecay
 	}
+	return p.decay
+}
+
+func (p *P2CEWMA) statsTTL() time.Duration {
+	if p.ttl <= 0 {
+		return DefaultP2CStatsTTL
+	}
+	return p.ttl
+}
+
+// decayedLocked returns st's latency EWMA and error rate decayed toward the
+// neutral baseline for the time elapsed since its last update.
+func (p *P2CEWMA) decayedLocked(st *ewmaStat, now time.Time) (ewmaNS, errorRate float64) {
+	elapsed := now.Sub(st.updated)
+	if elapsed <= 0 {
+		return st.ewmaNS, st.errorRate
+	}
+	f := math.Exp(-float64(elapsed) / float64(p.decayTau()))
+	return p2cNeutralNS + (st.ewmaNS-p2cNeutralNS)*f, st.errorRate * f
+}
+
+// pruneLocked drops stats idle for longer than the TTL. It sweeps at most
+// once per TTL/4 to keep Pick/Report O(1) amortized.
+func (p *P2CEWMA) pruneLocked(now time.Time) {
+	ttl := p.statsTTL()
+	if now.Sub(p.lastPrune) < ttl/4 {
+		return
+	}
+	p.lastPrune = now
+	for k, st := range p.stats {
+		if now.Sub(st.updated) > ttl {
+			delete(p.stats, k)
+		}
+	}
+}
+
+func (p *P2CEWMA) costLocked(ep naming.Endpoint, now time.Time) float64 {
 	weight := float64(ep.Weight)
 	if weight <= 0 {
 		weight = 1
 	}
-	return (st.ewmaNS * (1.0 + 10.0*st.errorRate)) / weight
+	st, ok := p.stats[endpointKey(ep)]
+	if !ok {
+		return p2cNeutralNS / weight // 1ms neutral baseline for unseen endpoints
+	}
+	ewma, errRate := p.decayedLocked(st, now)
+	return (ewma * (1.0 + 10.0*errRate)) / weight
 }
 
 func endpointKey(ep naming.Endpoint) string {
@@ -285,4 +388,3 @@ func fnv1a64(s string) uint64 {
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
 	return z ^ (z >> 31)
 }
-
