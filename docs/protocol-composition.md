@@ -74,9 +74,9 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 ### 3.1 栈 1：自定义二进制 RPC（TCP / TLS / UDS / In-Memory）
 
 - **DSL / IR**：`.proto`（`Service/Method` + `Pattern`）
-- **Transport**：`plugin/transport/{tcp,tls,uds}` 或内存 `BytePipe`
-- **Framer**：`LengthPrefixedFramer`（4 字节魔数/长度 + FrameType 区分 `Control` / `Data` / `StreamChunk` / `EndStream`）
-- **Session & Correlator**：`ControlHandler` 处理心跳 `PING/PONG` 帧；`ID Correlator` 基于 uint64 `StreamID` 在单连接上支持 100+ 并发乱序 RPC 与多路全双工流
+- **Transport**：`plugin/transport/{tcp,tls,uds}` 或内存 `BytePipe`，客户端 `binary.NewMuxClientTransport` + 服务端 `binary.WrapMuxServerTransport`
+- **Framer**：`LengthPrefixedFramer`（4 字节魔数 `"ARG1"` + 版本/标志 + FrameType 区分 `Request`/`Response`/`Ping`/`Pong` 与 `StreamOpen`/`StreamChunk`/`StreamCloseWrite`/`StreamEnd`/`StreamCancel`）
+- **Session & Correlator**：`ControlHandler` 处理心跳 `PING/PONG` 帧；单连接多路复用引擎按 uint32 `StreamID` 在同一条连接上并发承载乱序 `Unary` RPC 与 `ServerStream` / `ClientStream` / `BidiStream` 全双工流（支持半关闭、单流独立取消与向普通单流 TCP 服务端平滑回退）
 - **Codec Pipeline**：`BinaryCodec` + 可热插拔 `Serializer`（`proto` ↔ `json`）+ 可热插拔 `Compressor`（`none` ↔ `gzip`）
 
 ### 3.2 栈 2：HTTP/REST + SSE
@@ -92,11 +92,11 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **DSL / IR**：同一份业务 IR 按默认投影规则生成 MCP `tools/list` 清单（JSON Schema + Annotations + `Remediation` 错误说明；未声明 `side_effect` 且非幂等的操作保守标记 `destructiveHint: true`）
 - **Transport 与 Framer 组合**：
   - 本地进程模式：`plugin/transport/stdio` + `NDJSONFramer`（换行符分隔 JSON，Strict 禁用嵌入式裸换行）
-  - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json` 或 `text/event-stream`；`GET /mcp` 打开长驻 SSE 推送通道；`DELETE /mcp` 终止指定会话并返回 `204 No Content`）
+  - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json`；`GET /mcp` 校验 `Mcp-Session-Id` 与 `Accept: text/event-stream` 后打开会话绑定的长驻 SSE 服务端推送通道，由 `(*Protocol).NotifySession` / `BroadcastNotification` 有界推送 JSON-RPC 2.0 通知；`DELETE /mcp` 终止指定会话、优雅关闭活跃 SSE 推送流并返回 `204 No Content`）
 - **Streamable HTTP 会话安全与 Origin 校验（实例自有，零全局单例）**：
-  - **有状态会话表**：`initialize` 创建会话并签发 `Mcp-Session-Id`，内置空闲过期 `WithSessionIdleTTL`（默认 `30m`）与容量上限 `WithMaxSessions`（默认 `10_000`，满额先驱逐过期会话，仍满则返回 HTTP `503`）；客户端携带未知或已过期 `Mcp-Session-Id` 时返回 HTTP `404`；可选 `WithRequireSession(true)` 强制后续请求必须携带有效会话 ID；`DELETE /mcp` 缺头返回 `400`、无效会话返回 `404`。
+  - **有状态会话表**：`initialize` 创建会话并签发 `Mcp-Session-Id`，内置空闲过期 `WithSessionIdleTTL`（默认 `30m`）与容量上限 `WithMaxSessions`（默认 `10_000`，满额先驱逐过期会话，仍满则返回 HTTP `503`）；客户端携带未知或已过期 `Mcp-Session-Id` 时返回 HTTP `404`；可选 `WithRequireSession(true)` 强制后续请求必须携带有效会话 ID；`GET /mcp` 与 `DELETE /mcp` 缺头返回 `400`、无效会话返回 `404`。
   - **防 DNS Rebinding / CSRF 的 Origin 策略**：支持 `WithAllowedOrigins(...)` 显式白名单；未显式配置且监听在回环地址（通过 `plugin/transport/http` 写入 `StreamHead.Attrs["local_addr"]` 识别）时，自动拒绝非 loopback Origin 请求并返回 HTTP `403`。
-- **Session & Peer**：`MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ 双向 `Peer`（支持 Server 反向发起 `sampling/createMessage` 或通知）
+- **Session & Peer**：`MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ 双向 `Peer` / `NotifySession`（支持 Server 反向发起 `sampling/createMessage` 或服务端事件通知）
 
 ### 3.4 栈 4：原生 gRPC & gRPC-Web（零引入 `google.golang.org/grpc`）
 
@@ -141,8 +141,8 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **Transport**：`testing/argostest` In-Memory Broker（M2）与 `plugin/transport/{nats,kafka}`（M4），入站帧统一受 `transport.LimitRecv` 大小边界保护。
 - **Codec Pipeline**：`CloudEventsCodec`（`structured` 或 `binary` 模式，规范映射 `ce_id`, `ce_source`, `ce_type`, `ce_traceparent`）+ `proto`/`json` Serializer
 - **投递语义、水位线提交与回复安全边界**：
-  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，并受 `WithMaxRedeliveries` 保护避免毒丸无限重投；
-  - **Kafka 分区连续水位线提交**：`plugin/transport/kafka` 内置按 `(Topic, Partition)` 追踪的 `watermarkTracker`，允许消息并发乱序处理，但**仅提交从最低未完成 offset 起连续已确认的前缀**（并在分区 Rebalance `OnPartitionsRevoked` 时清理状态），严格保证 At-Least-Once 不因乱序 `Ack` 跳过未处理消息；
+  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，并受 `WithMaxRedeliveries` 保护避免毒丸无限重投；对于未显式调用 `Delivery` 的强类型 `OneWay` Handler 及解码/路由异常，`core/server` 自动执行默认结算（成功 → `Ack`；`IsRetryable(err)` → `Nack(Requeue: true)`；不可重试或解码异常 → `DeadLetter` 或 `Nack(Requeue: false)`），同时对显式调用过 `Delivery` 的 Handler 保持幂等不重复结算；
+  - **Kafka 分区连续水位线提交与有界反压**：`plugin/transport/kafka` 内置按 `(Topic, Partition)` 追踪的 `watermarkTracker`，允许消息并发乱序处理，但**仅提交从最低未完成 offset 起连续已确认的前缀**（并在分区 Rebalance `OnPartitionsRevoked` 时清理状态），且受 `WithMaxPendingPerPartition`（默认 `1024`）有界反压保护防止慢消息卡住水位线引发无界积压；
   - **NATS JetStream 校验不覆盖**：启动时若目标 Stream 已存在，默认仅校验其 `Subjects` 是否覆盖当前订阅主题（不覆盖则以 `CodeFailedPrecondition` + `Remediation` 快速失败），**绝不静默调用 `UpdateStream` 覆盖运维侧保留策略/副本数**（仅当显式配置 `WithStreamUpdate(true)` 时才自动更新）；
   - **服务端 `reply_to` 目标前缀白名单（防消息重定向滥用）**：Request-Reply 模式下，服务端向 `mq.reply_to` 回包前强制校验目标主题是否命中 `WithAllowedReplyPrefixes`（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`），未命中目标将被拒绝并记告警日志，防止恶意生产者把响应重定向到任意内部命令主题。
 

@@ -20,9 +20,16 @@ func TestNDJSONConformanceAndNewlineGuard(t *testing.T) {
 	)
 
 	var discard nopWriter
-	err := f.WritePacket(&discard, &transport.Packet{Payload: []byte("line1\nline2")}, 1024)
-	if errors.CodeOf(err) != errors.CodeInvalidArgument {
-		t.Fatalf("expected CodeInvalidArgument for embedded newline, got %v", err)
+	for _, bad := range [][]byte{
+		[]byte("line1\nline2"),
+		[]byte("line1\rline2"),
+		[]byte("trailing\r"),
+		[]byte("crlf\r\nnext"),
+	} {
+		err := f.WritePacket(&discard, &transport.Packet{Payload: bad}, 1024)
+		if errors.CodeOf(err) != errors.CodeInvalidArgument {
+			t.Fatalf("expected CodeInvalidArgument for %q, got %v", bad, err)
+		}
 	}
 }
 

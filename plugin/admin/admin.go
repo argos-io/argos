@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 
 // Options configures an isolated Admin introspection Server.
 type Options struct {
+	// Network selects the listener network ("tcp" or "unix"). Defaults to "tcp",
+	// or "unix" when ListenAddr uses a "unix://" or "unix:" prefix.
+	Network             string
 	ListenAddr          string
 	App                 *app.App
 	GovernanceProviders map[string]func() any
@@ -33,6 +37,16 @@ type Options struct {
 	// Logger receives operational warnings (e.g. unauthenticated non-loopback
 	// binds). Defaults to slog.Default().
 	Logger *slog.Logger
+}
+
+// Option mutates Admin Server Options.
+type Option func(*Options)
+
+// WithNetwork overrides the listener network (e.g. "tcp" or "unix").
+func WithNetwork(network string) Option {
+	return func(o *Options) {
+		o.Network = strings.TrimSpace(network)
+	}
 }
 
 // Server serves health, readiness, pprof, and runtime introspection endpoints
@@ -54,8 +68,13 @@ var (
 
 // NewServer constructs an Admin Server. By default ListenAddr is "127.0.0.1:0";
 // pprof routes are registered only when Options.EnablePprof is true.
-func NewServer(opts Options) *Server {
-	if opts.ListenAddr == "" {
+func NewServer(opts Options, extra ...Option) *Server {
+	for _, fn := range extra {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	if opts.ListenAddr == "" && strings.ToLower(strings.TrimSpace(opts.Network)) != "unix" {
 		opts.ListenAddr = "127.0.0.1:0"
 	}
 	s := &Server{
@@ -77,7 +96,7 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusServiceUnavailable, app.ReadyStatus{Ready: false})
 			return
 		}
-		rep := s.opts.App.ReadyReport(r.Context())
+		rep := sanitizeReadyReport(s.opts.App.ReadyReport(r.Context()))
 		if !s.opts.App.Ready() {
 			rep.Ready = false
 		}
@@ -115,6 +134,38 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /introspect/governance", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, s.collectGovernance())
 	})
+}
+
+func sanitizeReadyReport(rep app.ReadyStatus) app.ReadyStatus {
+	if len(rep.Plugins) == 0 {
+		return rep
+	}
+	sanitized := make(map[string]string, len(rep.Plugins))
+	for name, st := range rep.Plugins {
+		if st == "ready" {
+			sanitized[name] = "ready"
+			continue
+		}
+		sanitized[name] = sanitizePluginReadyStatus(st)
+	}
+	rep.Plugins = sanitized
+	return rep
+}
+
+func sanitizePluginReadyStatus(st string) string {
+	raw, ok := strings.CutPrefix(st, "unready: ")
+	if !ok {
+		return "not ready"
+	}
+	if prefix, _, hasColon := strings.Cut(raw, ":"); hasColon {
+		if code, valid := argoserr.ParseCode(prefix); valid && code != argoserr.CodeOK {
+			return "not ready: " + code.String()
+		}
+	}
+	if code, valid := argoserr.ParseCode(raw); valid && code != argoserr.CodeOK {
+		return "not ready: " + code.String()
+	}
+	return "not ready"
 }
 
 func (s *Server) collectGovernance() map[string]any {
@@ -173,11 +224,52 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-// Start binds the TCP listener synchronously and begins serving admin endpoints in the background.
+func resolveListenTarget(network, addr string) (string, string) {
+	netName := strings.ToLower(strings.TrimSpace(network))
+	target := strings.TrimSpace(addr)
+	switch {
+	case strings.HasPrefix(target, "unix://"):
+		return "unix", strings.TrimPrefix(target, "unix://")
+	case strings.HasPrefix(target, "unix:"):
+		return "unix", strings.TrimPrefix(target, "unix:")
+	case strings.HasPrefix(target, "tcp://"):
+		if netName == "" {
+			netName = "tcp"
+		}
+		return netName, strings.TrimPrefix(target, "tcp://")
+	default:
+		if netName == "" {
+			netName = "tcp"
+		}
+		return netName, target
+	}
+}
+
+// Start binds the TCP or Unix Domain Socket listener synchronously and begins
+// serving admin endpoints in the background. Calling Start while already
+// running fails with CodeFailedPrecondition.
 func (s *Server) Start(ctx context.Context) error {
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.opts.ListenAddr)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.srv != nil || s.ln != nil {
+		s.mu.Unlock()
+		return argoserr.New(argoserr.CodeFailedPrecondition, "admin server is already running").
+			WithDomain(argoserr.DomainFramework)
+	}
+
+	network, addr := resolveListenTarget(s.opts.Network, s.opts.ListenAddr)
+	if network == "unix" && addr == "" {
+		s.mu.Unlock()
+		return argoserr.New(argoserr.CodeInvalidArgument, "admin unix socket address cannot be empty").
+			WithDomain(argoserr.DomainFramework)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, network, addr)
 	if err != nil {
-		return argoserr.Wrap(argoserr.CodeUnavailable, "admin listen failed", err)
+		s.mu.Unlock()
+		return argoserr.Wrap(argoserr.CodeUnavailable, "admin listen failed", err).
+			WithDomain(argoserr.DomainFramework)
 	}
 	if s.opts.Auth == nil && !isLoopback(ln.Addr()) {
 		logger := s.opts.Logger
@@ -192,7 +284,6 @@ func (s *Server) Start(ctx context.Context) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	s.mu.Lock()
 	s.ln = ln
 	s.srv = httpSrv
 	s.mu.Unlock()
@@ -208,19 +299,52 @@ func (s *Server) Start(ctx context.Context) error {
 
 // Stop gracefully closes the admin HTTP server.
 func (s *Server) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	srv := s.srv
 	ln := s.ln
 	s.srv = nil
+	s.ln = nil
 	s.mu.Unlock()
 
 	if srv != nil {
-		return srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if ln != nil {
+				_ = ln.Close()
+			}
+			return wrapStopError(err)
+		}
+		return nil
 	}
 	if ln != nil {
-		return ln.Close()
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return wrapStopError(err)
+		}
 	}
 	return nil
+}
+
+func wrapStopError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ae *argoserr.Error
+	if errors.As(err, &ae) {
+		return ae
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return argoserr.Wrap(argoserr.CodeDeadlineExceeded, "admin server shutdown timed out", err).
+			WithDomain(argoserr.DomainFramework)
+	case errors.Is(err, context.Canceled):
+		return argoserr.Wrap(argoserr.CodeCanceled, "admin server shutdown canceled", err).
+			WithDomain(argoserr.DomainFramework)
+	default:
+		return argoserr.Wrap(argoserr.CodeInternal, "admin server stop failed", err).
+			WithDomain(argoserr.DomainFramework)
+	}
 }
 
 // Inspect returns runtime metadata about the Admin server.
@@ -238,6 +362,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func isLoopback(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	if _, ok := addr.(*net.UnixAddr); ok || addr.Network() == "unix" {
+		return true
+	}
 	tcp, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return false

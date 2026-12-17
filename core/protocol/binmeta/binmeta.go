@@ -5,6 +5,8 @@ package binmeta
 import (
 	"encoding/base64"
 	"strings"
+
+	"github.com/argos-io/argos/core/errors"
 )
 
 // IsBinaryKey reports whether key follows the "-bin" binary metadata suffix convention.
@@ -19,8 +21,18 @@ func EncodeValue(raw []byte) string {
 
 // DecodeValue decodes either padded or unpadded Base64 metadata values.
 func DecodeValue(encoded string) ([]byte, error) {
+	var (
+		b   []byte
+		err error
+	)
 	if strings.ContainsRune(encoded, '=') {
-		return base64.StdEncoding.DecodeString(encoded)
+		b, err = base64.StdEncoding.DecodeString(encoded)
+	} else {
+		b, err = base64.RawStdEncoding.DecodeString(encoded)
 	}
-	return base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeInvalidArgument, "invalid base64 binary metadata", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	return b, nil
 }

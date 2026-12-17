@@ -4,8 +4,11 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
@@ -19,27 +22,40 @@ import (
 	"strings"
 	"time"
 
+	"github.com/argos-io/argos/core/app"
 	"github.com/argos-io/argos/core/client"
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/naming"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/protocol"
 	"github.com/argos-io/argos/core/transport"
 	"github.com/argos-io/argos/plugin/codec/binary"
+	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
+	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
 	"github.com/argos-io/argos/plugin/codec/httpjson"
 	"github.com/argos-io/argos/plugin/codec/mcp"
+	yamlconfig "github.com/argos-io/argos/plugin/config/yaml"
+	"github.com/argos-io/argos/plugin/governance/breaker"
+	"github.com/argos-io/argos/plugin/governance/hedging"
+	"github.com/argos-io/argos/plugin/governance/ratelimit"
+	"github.com/argos-io/argos/plugin/governance/recovery"
+	"github.com/argos-io/argos/plugin/governance/retry"
+	"github.com/argos-io/argos/plugin/governance/timeout"
+	"github.com/argos-io/argos/plugin/security/apikey"
+	"github.com/argos-io/argos/plugin/security/rbac"
 	httptransport "github.com/argos-io/argos/plugin/transport/http"
 	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
+	"github.com/argos-io/argos/schema"
 	"github.com/argos-io/argos/schema/codegen"
-	jsonschemadsl "github.com/argos-io/argos/schema/dsl/jsonschema"
-	protoparser "github.com/argos-io/argos/schema/dsl/proto"
 	"github.com/argos-io/argos/schema/ir"
 	"github.com/argos-io/argos/schema/validate"
 )
 
 const (
 	ExitOK            = 0
-	ExitInternal      = 1 // CLI could not render its own result (e.g. JSON encoding failure)
+	ExitInternal      = 1 // Internal failure or output/filesystem I/O error
 	ExitUsageOrConfig = 2
 	ExitValidation    = 3
 	ExitCallError     = 4
@@ -76,24 +92,31 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Opti
 		opts.WorkDir, _ = os.Getwd()
 	}
 
-	jsonOut, cleaned, jsonErr := extractJSONFlag(args)
+	jsonOut, jsonErr := detectJSONFlag(args)
 	if jsonErr != nil {
 		// The caller asked for --json (with a bad value); answer machine-readably.
 		return emit(stdout, stderr, true, "help", ExitUsageOrConfig, nil, []Diag{*jsonErr})
 	}
-	if len(cleaned) == 0 {
+	trimmed := consumeLeadingJSONFlags(args)
+	if len(trimmed) == 0 {
 		return emit(stdout, stderr, jsonOut, "help", ExitUsageOrConfig, nil, []Diag{{
 			Severity:    "error",
 			Code:        "MISSING_COMMAND",
 			Message:     "expected subcommand: init | gen | validate | inspect | call | config | doctor",
-			Remediation: "Run `argos <command> --json`.",
+			Remediation: "Run `argos --help` or `argos <command> --json`.",
 		}})
 	}
 
-	cmd := cleaned[0]
-	rest := cleaned[1:]
+	cmd := trimmed[0]
+	rest := trimmed[1:]
 
 	switch cmd {
+	case "help", "--help", "-h":
+		topic := "argos"
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			topic = rest[0]
+		}
+		return emitHelp(stdout, stderr, jsonOut, topic)
 	case "init":
 		return runInit(rest, stdout, stderr, jsonOut, opts)
 	case "gen":
@@ -105,30 +128,34 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Opti
 	case "call":
 		return runCall(ctx, rest, stdout, stderr, jsonOut)
 	case "config":
-		if len(rest) == 0 {
+		subArgs := consumeLeadingJSONFlags(rest)
+		if len(subArgs) == 0 {
 			return emit(stdout, stderr, jsonOut, "config", ExitUsageOrConfig, nil, []Diag{{
 				Severity: "error",
 				Code:     "MISSING_SUBCOMMAND",
 				Message:  "expected `config schema` or `config explain`",
 			}})
 		}
-		switch rest[0] {
+		if subArgs[0] == "--help" || subArgs[0] == "-h" || subArgs[0] == "help" {
+			return emitHelp(stdout, stderr, jsonOut, "config")
+		}
+		switch subArgs[0] {
 		case "schema":
-			if _, d := parseStrictFlags(rest[1:], flagSpec{}); d != nil {
+			pf, d := parseStrictFlags(subArgs[1:], flagSpec{})
+			if d != nil {
 				return emit(stdout, stderr, jsonOut, "config schema", ExitUsageOrConfig, nil, []Diag{*d})
+			}
+			if pf.bools["help"] {
+				return emitHelp(stdout, stderr, jsonOut, "config schema")
 			}
 			return runConfigSchema(stdout, stderr, jsonOut)
 		case "explain":
-			// --set is repeatable; validate here, then let config.Store parse all occurrences.
-			if _, d := parseStrictFlags(rest[1:], flagSpec{values: []string{"config", "set"}}); d != nil {
-				return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{*d})
-			}
-			return runConfigExplain(rest[1:], stdout, stderr, jsonOut, opts)
+			return runConfigExplain(subArgs[1:], stdout, stderr, jsonOut, opts)
 		default:
-			return emit(stdout, stderr, jsonOut, "config "+rest[0], ExitUsageOrConfig, nil, []Diag{{
+			return emit(stdout, stderr, jsonOut, "config "+subArgs[0], ExitUsageOrConfig, nil, []Diag{{
 				Severity: "error",
 				Code:     "UNKNOWN_SUBCOMMAND",
-				Message:  fmt.Sprintf("unknown config subcommand %q", rest[0]),
+				Message:  fmt.Sprintf("unknown config subcommand %q", subArgs[0]),
 			}})
 		}
 	case "doctor":
@@ -143,12 +170,24 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, opts Opti
 }
 
 func runInit(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	pf, d := parseStrictFlags(args, flagSpec{values: []string{"dir", "name", "module", "layout"}})
+	pf, d := parseStrictFlags(args, flagSpec{
+		values: []string{"dir", "name", "module", "layout"},
+		bools:  []string{"force"},
+	})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{*d})
 	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "init")
+	}
 	flags := pf.values
+	force := pf.bools["force"]
+
 	dir := firstNonEmpty(flags["dir"], opts.WorkDir)
+	if dir != "" && !filepath.IsAbs(dir) && opts.WorkDir != "" {
+		dir = filepath.Join(opts.WorkDir, dir)
+	}
+
 	name := firstNonEmpty(flags["name"], "argos-service")
 	if v, set := flags["name"]; set && v == "" {
 		name = ""
@@ -181,7 +220,7 @@ func runInit(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options
 	}
 
 	pkg := strings.ReplaceAll(strings.ReplaceAll(name, "-", "_"), ".", "_")
-	goMod := fmt.Sprintf("module %s\n\ngo 1.27\n", mod)
+	goMod := fmt.Sprintf("module %s\n\ngo 1.27\n\nrequire (\n\tgithub.com/argos-io/argos/core v0.0.0\n\tgithub.com/argos-io/argos/plugin v0.0.0\n)\n", mod)
 	protoSrc := fmt.Sprintf(`syntax = "proto3";
 package %s.v1;
 
@@ -271,6 +310,9 @@ func (s *Service) Ping(ctx context.Context, id, text string) (*domain.Message, e
 import (
 	"context"
 
+	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/server"
+
 	app "%s/internal/application/%s"
 )
 
@@ -297,7 +339,19 @@ func (h *Handler) Ping(ctx context.Context, req *PingRequestDTO) (*PingResponseD
 	}
 	return &PingResponseDTO{Reply: "pong:" + msg.Body}, nil
 }
-`, mod, pkg),
+
+func RegisterEchoService(srv *server.Server, h *Handler) error {
+	op := &contract.Operation{
+		Service:    "%s.v1.EchoService",
+		Name:       "Ping",
+		Pattern:    contract.PatternUnary,
+		Idempotent: true,
+		SideEffect: contract.SideEffectReadOnly,
+		HTTP:       &contract.HTTPBinding{Method: "POST", Path: "/v1/ping"},
+	}
+	return server.RegisterTypedUnary(srv, op, h.Ping)
+}
+`, mod, pkg, pkg),
 			filepath.Join(dir, "internal", "infrastructure", "persistence", "memory.go"): fmt.Sprintf(`package persistence
 
 import (
@@ -341,6 +395,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	argosapp "github.com/argos-io/argos/core/app"
+	"github.com/argos-io/argos/core/server"
+	"github.com/argos-io/argos/plugin/codec/httpjson"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
 
 	app "%s/internal/application/%s"
 	"%s/internal/infrastructure/persistence"
@@ -348,30 +410,120 @@ import (
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	tr, err := httptransport.Listen("127.0.0.1:8080")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen error: %%v\n", err)
+		os.Exit(1)
+	}
+
 	repo := persistence.NewMemoryRepo()
 	svc := app.NewService(repo)
 	h := rpc.NewHandler(svc)
-	resp, err := h.Ping(context.Background(), &rpc.PingRequestDTO{Message: "hello-ddd"})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %%v\n", err)
+
+	srv := server.New(
+		server.WithTransports(tr),
+		server.WithProtocols(httpjson.NewProtocol()),
+	)
+	if err := rpc.RegisterEchoService(srv, h); err != nil {
+		_ = tr.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "register error: %%v\n", err)
 		os.Exit(1)
 	}
-	fmt.Fprintln(os.Stdout, resp.Reply)
+
+	application := argosapp.New(
+		argosapp.WithName(%q),
+		argosapp.WithServers(srv),
+	)
+	if err := application.Start(ctx); err != nil {
+		_ = tr.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "start error: %%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stdout, "Argos DDD service listening on http://%%s\n", tr.Addr())
+
+	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = application.Shutdown(shutCtx)
 }
-`, mod, pkg, mod, mod),
+`, mod, pkg, mod, mod, name),
 		}
 	} else {
-		mainGo := `package main
+		mainGo := fmt.Sprintf(`package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/argos-io/argos/core/app"
+	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/server"
+	"github.com/argos-io/argos/plugin/codec/httpjson"
+	httptransport "github.com/argos-io/argos/plugin/transport/http"
 )
 
-func main() {
-	fmt.Fprintln(os.Stdout, "Argos service scaffold ready (zero-config mode).")
+type PingReq struct {
+	Message string `+"`json:\"message\"`"+`
 }
-`
+
+type PingResp struct {
+	Reply string `+"`json:\"reply\"`"+`
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	tr, err := httptransport.Listen("127.0.0.1:8080")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen error: %%v\n", err)
+		os.Exit(1)
+	}
+
+	srv := server.New(
+		server.WithTransports(tr),
+		server.WithProtocols(httpjson.NewProtocol()),
+	)
+	op := &contract.Operation{
+		Service:    "%s.v1.EchoService",
+		Name:       "Ping",
+		Pattern:    contract.PatternUnary,
+		Idempotent: true,
+		SideEffect: contract.SideEffectReadOnly,
+		HTTP:       &contract.HTTPBinding{Method: "POST", Path: "/v1/ping"},
+	}
+	if err := server.RegisterTypedUnary(srv, op, func(_ context.Context, req *PingReq) (*PingResp, error) {
+		return &PingResp{Reply: "pong:" + req.Message}, nil
+	}); err != nil {
+		_ = tr.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "register error: %%v\n", err)
+		os.Exit(1)
+	}
+
+	application := app.New(
+		app.WithName(%q),
+		app.WithServers(srv),
+	)
+	if err := application.Start(ctx); err != nil {
+		_ = tr.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "start error: %%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stdout, "Argos service listening on http://%%s\n", tr.Addr())
+
+	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = application.Shutdown(shutCtx)
+}
+`, pkg, name)
 		files = map[string]string{
 			filepath.Join(dir, "go.mod"):               goMod,
 			filepath.Join(dir, "proto", name+".proto"): protoSrc,
@@ -379,21 +531,41 @@ func main() {
 		}
 	}
 
-	created := make([]string, 0, len(files))
-	for p, content := range files {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	if !force {
+		for _, p := range paths {
+			if _, err := os.Lstat(p); err == nil {
+				return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+					Severity:    "error",
+					Code:        "FILE_EXISTS",
+					Path:        p,
+					Message:     fmt.Sprintf("refusing to overwrite existing file %s without --force", p),
+					Remediation: "Pass --force to overwrite existing files, or specify a fresh --dir.",
+				}})
+			}
+		}
+	}
+
+	created := make([]string, 0, len(paths))
+	for _, p := range paths {
+		content := files[p]
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-			return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+			return emit(stdout, stderr, jsonOut, "init", ExitInternal, nil, []Diag{{
 				Severity: "error", Code: "IO_ERROR", Path: p, Message: err.Error(),
 			}})
 		}
 		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			return emit(stdout, stderr, jsonOut, "init", ExitUsageOrConfig, nil, []Diag{{
+			return emit(stdout, stderr, jsonOut, "init", ExitInternal, nil, []Diag{{
 				Severity: "error", Code: "WRITE_ERROR", Path: p, Message: err.Error(),
 			}})
 		}
 		created = append(created, p)
 	}
-	sort.Strings(created)
 	return emit(stdout, stderr, jsonOut, "init", ExitOK, map[string]any{
 		"dir":    dir,
 		"module": mod,
@@ -404,11 +576,15 @@ func main() {
 
 func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
 	pf, d := parseStrictFlags(args, flagSpec{
-		values: []string{"input", "out", "base", "pkg", "version"},
-		bools:  []string{"check", "external-types"},
+		values:      []string{"input", "out", "base", "pkg", "version"},
+		multiValues: []string{"import-path"},
+		bools:       []string{"check", "external-types"},
 	})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "gen")
 	}
 	checkOnly := pf.bools["check"]
 	externalTypes := pf.bools["external-types"]
@@ -428,12 +604,11 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 	} else if !filepath.IsAbs(outDir) {
 		outDir = filepath.Join(opts.WorkDir, outDir)
 	}
+	importPaths := resolveImportPaths(pf.multiValues["import-path"], opts.WorkDir)
 
-	s, err := loadSchemaFile(input)
-	if err != nil {
-		return emit(stdout, stderr, jsonOut, "gen", ExitValidation, nil, []Diag{{
-			Severity: "error", Code: "PARSE_ERROR", Path: input, Message: err.Error(),
-		}})
+	s, loadCode, loadDiag := loadSchemaFile(input, importPaths)
+	if loadDiag != nil {
+		return emit(stdout, stderr, jsonOut, "gen", loadCode, nil, []Diag{*loadDiag})
 	}
 	vDiags := validate.Schema(s)
 	if validate.HasErrors(vDiags) {
@@ -471,19 +646,19 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 	}
 
 	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{{
-			Severity: "error", Code: "IO_ERROR", Message: err.Error(),
+		return emit(stdout, stderr, jsonOut, "gen", ExitInternal, nil, []Diag{{
+			Severity: "error", Code: "IO_ERROR", Path: outDir, Message: err.Error(),
 		}})
 	}
 	goPath := filepath.Join(outDir, out.GoFilename)
 	manPath := filepath.Join(outDir, out.ManifestFilename)
 	if err := os.WriteFile(goPath, out.GoCode, 0644); err != nil {
-		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{{
+		return emit(stdout, stderr, jsonOut, "gen", ExitInternal, nil, []Diag{{
 			Severity: "error", Code: "WRITE_ERROR", Path: goPath, Message: err.Error(),
 		}})
 	}
 	if err := os.WriteFile(manPath, out.ToolsManifest, 0644); err != nil {
-		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{{
+		return emit(stdout, stderr, jsonOut, "gen", ExitInternal, nil, []Diag{{
 			Severity: "error", Code: "WRITE_ERROR", Path: manPath, Message: err.Error(),
 		}})
 	}
@@ -494,9 +669,15 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 }
 
 func runValidate(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	pf, d := parseStrictFlags(args, flagSpec{values: []string{"input"}})
+	pf, d := parseStrictFlags(args, flagSpec{
+		values:      []string{"input"},
+		multiValues: []string{"import-path"},
+	})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "validate", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "validate")
 	}
 	flags := pf.values
 	input := flags["input"]
@@ -508,11 +689,10 @@ func runValidate(args []string, stdout, stderr io.Writer, jsonOut bool, opts Opt
 	if !filepath.IsAbs(input) {
 		input = filepath.Join(opts.WorkDir, input)
 	}
-	s, err := loadSchemaFile(input)
-	if err != nil {
-		return emit(stdout, stderr, jsonOut, "validate", ExitValidation, nil, []Diag{{
-			Severity: "error", Code: "PARSE_ERROR", Path: input, Message: err.Error(),
-		}})
+	importPaths := resolveImportPaths(pf.multiValues["import-path"], opts.WorkDir)
+	s, loadCode, loadDiag := loadSchemaFile(input, importPaths)
+	if loadDiag != nil {
+		return emit(stdout, stderr, jsonOut, "validate", loadCode, nil, []Diag{*loadDiag})
 	}
 	vDiags := validate.Schema(s)
 	cliDiags := toCLIDiags(vDiags)
@@ -529,12 +709,22 @@ func runValidate(args []string, stdout, stderr io.Writer, jsonOut bool, opts Opt
 }
 
 func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
-	pf, d := parseStrictFlags(args, flagSpec{values: []string{"url", "addr", "input", "timeout"}})
+	pf, d := parseStrictFlags(args, flagSpec{
+		values:      []string{"url", "addr", "input", "timeout"},
+		multiValues: []string{"header", "import-path"},
+	})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{*d})
 	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "inspect")
+	}
 	flags := pf.values
-	timeout, d := parseTimeoutFlag(flags["timeout"])
+	timeoutDur, d := parseTimeoutFlag(flags["timeout"])
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	hdrs, d := parseHeaderFlags(pf.multiValues["header"])
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "inspect", ExitUsageOrConfig, nil, []Diag{*d})
 	}
@@ -553,7 +743,20 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 				Severity: "error", Code: "INVALID_URL", Message: err.Error(),
 			}})
 		}
-		httpClient := &http.Client{Timeout: timeout}
+		for k, vals := range hdrs {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		tr := &http.Transport{
+			Proxy:              nil,
+			DisableCompression: true,
+		}
+		defer tr.CloseIdleConnections()
+		httpClient := &http.Client{
+			Timeout:   timeoutDur,
+			Transport: tr,
+		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
@@ -574,7 +777,7 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 				Severity:    "error",
 				Code:        "HTTP_STATUS",
 				Message:     fmt.Sprintf("introspection endpoint returned HTTP %d", resp.StatusCode),
-				Remediation: "Verify the admin address/URL and that the caller is authorized.",
+				Remediation: "Verify the admin address/URL and that the caller is authorized (--header).",
 			}})
 		}
 		if len(raw) > maxInspectBodyBytes {
@@ -601,11 +804,10 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 	if !filepath.IsAbs(input) {
 		input = filepath.Join(opts.WorkDir, input)
 	}
-	s, err := loadSchemaFile(input)
-	if err != nil {
-		return emit(stdout, stderr, jsonOut, "inspect", ExitValidation, nil, []Diag{{
-			Severity: "error", Code: "PARSE_ERROR", Path: input, Message: err.Error(),
-		}})
+	importPaths := resolveImportPaths(pf.multiValues["import-path"], opts.WorkDir)
+	s, loadCode, loadDiag := loadSchemaFile(input, importPaths)
+	if loadDiag != nil {
+		return emit(stdout, stderr, jsonOut, "inspect", loadCode, nil, []Diag{*loadDiag})
 	}
 	doc := s.ToContractDocument("1.0.0")
 	toolsRaw, _ := ir.GenerateToolsManifest(doc)
@@ -619,12 +821,22 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 }
 
 func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool) int {
-	pf, d := parseStrictFlags(args, flagSpec{values: []string{"protocol", "addr", "service", "method", "data", "timeout"}})
+	pf, d := parseStrictFlags(args, flagSpec{
+		values:      []string{"protocol", "addr", "service", "method", "data", "timeout"},
+		multiValues: []string{"header"},
+	})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{*d})
 	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "call")
+	}
 	flags := pf.values
-	timeout, d := parseTimeoutFlag(flags["timeout"])
+	timeoutDur, d := parseTimeoutFlag(flags["timeout"])
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	hdrs, d := parseHeaderFlags(pf.multiValues["header"])
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{*d})
 	}
@@ -647,23 +859,55 @@ func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonO
 		}})
 	}
 
+	isHTTPS := false
+	if protoName != "binary" {
+		lowerAddr := strings.ToLower(addr)
+		switch {
+		case strings.HasPrefix(lowerAddr, "https://"):
+			isHTTPS = true
+			addr = strings.TrimRight(addr[len("https://"):], "/")
+		case strings.HasPrefix(lowerAddr, "http://"):
+			addr = strings.TrimRight(addr[len("http://"):], "/")
+		}
+	}
+	var httpOpts []httptransport.ClientOption
+	if isHTTPS {
+		httpOpts = append(httpOpts, httptransport.WithClientTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
+	}
+
 	var (
 		tr    transport.ClientTransport
 		proto protocol.Protocol
 	)
 	switch protoName {
 	case "httpjson":
-		tr = httptransport.NewClientTransport()
+		tr = httptransport.NewClientTransport(httpOpts...)
 		proto = httpjson.NewProtocol()
+	case "connect":
+		tr = httptransport.NewClientTransport(httpOpts...)
+		proto = connectcodec.NewProtocol()
+	case "grpc":
+		grpcOpts := append([]httptransport.ClientOption(nil), httpOpts...)
+		if !isHTTPS {
+			grpcOpts = append(grpcOpts, httptransport.WithForceH2C(true))
+		}
+		tr = httptransport.NewClientTransport(grpcOpts...)
+		proto = grpccodec.NewProtocol(grpccodec.WithCodecName("json"))
+	case "grpc-web":
+		tr = httptransport.NewClientTransport(httpOpts...)
+		proto = grpccodec.NewProtocol(grpccodec.WithWebMode(true), grpccodec.WithCodecName("json"))
 	case "mcp-http":
-		tr = httptransport.NewClientTransport()
+		tr = httptransport.NewClientTransport(httpOpts...)
 		proto = mcp.NewStreamableHTTPProtocol()
 	case "binary":
 		tr = tcptransport.NewClientTransport("tcp")
 		proto = binary.NewProtocol()
 	default:
 		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{{
-			Severity: "error", Code: "UNSUPPORTED_PROTOCOL", Message: fmt.Sprintf("unsupported protocol %q", protoName),
+			Severity:    "error",
+			Code:        "UNSUPPORTED_PROTOCOL",
+			Message:     fmt.Sprintf("unsupported protocol %q", protoName),
+			Remediation: "Supported protocols: httpjson, connect, grpc, grpc-web, mcp-http, binary.",
 		}})
 	}
 	defer tr.Close(context.Background())
@@ -674,9 +918,13 @@ func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonO
 		client.WithProtocol(proto),
 		client.WithSelector(&naming.Selector{}),
 	)
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	callCtx, cancel := context.WithTimeout(ctx, timeoutDur)
 	defer cancel()
-	respEnv, err := cli.InvokeDynamic(callCtx, svc, meth, bodyObj)
+	var callOpts []client.CallOption
+	if len(hdrs) > 0 {
+		callOpts = append(callOpts, client.WithMeta(hdrs))
+	}
+	respEnv, err := cli.InvokeDynamic(callCtx, svc, meth, bodyObj, callOpts...)
 	if err != nil {
 		ae := errors.From(err)
 		return emit(stdout, stderr, jsonOut, "call", ExitCallError, nil, []Diag{{
@@ -698,7 +946,7 @@ func runConfigSchema(stdout, stderr io.Writer, jsonOut bool) int {
 	s := defaultRuntimeSchemaStore()
 	raw, err := s.JSONSchema()
 	if err != nil {
-		return emit(stdout, stderr, jsonOut, "config schema", ExitUsageOrConfig, nil, []Diag{{
+		return emit(stdout, stderr, jsonOut, "config schema", ExitInternal, nil, []Diag{{
 			Severity: "error", Code: "SCHEMA_ERROR", Message: err.Error(),
 		}})
 	}
@@ -707,12 +955,54 @@ func runConfigSchema(stdout, stderr io.Writer, jsonOut bool) int {
 	return emit(stdout, stderr, jsonOut, "config schema", ExitOK, parsed, nil)
 }
 
-func runConfigExplain(args []string, stdout, stderr io.Writer, jsonOut bool, _ Options) int {
+func runConfigExplain(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options) int {
+	pf, d := parseStrictFlags(args, flagSpec{
+		values:      []string{"config"},
+		multiValues: []string{"set"},
+	})
+	if d != nil {
+		return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "config explain")
+	}
+
 	s := defaultRuntimeSchemaStore()
-	if _, err := s.LoadFlags(args); err != nil {
-		return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{{
-			Severity: "error", Code: "INVALID_FLAG", Message: err.Error(),
-		}})
+	if cfgPath := pf.values["config"]; cfgPath != "" {
+		if !filepath.IsAbs(cfgPath) && opts.WorkDir != "" {
+			cfgPath = filepath.Join(opts.WorkDir, cfgPath)
+		}
+		if err := s.LoadFile(yamlconfig.Parser{}, cfgPath); err != nil {
+			if stderrors.Is(err, os.ErrNotExist) {
+				return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{{
+					Severity:    "error",
+					Code:        "FILE_NOT_FOUND",
+					Path:        cfgPath,
+					Message:     fmt.Sprintf("config file not found: %s", cfgPath),
+					Remediation: "Verify the --config YAML file path exists.",
+				}})
+			}
+			ae := errors.From(err)
+			return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{{
+				Severity:    "error",
+				Code:        "CONFIG_ERROR",
+				Path:        cfgPath,
+				Message:     ae.Message,
+				Remediation: ae.Remediation,
+			}})
+		}
+	}
+
+	if sets := pf.multiValues["set"]; len(sets) > 0 {
+		flagArgs := make([]string, 0, len(sets)*2)
+		for _, expr := range sets {
+			flagArgs = append(flagArgs, "--set", expr)
+		}
+		if _, err := s.LoadFlags(flagArgs); err != nil {
+			return emit(stdout, stderr, jsonOut, "config explain", ExitUsageOrConfig, nil, []Diag{{
+				Severity: "error", Code: "INVALID_FLAG", Message: err.Error(),
+			}})
+		}
 	}
 	entries := s.Explain()
 	return emit(stdout, stderr, jsonOut, "config explain", ExitOK, map[string]any{
@@ -724,6 +1014,9 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	pf, d := parseStrictFlags(args, flagSpec{values: []string{"root"}})
 	if d != nil {
 		return emit(stdout, stderr, jsonOut, "doctor", ExitUsageOrConfig, nil, []Diag{*d})
+	}
+	if pf.bools["help"] {
+		return emitHelp(stdout, stderr, jsonOut, "doctor")
 	}
 	flags := pf.values
 	root := firstNonEmpty(flags["root"], opts.WorkDir)
@@ -749,8 +1042,8 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 		})
 	}
 
-	// 2. Zero external dependency gate for stdlib modules
-	stdlibMods := []string{"core", "plugin", "testing/argostest", "schema", "cmd/argos", "plugin/naming/k8s", "plugin/naming/etcd"}
+	// 2. Zero external dependency gate for stdlib modules + constrained modules
+	stdlibMods := []string{"core", "plugin", "testing/argostest", "schema", "plugin/naming/k8s", "plugin/naming/etcd"}
 	depResults := make(map[string]string)
 	for _, mod := range stdlibMods {
 		goModPath := filepath.Join(root, mod, "go.mod")
@@ -767,103 +1060,118 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 				Code:        "EXTERNAL_DEP_FORBIDDEN",
 				Path:        goModPath,
 				Message:     fmt.Sprintf("third-party dependencies forbidden in %s: %v", mod, thirdParty),
-				Remediation: "Keep stdlib core, plugin, testing/argostest, schema, cmd/argos, and plugin/naming/{k8s,etcd} free of third-party requires.",
+				Remediation: "Keep stdlib core, plugin, testing/argostest, schema, and plugin/naming/{k8s,etcd} free of third-party requires.",
 			})
 		} else {
 			depResults[mod] = "pass"
 		}
 	}
 
-	protoModPath := filepath.Join(root, "plugin/codec/proto/go.mod")
-	if raw, err := os.ReadFile(protoModPath); err == nil {
-		thirdParty := findThirdPartyRequires(string(raw))
-		var unexpected []string
-		for _, m := range thirdParty {
-			if m != "google.golang.org/protobuf" {
-				unexpected = append(unexpected, m)
-			}
-		}
-		if len(unexpected) > 0 {
-			failed = true
-			depResults["plugin/codec/proto"] = "fail"
-			diags = append(diags, Diag{
-				Severity:    "error",
-				Code:        "EXTERNAL_DEP_FORBIDDEN",
-				Path:        protoModPath,
-				Message:     fmt.Sprintf("plugin/codec/proto may only require google.golang.org/protobuf externally, found: %v", unexpected),
-				Remediation: "Remove non-protobuf external dependencies from plugin/codec/proto/go.mod.",
-			})
-		} else {
-			depResults["plugin/codec/proto"] = "pass"
-		}
+	constrainedMods := []struct {
+		mod     string
+		allowed string
+		remed   string
+	}{
+		{
+			mod:     "cmd/argos",
+			allowed: "gopkg.in/yaml.v3",
+			remed:   "cmd/argos may only require Argos modules and gopkg.in/yaml.v3 (via plugin/config/yaml).",
+		},
+		{
+			mod:     "plugin/codec/proto",
+			allowed: "google.golang.org/protobuf",
+			remed:   "Remove non-protobuf external dependencies from plugin/codec/proto/go.mod.",
+		},
+		{
+			mod:     "plugin/config/yaml",
+			allowed: "gopkg.in/yaml.v3",
+			remed:   "Remove non-YAML external dependencies from plugin/config/yaml/go.mod.",
+		},
+		{
+			mod:     "plugin/security/jwt",
+			allowed: "github.com/golang-jwt/jwt/v5",
+			remed:   "Remove non-jwt/v5 external dependencies from plugin/security/jwt/go.mod.",
+		},
 	}
-
-	yamlModPath := filepath.Join(root, "plugin/config/yaml/go.mod")
-	if raw, err := os.ReadFile(yamlModPath); err == nil {
+	for _, cm := range constrainedMods {
+		modPath := filepath.Join(root, filepath.FromSlash(cm.mod), "go.mod")
+		raw, err := os.ReadFile(modPath)
+		if err != nil {
+			continue
+		}
 		thirdParty := findThirdPartyRequires(string(raw))
 		var unexpected []string
 		for _, m := range thirdParty {
-			if m != "gopkg.in/yaml.v3" {
+			if m != cm.allowed {
 				unexpected = append(unexpected, m)
 			}
 		}
 		if len(unexpected) > 0 {
 			failed = true
-			depResults["plugin/config/yaml"] = "fail"
+			depResults[cm.mod] = "fail"
 			diags = append(diags, Diag{
 				Severity:    "error",
 				Code:        "EXTERNAL_DEP_FORBIDDEN",
-				Path:        yamlModPath,
-				Message:     fmt.Sprintf("plugin/config/yaml may only require gopkg.in/yaml.v3 externally, found: %v", unexpected),
-				Remediation: "Remove non-YAML external dependencies from plugin/config/yaml/go.mod.",
+				Path:        modPath,
+				Message:     fmt.Sprintf("%s may only require %s externally, found: %v", cm.mod, cm.allowed, unexpected),
+				Remediation: cm.remed,
 			})
 		} else {
-			depResults["plugin/config/yaml"] = "pass"
-		}
-	}
-
-	jwtModPath := filepath.Join(root, "plugin/security/jwt/go.mod")
-	if raw, err := os.ReadFile(jwtModPath); err == nil {
-		thirdParty := findThirdPartyRequires(string(raw))
-		var unexpected []string
-		for _, m := range thirdParty {
-			if m != "github.com/golang-jwt/jwt/v5" {
-				unexpected = append(unexpected, m)
-			}
-		}
-		if len(unexpected) > 0 {
-			failed = true
-			depResults["plugin/security/jwt"] = "fail"
-			diags = append(diags, Diag{
-				Severity:    "error",
-				Code:        "EXTERNAL_DEP_FORBIDDEN",
-				Path:        jwtModPath,
-				Message:     fmt.Sprintf("plugin/security/jwt may only require github.com/golang-jwt/jwt/v5 externally, found: %v", unexpected),
-				Remediation: "Remove non-jwt/v5 external dependencies from plugin/security/jwt/go.mod.",
-			})
-		} else {
-			depResults["plugin/security/jwt"] = "pass"
+			depResults[cm.mod] = "pass"
 		}
 	}
 	checks["dependency_gates"] = depResults
 
-	// 3. Zero grpc-go / connect-go runtime wrapper gate
-	wrapperHits := scanForbiddenImports(root)
-	checks["zero_framework_wrappers"] = len(wrapperHits) == 0
-	if len(wrapperHits) > 0 {
+	// 3. Full AST & go.mod scan:
+	//    - Go syntax validity
+	//    - Zero grpc-go / connect-go runtime wrappers outside test/interop
+	//    - Zero implicit process environment / proxy reads outside *_test.go and test/interop
+	//    - Optional DDD internal/domain boundary isolation
+	scan := scanWorkspace(root)
+
+	if len(scan.syntaxErrors) > 0 {
 		failed = true
-		for _, hit := range wrapperHits {
+		checks["go_syntax"] = "fail"
+		for _, se := range scan.syntaxErrors {
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "GO_SYNTAX_ERROR",
+				Path:        se.path,
+				Message:     se.msg,
+				Remediation: "Fix Go syntax errors so static architecture gates can inspect every source file.",
+			})
+		}
+	}
+
+	checks["zero_framework_wrappers"] = len(scan.wrapperHits) == 0
+	if len(scan.wrapperHits) > 0 {
+		failed = true
+		for _, hit := range scan.wrapperHits {
 			diags = append(diags, Diag{
 				Severity:    "error",
 				Code:        "RPC_FRAMEWORK_WRAPPER_FORBIDDEN",
 				Path:        hit,
-				Message:     "forbidden import of google.golang.org/grpc or connectrpc.com/connect outside test/interop",
+				Message:     "forbidden dependency or import of google.golang.org/grpc or connectrpc.com/connect outside test/interop",
 				Remediation: "Assemble gRPC and Connect natively using Argos core primitives.",
 			})
 		}
 	}
 
-	// 4. Acyclic core/ Import DAG check
+	checks["zero_implicit_env"] = len(scan.envViolations) == 0
+	if len(scan.envViolations) > 0 {
+		failed = true
+		for _, ev := range scan.envViolations {
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "IMPLICIT_ENV_FORBIDDEN",
+				Path:        ev.path,
+				Message:     fmt.Sprintf("implicit process environment or global HTTP proxy/client usage (%s) is forbidden", ev.symbol),
+				Remediation: "Pass configuration explicitly via Go Options, --set flags, or optional YAML; use an isolated http.Transport with Proxy: nil.",
+			})
+		}
+	}
+
+	// 4. Acyclic core/ Import DAG check (including TestImports & XTestImports)
 	coreDir := filepath.Join(root, "core")
 	if _, err := os.Stat(coreDir); err == nil {
 		if err := verifyCoreDAG(ctx, root); err != nil {
@@ -882,17 +1190,17 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	}
 
 	// 5. Optional DDD internal/domain boundary isolation check
-	if dddFound, violations := verifyDDDDomainBoundaries(root); dddFound {
-		if len(violations) > 0 {
+	if scan.dddFound {
+		if len(scan.dddViolations) > 0 {
 			failed = true
 			checks["ddd_domain_isolation"] = "fail"
-			for _, v := range violations {
+			for _, v := range scan.dddViolations {
 				diags = append(diags, Diag{
 					Severity:    "error",
 					Code:        "DDD_DOMAIN_BOUNDARY_VIOLATION",
 					Path:        v.path,
 					Message:     fmt.Sprintf("internal/domain must not import %s", v.imp),
-					Remediation: "Keep internal/domain free of Argos transport/plugin adapters and outer DDD layers (application/interfaces/infrastructure).",
+					Remediation: "Keep internal/domain free of transport/persistence infrastructure (net/http, database/sql, Argos transport/plugin adapters) and outer DDD layers.",
 				})
 			}
 		} else {
@@ -916,18 +1224,202 @@ func defaultRuntimeSchemaStore() *config.Store {
 		config.FieldMeta{Path: "admin.listen", Type: "string", Description: "Admin introspection address", Mutability: config.MutabilityStatic, Default: "127.0.0.1:9090"},
 		config.FieldMeta{Path: "security.api_key", Type: "string", Description: "Service API key", Mutability: config.MutabilityDynamic, Sensitive: true},
 	)
+
+	cat := plugin.NewCatalog()
+	builtinDescs := []*plugin.Descriptor{
+		breaker.Descriptor(),
+		ratelimit.Descriptor(),
+		retry.Descriptor(),
+		hedging.Descriptor(),
+		timeout.Descriptor(),
+		recovery.Descriptor(),
+		apikey.Descriptor(),
+		rbac.Descriptor(),
+		httptransport.Descriptor(),
+		tcptransport.Descriptor(),
+	}
+	for _, desc := range builtinDescs {
+		if desc == nil {
+			continue
+		}
+		_ = cat.Register(desc)
+		registerDescriptorFields(s, desc)
+	}
+	// Delegate filter schema registration and ConfigSchema sensitive path extraction to app.New.
+	_ = app.New(app.WithConfig(s), app.WithCatalog(cat))
 	return s
 }
 
-func loadSchemaFile(path string) (*ir.Schema, error) {
-	data, err := os.ReadFile(path)
+func registerDescriptorFields(s *config.Store, desc *plugin.Descriptor) {
+	if s == nil || desc == nil || len(desc.ConfigSchema) == 0 {
+		return
+	}
+	prefix := desc.ConfigPrefix
+	if prefix == "" {
+		prefix = string(desc.Ref.Kind) + "." + desc.Ref.Name
+	}
+	var root map[string]any
+	if err := json.Unmarshal(desc.ConfigSchema, &root); err != nil {
+		return
+	}
+	props, ok := root["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		propMap, ok := props[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := propMap["type"].(string)
+		if typ == "" {
+			typ = "object"
+		}
+		description, _ := propMap["description"].(string)
+		sens := false
+		if v, ok := propMap["x-sensitive"].(bool); ok && v {
+			sens = true
+		}
+		if v, ok := propMap["writeOnly"].(bool); ok && v {
+			sens = true
+		}
+		mut := config.MutabilityStatic
+		if desc.Ref.Kind == plugin.KindFilter || desc.Ref.Kind == plugin.KindInterceptor || desc.Ref.Kind == plugin.KindSecurity {
+			mut = config.MutabilityDynamic
+		}
+		s.RegisterSchema(config.FieldMeta{
+			Path:        prefix + "." + k,
+			Type:        typ,
+			Description: description,
+			Mutability:  mut,
+			Default:     propMap["default"],
+			Sensitive:   sens,
+		})
+	}
+}
+
+func resolveImportPaths(paths []string, workDir string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) && workDir != "" {
+			p = filepath.Join(workDir, p)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func loadSchemaFile(path string, importPaths []string) (*ir.Schema, int, *Diag) {
+	s, err := schema.LoadFile(path, schema.LoadOptions{ImportPaths: importPaths})
 	if err != nil {
-		return nil, err
+		if stderrors.Is(err, os.ErrNotExist) {
+			return nil, ExitUsageOrConfig, &Diag{
+				Severity:    "error",
+				Code:        "FILE_NOT_FOUND",
+				Path:        path,
+				Message:     fmt.Sprintf("input schema file not found: %s", path),
+				Remediation: "Verify the --input file path exists.",
+			}
+		}
+		ae := errors.From(err)
+		if ae.Code == errors.CodeInternal {
+			return nil, ExitInternal, &Diag{
+				Severity: "error",
+				Code:     "IO_ERROR",
+				Path:     path,
+				Message:  ae.Message,
+			}
+		}
+		return nil, ExitValidation, &Diag{
+			Severity:    "error",
+			Code:        "PARSE_ERROR",
+			Path:        path,
+			Message:     ae.Message,
+			Remediation: ae.Remediation,
+		}
 	}
-	if strings.HasSuffix(strings.ToLower(path), ".json") {
-		return jsonschemadsl.Parse(data)
+	return s, ExitOK, nil
+}
+
+func parseHeaderFlags(rawHeaders []string) (message.Metadata, *Diag) {
+	if len(rawHeaders) == 0 {
+		return nil, nil
 	}
-	return protoparser.Parse(string(data))
+	md := make(message.Metadata, len(rawHeaders))
+	for _, raw := range rawHeaders {
+		var k, v string
+		if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+			k, v = raw[:idx], raw[idx+1:]
+		} else if idx := strings.IndexByte(raw, '='); idx >= 0 {
+			k, v = raw[:idx], raw[idx+1:]
+		} else {
+			return nil, &Diag{
+				Severity:    "error",
+				Code:        "INVALID_FLAG_VALUE",
+				Message:     fmt.Sprintf("invalid --header %q (expected key:value)", raw),
+				Remediation: "Pass headers as --header 'Authorization: Bearer <token>' or --header key:value.",
+			}
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			return nil, &Diag{
+				Severity:    "error",
+				Code:        "INVALID_FLAG_VALUE",
+				Message:     fmt.Sprintf("empty header name in --header %q", raw),
+				Remediation: "Provide a non-empty header name before ':'.",
+			}
+		}
+		md.Add(k, v)
+	}
+	return md, nil
+}
+
+func emitHelp(stdout, stderr io.Writer, jsonOut bool, topic string) int {
+	usages := map[string]string{
+		"argos":          "Usage: argos <init|gen|validate|inspect|call|config|doctor> [flags] [--json]",
+		"init":           "Usage: argos init [--dir <dir>] [--name <name>] [--module <mod>] [--layout flat|ddd] [--force] [--json]",
+		"gen":            "Usage: argos gen --input <schema> [--import-path|-I <dir>]... [--out <dir>] [--pkg <pkg>] [--base <name>] [--version <ver>] [--external-types] [--check] [--json]",
+		"validate":       "Usage: argos validate --input <schema> [--import-path|-I <dir>]... [--json]",
+		"inspect":        "Usage: argos inspect (--input <schema> [--import-path|-I <dir>]... | --url <url> | --addr <host:port>) [--header <k:v>]... [--timeout <dur>] [--json]",
+		"call":           "Usage: argos call --addr <host:port> --service <svc> --method <method> [--protocol httpjson|connect|grpc|grpc-web|mcp-http|binary] [--data '<json>'] [--header <k:v>]... [--timeout <dur>] [--json]",
+		"config":         "Usage: argos config <schema|explain> [flags] [--json]",
+		"config schema":  "Usage: argos config schema [--json]",
+		"config explain": "Usage: argos config explain [--config <file.yaml>] [--set <key=val>]... [--json]",
+		"doctor":         "Usage: argos doctor [--root <dir>] [--json]",
+	}
+	usage, ok := usages[topic]
+	if !ok {
+		usage = usages["argos"]
+	}
+	commands := []string{"init", "gen", "validate", "inspect", "call", "config schema", "config explain", "doctor"}
+	if jsonOut {
+		cmdLabel := "help"
+		if topic != "argos" {
+			cmdLabel = topic
+		}
+		return emit(stdout, stderr, true, cmdLabel, ExitOK, map[string]any{
+			"topic":    topic,
+			"usage":    usage,
+			"commands": commands,
+		}, nil)
+	}
+	_, _ = fmt.Fprintln(stdout, usage)
+	if topic == "argos" {
+		_, _ = fmt.Fprintln(stdout, "Commands:", strings.Join(commands, ", "))
+	}
+	return ExitOK
 }
 
 func emit(stdout, stderr io.Writer, jsonOut bool, command string, exitCode int, data any, diags []Diag) int {
@@ -1007,69 +1499,123 @@ func parseTimeoutFlag(raw string) (time.Duration, *Diag) {
 	return d, nil
 }
 
-// extractJSONFlag removes the global --json / --json=<bool> flag from args.
-func extractJSONFlag(args []string) (bool, []string, *Diag) {
-	out := make([]string, 0, len(args))
+func isJSONFlagToken(a string) bool {
+	return a == "--json" || strings.HasPrefix(a, "--json=")
+}
+
+// detectJSONFlag scans args for --json / --json=<bool> without removing tokens,
+// preserving positional adjacency for subcommand flag parsing while ensuring any
+// early usage error is still emitted as JSON when --json was requested.
+func detectJSONFlag(args []string) (bool, *Diag) {
 	jsonOut := false
 	for _, a := range args {
 		switch {
 		case a == "--json":
 			jsonOut = true
 		case strings.HasPrefix(a, "--json="):
-			v, err := strconv.ParseBool(strings.TrimPrefix(a, "--json="))
+			raw := strings.TrimPrefix(a, "--json=")
+			v, err := strconv.ParseBool(raw)
 			if err != nil {
-				return false, nil, &Diag{
+				return true, &Diag{
 					Severity:    "error",
 					Code:        "INVALID_FLAG_VALUE",
-					Message:     fmt.Sprintf("invalid boolean value for --json: %q", strings.TrimPrefix(a, "--json=")),
+					Message:     fmt.Sprintf("invalid boolean value for --json: %q", raw),
 					Remediation: "Use --json, --json=true or --json=false.",
 				}
 			}
 			jsonOut = v
-		default:
-			out = append(out, a)
 		}
 	}
-	return jsonOut, out, nil
+	return jsonOut, nil
+}
+
+// consumeLeadingJSONFlags strips --json / --json=<bool> tokens appearing before
+// a command/subcommand keyword while leaving subcommand arguments untouched.
+func consumeLeadingJSONFlags(args []string) []string {
+	i := 0
+	for i < len(args) && isJSONFlagToken(args[i]) {
+		i++
+	}
+	return args[i:]
 }
 
 // flagSpec declares the flags a subcommand accepts.
 type flagSpec struct {
-	values []string // flags that require a value: --name value | --name=value
-	bools  []string // boolean flags: --name | --name=true|false
+	values      []string // single-value flags: --name value | --name=value
+	multiValues []string // repeatable value flags: --name v1 --name v2
+	bools       []string // boolean flags: --name | --name=true|false
 }
 
 type parsedFlags struct {
-	values map[string]string
-	bools  map[string]bool
+	values      map[string]string
+	multiValues map[string][]string
+	bools       map[string]bool
 }
 
-// parseStrictFlags parses GNU-style long flags, rejecting unknown flags,
-// positional arguments and missing values with a usage diagnostic.
+// parseStrictFlags parses GNU-style long flags (plus -h and -I when import-path is enabled),
+// rejecting unknown flags, positional arguments and missing values with a usage diagnostic.
 func parseStrictFlags(args []string, spec flagSpec) (parsedFlags, *Diag) {
-	pf := parsedFlags{values: map[string]string{}, bools: map[string]bool{}}
+	pf := parsedFlags{
+		values:      map[string]string{},
+		multiValues: map[string][]string{},
+		bools:       map[string]bool{},
+	}
 	isValue := make(map[string]bool, len(spec.values))
 	for _, v := range spec.values {
 		isValue[v] = true
 	}
-	isBool := make(map[string]bool, len(spec.bools))
+	isMulti := make(map[string]bool, len(spec.multiValues))
+	for _, mv := range spec.multiValues {
+		isMulti[mv] = true
+	}
+	isBool := make(map[string]bool, len(spec.bools)+2)
+	isBool["json"] = true
+	isBool["help"] = true
 	for _, b := range spec.bools {
 		isBool[b] = true
 	}
 	known := func() string {
-		all := make([]string, 0, len(spec.values)+len(spec.bools)+1)
-		for _, v := range spec.values {
+		all := make([]string, 0, len(isValue)+len(isMulti)+len(isBool))
+		for v := range isValue {
 			all = append(all, "--"+v)
 		}
-		for _, b := range spec.bools {
+		for mv := range isMulti {
+			all = append(all, "--"+mv)
+		}
+		for b := range isBool {
 			all = append(all, "--"+b)
 		}
-		all = append(all, "--json")
 		sort.Strings(all)
 		return "Supported flags: " + strings.Join(all, ", ") + "."
 	}
+	isFlagStart := func(tok string) bool {
+		return strings.HasPrefix(tok, "--") || tok == "-h" || tok == "-I" || (isMulti["import-path"] && strings.HasPrefix(tok, "-I"))
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "-h" {
+			pf.bools["help"] = true
+			continue
+		}
+		if isMulti["import-path"] && (a == "-I" || strings.HasPrefix(a, "-I")) {
+			var val string
+			if a == "-I" {
+				if i+1 >= len(args) || isFlagStart(args[i+1]) {
+					return pf, &Diag{
+						Severity: "error", Code: "MISSING_FLAG_VALUE",
+						Message:     "flag -I (--import-path) requires a value",
+						Remediation: "Pass -I <dir> or --import-path=<dir>.",
+					}
+				}
+				i++
+				val = args[i]
+			} else {
+				val = strings.TrimPrefix(a, "-I")
+				val = strings.TrimPrefix(val, "=")
+			}
+			pf.multiValues["import-path"] = append(pf.multiValues["import-path"], val)
+			continue
+		}
 		if !strings.HasPrefix(a, "--") || a == "--" {
 			code, msg := "UNEXPECTED_ARGUMENT", fmt.Sprintf("unexpected argument %q", a)
 			if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
@@ -1093,9 +1639,22 @@ func parseStrictFlags(args []string, spec flagSpec) (parsedFlags, *Diag) {
 				}
 			}
 			pf.bools[name] = b
+		case isMulti[name]:
+			if !hasEq {
+				if i+1 >= len(args) || isFlagStart(args[i+1]) {
+					return pf, &Diag{
+						Severity: "error", Code: "MISSING_FLAG_VALUE",
+						Message:     fmt.Sprintf("flag --%s requires a value", name),
+						Remediation: fmt.Sprintf("Pass --%s <value> or --%s=<value>.", name, name),
+					}
+				}
+				i++
+				val = args[i]
+			}
+			pf.multiValues[name] = append(pf.multiValues[name], val)
 		case isValue[name]:
 			if !hasEq {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				if i+1 >= len(args) || isFlagStart(args[i+1]) {
 					return pf, &Diag{
 						Severity: "error", Code: "MISSING_FLAG_VALUE",
 						Message:     fmt.Sprintf("flag --%s requires a value", name),
@@ -1180,69 +1739,396 @@ func checkGoAtLeast(verStr string, minMaj, minMin int) bool {
 	return maj > minMaj || (maj == minMaj && min >= minMin)
 }
 
-var reqRe = regexp.MustCompile(`(?m)^\s*(?:require\s+)?([a-zA-Z0-9._-]+/[a-zA-Z0-9._/-]+)\s+v`)
+func isArgosInternalModule(mod string) bool {
+	return mod == "github.com/argos-io/argos" || strings.HasPrefix(mod, "github.com/argos-io/argos/")
+}
+
+// parseGoModRequires extracts required module paths from go.mod text using a
+// stateful line/block lexer that strips // comments, unquotes module paths,
+// handles single-line and block `require`, and ignores replace/exclude/retract.
+func parseGoModRequires(goModText string) []string {
+	var requires []string
+	seen := make(map[string]bool)
+	addReq := func(mod string) {
+		if mod != "" && !seen[mod] {
+			seen[mod] = true
+			requires = append(requires, mod)
+		}
+	}
+
+	inBlock := ""
+	for _, rawLine := range strings.Split(goModText, "\n") {
+		line := stripGoModComment(rawLine)
+		toks := tokenizeGoModLine(line)
+		if len(toks) == 0 {
+			continue
+		}
+
+		if inBlock != "" {
+			if toks[0] == ")" {
+				inBlock = ""
+				continue
+			}
+			// Handle inline closing paren e.g. `example.com/foo v1.0.0 )`
+			endIdx := len(toks)
+			closes := false
+			for idx, tk := range toks {
+				if tk == ")" {
+					endIdx = idx
+					closes = true
+					break
+				}
+			}
+			if inBlock == "require" && endIdx >= 2 {
+				addReq(toks[0])
+			}
+			if closes {
+				inBlock = ""
+			}
+			continue
+		}
+
+		directive := toks[0]
+		if len(toks) >= 2 && toks[1] == "(" {
+			// Check whether `)` closes on the same line: e.g. `require ( example.com/a v1.0.0 )`
+			inner := toks[2:]
+			closePos := -1
+			for idx, tk := range inner {
+				if tk == ")" {
+					closePos = idx
+					break
+				}
+			}
+			if closePos >= 0 {
+				if directive == "require" && closePos >= 2 {
+					addReq(inner[0])
+				}
+				continue
+			}
+			inBlock = directive
+			if directive == "require" && len(inner) >= 2 {
+				addReq(inner[0])
+			}
+			continue
+		}
+
+		if directive == "require" && len(toks) >= 3 {
+			addReq(toks[1])
+		}
+	}
+	return requires
+}
+
+func stripGoModComment(line string) string {
+	var inQuote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote == '"' {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = 0
+			}
+			continue
+		}
+		if inQuote == '`' {
+			if c == '`' {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' {
+			inQuote = c
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func tokenizeGoModLine(line string) []string {
+	var toks []string
+	i := 0
+	for i < len(line) {
+		c := line[i]
+		if c == ' ' || c == '\t' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '(' || c == ')' {
+			toks = append(toks, string(c))
+			i++
+			continue
+		}
+		if c == '"' {
+			start := i
+			i++
+			for i < len(line) {
+				if line[i] == '\\' && i+1 < len(line) {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			raw := line[start:i]
+			if unq, err := strconv.Unquote(raw); err == nil {
+				toks = append(toks, unq)
+			} else {
+				toks = append(toks, strings.Trim(raw, `"`))
+			}
+			continue
+		}
+		if c == '`' {
+			start := i + 1
+			i++
+			for i < len(line) && line[i] != '`' {
+				i++
+			}
+			toks = append(toks, line[start:i])
+			if i < len(line) {
+				i++
+			}
+			continue
+		}
+		start := i
+		for i < len(line) && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '(' && line[i] != ')' {
+			i++
+		}
+		toks = append(toks, line[start:i])
+	}
+	return toks
+}
 
 func findThirdPartyRequires(goModText string) []string {
 	var hits []string
-	for _, m := range reqRe.FindAllStringSubmatch(goModText, -1) {
-		mod := m[1]
-		if !strings.HasPrefix(mod, "github.com/argos-io/argos/") {
+	for _, mod := range parseGoModRequires(goModText) {
+		if !isArgosInternalModule(mod) {
 			hits = append(hits, mod)
 		}
 	}
 	return hits
 }
 
-func scanForbiddenImports(root string) []string {
-	var hits []string
+type syntaxViolation struct {
+	path string
+	msg  string
+}
+
+type envViolation struct {
+	path   string
+	symbol string
+}
+
+type dddViolation struct {
+	path string
+	imp  string
+}
+
+type workspaceScan struct {
+	syntaxErrors  []syntaxViolation
+	wrapperHits   []string
+	envViolations []envViolation
+	dddFound      bool
+	dddViolations []dddViolation
+}
+
+func isForbiddenRPCWrapper(modOrImport string) bool {
+	return modOrImport == "google.golang.org/grpc" ||
+		strings.HasPrefix(modOrImport, "google.golang.org/grpc/") ||
+		modOrImport == "connectrpc.com/connect" ||
+		strings.HasPrefix(modOrImport, "connectrpc.com/connect/")
+}
+
+func scanWorkspace(root string) workspaceScan {
+	var res workspaceScan
 	fset := token.NewFileSet()
+
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			if d != nil && d.Name() == ".git" {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, _ := filepath.Rel(root, p)
-		relSlash := filepath.ToSlash(rel)
-		if strings.HasPrefix(relSlash, "test/interop/") {
-			return nil
+
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			rel = p
 		}
+		relSlash := filepath.ToSlash(rel)
+		inInterop := relSlash == "test/interop" || strings.HasPrefix(relSlash, "test/interop/")
+
 		base := filepath.Base(p)
 		if base == "go.mod" {
+			if inInterop {
+				return nil
+			}
 			raw, err := os.ReadFile(p)
 			if err != nil {
 				return nil
 			}
-			for _, m := range reqRe.FindAllStringSubmatch(string(raw), -1) {
-				mod := m[1]
-				if strings.HasPrefix(mod, "google.golang.org/grpc") || strings.HasPrefix(mod, "connectrpc.com/connect") {
-					hits = append(hits, relSlash)
+			for _, mod := range parseGoModRequires(string(raw)) {
+				if isForbiddenRPCWrapper(mod) {
+					res.wrapperHits = append(res.wrapperHits, relSlash)
 					break
 				}
 			}
 			return nil
 		}
+
 		if !strings.HasSuffix(p, ".go") {
 			return nil
 		}
-		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
-		if err != nil {
+
+		isDDDFile := strings.HasPrefix(relSlash, "internal/domain/") || strings.Contains(relSlash, "/internal/domain/")
+		if isDDDFile {
+			res.dddFound = true
+		}
+
+		f, parseErr := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
+		if parseErr != nil {
+			res.syntaxErrors = append(res.syntaxErrors, syntaxViolation{
+				path: relSlash,
+				msg:  fmt.Sprintf("failed to parse Go source: %v", parseErr),
+			})
 			return nil
 		}
+
+		// Track imports for wrapper check, DDD check, and zero-env AST check.
+		wrapperFound := false
+		pkgAliases := make(map[string]string) // local ident -> canonical stdlib pkg ("os", "syscall", "net/http")
+		dotPkgs := make(map[string]bool)
+
 		for _, imp := range f.Imports {
 			pathVal, unqErr := strconv.Unquote(imp.Path.Value)
 			if unqErr != nil {
 				continue
 			}
-			if strings.HasPrefix(pathVal, "google.golang.org/grpc") || strings.HasPrefix(pathVal, "connectrpc.com/connect") {
-				hits = append(hits, relSlash)
-				break
+			if !inInterop && !wrapperFound && isForbiddenRPCWrapper(pathVal) {
+				res.wrapperHits = append(res.wrapperHits, relSlash)
+				wrapperFound = true
 			}
+			if isDDDFile && isForbiddenDomainImport(pathVal) {
+				res.dddViolations = append(res.dddViolations, dddViolation{
+					path: relSlash,
+					imp:  pathVal,
+				})
+			}
+
+			switch pathVal {
+			case "os", "syscall", "net/http":
+				localName := pathVal
+				if idx := strings.LastIndex(pathVal, "/"); idx >= 0 {
+					localName = pathVal[idx+1:]
+				}
+				if imp.Name != nil {
+					localName = imp.Name.Name
+				}
+				if localName == "." {
+					dotPkgs[pathVal] = true
+				} else if localName != "_" {
+					pkgAliases[localName] = pathVal
+				}
+			}
+		}
+
+		// Enforce zero implicit process environment / global HTTP proxy/client reads in non-test files outside test/interop.
+		if !inInterop && !strings.HasSuffix(relSlash, "_test.go") && (len(pkgAliases) > 0 || len(dotPkgs) > 0) {
+			seenEnv := make(map[string]bool)
+			recordEnv := func(sym string) {
+				if !seenEnv[sym] {
+					seenEnv[sym] = true
+					res.envViolations = append(res.envViolations, envViolation{
+						path:   relSlash,
+						symbol: sym,
+					})
+				}
+			}
+
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.SelectorExpr:
+					id, ok := node.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					pkgPath, tracked := pkgAliases[id.Name]
+					if !tracked {
+						return true
+					}
+					if canonical, bad := forbiddenEnvSymbol(pkgPath, node.Sel.Name); bad {
+						recordEnv(canonical)
+					}
+				case *ast.Ident:
+					if len(dotPkgs) == 0 {
+						return true
+					}
+					for pkgPath := range dotPkgs {
+						if canonical, bad := forbiddenEnvSymbol(pkgPath, node.Name); bad {
+							recordEnv(canonical)
+						}
+					}
+				}
+				return true
+			})
 		}
 		return nil
 	})
-	return hits
+
+	sort.Strings(res.wrapperHits)
+	sort.Slice(res.syntaxErrors, func(i, j int) bool {
+		return res.syntaxErrors[i].path < res.syntaxErrors[j].path
+	})
+	sort.Slice(res.envViolations, func(i, j int) bool {
+		if res.envViolations[i].path != res.envViolations[j].path {
+			return res.envViolations[i].path < res.envViolations[j].path
+		}
+		return res.envViolations[i].symbol < res.envViolations[j].symbol
+	})
+	sort.Slice(res.dddViolations, func(i, j int) bool {
+		if res.dddViolations[i].path != res.dddViolations[j].path {
+			return res.dddViolations[i].path < res.dddViolations[j].path
+		}
+		return res.dddViolations[i].imp < res.dddViolations[j].imp
+	})
+	return res
+}
+
+func forbiddenEnvSymbol(pkgPath, ident string) (string, bool) {
+	switch pkgPath {
+	case "os":
+		switch ident {
+		case "Getenv", "LookupEnv", "Environ":
+			return "os." + ident, true
+		}
+	case "syscall":
+		switch ident {
+		case "Getenv", "Environ":
+			return "syscall." + ident, true
+		}
+	case "net/http":
+		switch ident {
+		case "ProxyFromEnvironment", "DefaultClient":
+			return "http." + ident, true
+		}
+	}
+	return "", false
 }
 
 func verifyCoreDAG(ctx context.Context, root string) error {
@@ -1281,8 +2167,10 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 	dec := json.NewDecoder(strings.NewReader(string(out)))
 	for dec.More() {
 		var pkg struct {
-			ImportPath string   `json:"ImportPath"`
-			Imports    []string `json:"Imports"`
+			ImportPath   string   `json:"ImportPath"`
+			Imports      []string `json:"Imports"`
+			TestImports  []string `json:"TestImports"`
+			XTestImports []string `json:"XTestImports"`
 		}
 		if err := dec.Decode(&pkg); err != nil {
 			return err
@@ -1291,103 +2179,102 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 		if !ok {
 			return fmt.Errorf("unregistered core package %s", pkg.ImportPath)
 		}
-		for _, imp := range pkg.Imports {
-			if !strings.HasPrefix(imp, "github.com/argos-io/argos/core") {
-				firstSeg, _, _ := strings.Cut(imp, "/")
-				if strings.Contains(firstSeg, ".") {
-					return fmt.Errorf("external import %s forbidden in %s", imp, pkg.ImportPath)
+
+		checkImportList := func(imps []string, isXTest bool) error {
+			label := pkg.ImportPath
+			if isXTest {
+				label += "_test"
+			}
+			for _, imp := range imps {
+				if !strings.HasPrefix(imp, "github.com/argos-io/argos/core") {
+					firstSeg, _, _ := strings.Cut(imp, "/")
+					if strings.Contains(firstSeg, ".") {
+						return fmt.Errorf("external import %s forbidden in %s", imp, label)
+					}
+					continue
 				}
-				continue
+				dstLvl, ok := levels[imp]
+				if !ok {
+					return fmt.Errorf("unknown core import %s in %s", imp, label)
+				}
+				if dstLvl > srcLvl {
+					return fmt.Errorf("upward DAG violation: %s (L%d) -> %s (L%d)", label, srcLvl, imp, dstLvl)
+				}
+				if dstLvl == srcLvl {
+					if isXTest && (imp == pkg.ImportPath || strings.HasPrefix(imp, pkg.ImportPath+"/")) {
+						continue
+					}
+					if !allowedSameLevel[pkg.ImportPath+"->"+imp] {
+						return fmt.Errorf("disallowed same-level import: %s (L%d) -> %s (L%d)", label, srcLvl, imp, dstLvl)
+					}
+				}
 			}
-			dstLvl, ok := levels[imp]
-			if !ok {
-				return fmt.Errorf("unknown core import %s in %s", imp, pkg.ImportPath)
-			}
-			if dstLvl > srcLvl {
-				return fmt.Errorf("upward DAG violation: %s (L%d) -> %s (L%d)", pkg.ImportPath, srcLvl, imp, dstLvl)
-			}
-			if dstLvl == srcLvl && !allowedSameLevel[pkg.ImportPath+"->"+imp] {
-				return fmt.Errorf("disallowed same-level import: %s (L%d) -> %s (L%d)", pkg.ImportPath, srcLvl, imp, dstLvl)
-			}
+			return nil
+		}
+
+		if err := checkImportList(pkg.Imports, false); err != nil {
+			return err
+		}
+		if err := checkImportList(pkg.TestImports, false); err != nil {
+			return err
+		}
+		if err := checkImportList(pkg.XTestImports, true); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-type dddViolation struct {
-	path string
-	imp  string
-}
-
-func verifyDDDDomainBoundaries(root string) (bool, []dddViolation) {
-	found := false
-	var violations []dddViolation
-	fset := token.NewFileSet()
-
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "vendor" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(p, ".go") {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		relSlash := filepath.ToSlash(rel)
-		if !strings.HasPrefix(relSlash, "internal/domain/") && !strings.Contains(relSlash, "/internal/domain/") {
-			return nil
-		}
-		found = true
-
-		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
-		if err != nil {
-			return nil
-		}
-		for _, imp := range f.Imports {
-			pathVal, unqErr := strconv.Unquote(imp.Path.Value)
-			if unqErr != nil {
-				continue
-			}
-			if isForbiddenDomainImport(pathVal) {
-				violations = append(violations, dddViolation{
-					path: relSlash,
-					imp:  pathVal,
-				})
-			}
-		}
-		return nil
-	})
-	sort.Slice(violations, func(i, j int) bool {
-		if violations[i].path != violations[j].path {
-			return violations[i].path < violations[j].path
-		}
-		return violations[i].imp < violations[j].imp
-	})
-	return found, violations
-}
-
 func isForbiddenDomainImport(imp string) bool {
-	if strings.Contains(imp, "/internal/application") ||
-		strings.Contains(imp, "/internal/interfaces") ||
-		strings.Contains(imp, "/internal/infrastructure") {
-		return true
-	}
-	if strings.HasPrefix(imp, "github.com/argos-io/argos/plugin") {
-		return true
-	}
-	for _, prefix := range []string{
-		"github.com/argos-io/argos/core/server",
-		"github.com/argos-io/argos/core/client",
-		"github.com/argos-io/argos/core/transport",
-		"github.com/argos-io/argos/core/app",
-		"github.com/argos-io/argos/core/protocol",
+	for _, layer := range []string{
+		"/internal/application",
+		"/internal/interfaces",
+		"/internal/infrastructure",
+		"/cmd/",
 	} {
-		if strings.HasPrefix(imp, prefix) {
+		if strings.Contains(imp, layer) {
+			return true
+		}
+	}
+	if strings.HasSuffix(imp, "/cmd") {
+		return true
+	}
+
+	// Stdlib transport and persistence infrastructure forbidden in pure domain packages.
+	for _, stdInfra := range []string{
+		"net/http",
+		"net/rpc",
+		"net/smtp",
+		"database/sql",
+	} {
+		if imp == stdInfra || strings.HasPrefix(imp, stdInfra+"/") {
+			return true
+		}
+	}
+
+	if imp == "github.com/argos-io/argos/plugin" ||
+		strings.HasPrefix(imp, "github.com/argos-io/argos/plugin/") ||
+		imp == "github.com/argos-io/argos/testing/argostest" ||
+		strings.HasPrefix(imp, "github.com/argos-io/argos/testing/argostest/") {
+		return true
+	}
+
+	for _, prefix := range []string{
+		"github.com/argos-io/argos/core/app",
+		"github.com/argos-io/argos/core/client",
+		"github.com/argos-io/argos/core/codec",
+		"github.com/argos-io/argos/core/config",
+		"github.com/argos-io/argos/core/naming",
+		"github.com/argos-io/argos/core/peer",
+		"github.com/argos-io/argos/core/pipeline",
+		"github.com/argos-io/argos/core/plugin",
+		"github.com/argos-io/argos/core/protocol",
+		"github.com/argos-io/argos/core/server",
+		"github.com/argos-io/argos/core/transport",
+		"google.golang.org/grpc",
+		"connectrpc.com/connect",
+	} {
+		if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
 			return true
 		}
 	}

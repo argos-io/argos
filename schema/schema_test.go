@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/schema"
 	"github.com/argos-io/argos/schema/codegen"
 	jsonschemadsl "github.com/argos-io/argos/schema/dsl/jsonschema"
 	protoparser "github.com/argos-io/argos/schema/dsl/proto"
@@ -276,7 +278,7 @@ var OrderStatus_value = map[string]int32{
 }
 
 type CreateOrderReq struct {
-	OrgID     string
+	OrgId     string
 	Currency  string
 	Quantity  int32
 	CardToken string
@@ -284,17 +286,17 @@ type CreateOrderReq struct {
 }
 
 type GetOrderReq struct {
-	OrgID   string
-	OrderID string
+	OrgId   string
+	OrderId string
 }
 
 type OrderResp struct {
-	OrderID string
+	OrderId string
 	Status  OrderStatus
 }
 
 type OrderEvent struct {
-	OrderID string
+	OrderId string
 	State   string
 }
 `
@@ -308,7 +310,7 @@ import (
 	"github.com/argos-io/argos/core/contract"
 )
 func TestExternalTypesRuntime(t *testing.T) {
-	req := &CreateOrderReq{OrgID: "acme", Currency: "USD", Quantity: 3}
+	req := &CreateOrderReq{OrgId: "acme", Currency: "USD", Quantity: 3}
 	if err := req.Validate(); err != nil {
 		t.Fatalf("Validate failed: %v", err)
 	}
@@ -331,5 +333,73 @@ func TestExternalTypesRuntime(t *testing.T) {
 	outCmd, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("ExternalTypes generated code failed to compile/test: %v\n%s", err, string(outCmd))
+	}
+}
+
+func TestSchemaLoadFileEntryPoints(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	incDir := filepath.Join(tmp, "includes")
+	svcDir := filepath.Join(tmp, "svc")
+	if err := os.MkdirAll(filepath.Join(incDir, "shared", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sharedProto := filepath.Join(incDir, "shared", "v1", "id.proto")
+	if err := os.WriteFile(sharedProto, []byte(`
+syntax = "proto3";
+package shared.v1;
+message ResourceID { string id = 1; }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entryProto := filepath.Join(svcDir, "svc.proto")
+	if err := os.WriteFile(entryProto, []byte(`
+syntax = "proto3";
+package acme.svc.v1;
+import "shared/v1/id.proto";
+import "google/protobuf/empty.proto";
+service Svc {
+  rpc Delete(shared.v1.ResourceID) returns (google.protobuf.Empty);
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s1, err := schema.LoadFileWithOptions(entryProto, incDir)
+	if err != nil {
+		t.Fatalf("LoadFileWithOptions failed: %v", err)
+	}
+	if s1.FindMessage("shared.v1.ResourceID") == nil || len(s1.Services) != 1 {
+		t.Fatalf("unexpected resolved schema from LoadFileWithOptions: %+v", s1)
+	}
+
+	s2, err := schema.ParseProtoFile(entryProto, []string{incDir})
+	if err != nil {
+		t.Fatalf("ParseProtoFile failed: %v", err)
+	}
+	if diags := validate.Schema(s2); validate.HasErrors(diags) {
+		t.Fatalf("unexpected validation errors: %+v", diags)
+	}
+
+	jsonFile := filepath.Join(svcDir, "contract.json")
+	if err := os.WriteFile(jsonFile, []byte(`{"type":"object","title":"Item","properties":{"name":{"type":"string"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := schema.LoadFile(jsonFile)
+	if err != nil || s3.FindMessage("Item") == nil {
+		t.Fatalf("LoadFile(.json) failed: s=%+v err=%v", s3, err)
+	}
+
+	if _, err := schema.LoadFile(""); errors.CodeOf(err) != errors.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for empty path, got %v", err)
+	}
+	if _, err := schema.LoadFile(filepath.Join(tmp, "missing.json")); errors.CodeOf(err) != errors.CodeNotFound {
+		t.Fatalf("expected CodeNotFound for missing json file, got %v", err)
 	}
 }

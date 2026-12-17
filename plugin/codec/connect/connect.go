@@ -132,9 +132,49 @@ func (p *Protocol) NewFramer() transport.Framer {
 // Content-Type is application/connect+*, and wholebody HTTP framing for Unary POST/GET.
 func (p *Protocol) NewFramerForHead(head transport.StreamHead) transport.Framer {
 	if isConnectStreamCT(head.Headers.Get("content-type")) {
-		return envelope5.Framer{}
+		return &connectStreamFramer{}
 	}
 	return wholebody.New()
+}
+
+var _ transport.ByteStreamFramer = (*connectStreamFramer)(nil)
+
+// connectStreamFramer wraps envelope5.Framer and falls back to a bounded raw
+// body read when an HTTP peer replies to a streaming request with a non-200
+// status or non-application/connect+* error payload.
+type connectStreamFramer struct {
+	envelope5.Framer
+	rawDone bool
+}
+
+func (f *connectStreamFramer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxRecvMsgSize
+	}
+	r := bs.Reader()
+	head := bs.Head()
+	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
+	ct := mediaType(head.Headers.Get("content-type"))
+	if (httpStatus != 0 && httpStatus != 200) || (ct != "" && !isConnectStreamCT(ct)) {
+		if f.rawDone {
+			return nil, io.EOF
+		}
+		f.rawDone = true
+		data, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+		if err != nil {
+			return nil, errors.From(err)
+		}
+		if len(data) > maxBytes {
+			return nil, errors.Newf(errors.CodeResourceExhausted,
+				"Connect raw HTTP response size %d exceeds max %d", len(data), maxBytes).
+				WithDomain(errors.DomainProtocol)
+		}
+		if len(data) == 0 {
+			return nil, io.EOF
+		}
+		return &transport.Packet{Payload: data}, nil
+	}
+	return f.Framer.ReadPacket(r, maxBytes)
 }
 
 func (p *Protocol) Codec() codec.EnvelopeCodec              { return p.codec }
@@ -203,6 +243,11 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	if err := applyInboundTimeout(head.Headers, meta); err != nil {
 		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil, err
 	}
+	if head.Method != "" && !strings.EqualFold(head.Method, "POST") && !strings.EqualFold(head.Method, "GET") {
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+			errors.Newf(errors.CodeUnimplemented, "Connect HTTP method %q not allowed", head.Method).
+				WithDomain(errors.DomainProtocol)
+	}
 
 	var spec *contract.OperationSpec
 	pat := message.PatternUnary
@@ -225,6 +270,11 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	}
 
 	if strings.EqualFold(head.Method, "GET") {
+		if isConnectStreamCT(head.Headers.Get("content-type")) || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)) {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeUnimplemented, "Connect HTTP GET not permitted for streaming %s/%s", svc, meth).
+					WithDomain(errors.DomainProtocol)
+		}
 		if queryFirst(head.Query, "connect") != "v1" {
 			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
 				errors.New(errors.CodeInvalidArgument, "missing connect=v1 query parameter").
@@ -265,6 +315,11 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 	if pkt != nil && len(pkt.Headers) > 0 && len(meta) == 0 {
 		meta = sanitizeInboundMeta(pkt.Headers)
 	}
+	if head.Method != "" && !strings.EqualFold(head.Method, "POST") && !strings.EqualFold(head.Method, "GET") {
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+			errors.Newf(errors.CodeUnimplemented, "Connect HTTP method %q not allowed", head.Method).
+				WithDomain(errors.DomainProtocol)
+	}
 
 	var spec *contract.OperationSpec
 	if lookup != nil {
@@ -294,6 +349,11 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 	)
 
 	if strings.EqualFold(head.Method, "GET") {
+		if isConnectStreamCT(head.Headers.Get("content-type")) || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)) {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeUnimplemented, "Connect HTTP GET not permitted for streaming %s/%s", svc, meth).
+					WithDomain(errors.DomainProtocol)
+		}
 		if queryFirst(head.Query, "connect") != "v1" {
 			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
 				errors.New(errors.CodeInvalidArgument, "missing connect=v1 query parameter").
@@ -440,7 +500,9 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 		reqStreamAcceptEnc = env.Meta.Get("connect-accept-encoding")
 	}
 
-	streaming := isConnectStreamCT(reqCT) || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern))
+	unsupportedMethod := reqMethod != "" && !strings.EqualFold(reqMethod, "POST") && !strings.EqualFold(reqMethod, "GET")
+	streaming := !unsupportedMethod && !strings.EqualFold(reqMethod, "GET") &&
+		(isConnectStreamCT(reqCT) || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)))
 	codecName := c.resolveResponseCodecName(reqMethod, reqCT, reqQuery, reg)
 
 	headers := make(message.Metadata)
@@ -449,6 +511,11 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 	}
 	if hasReqHead {
 		dropRequestEchoedSetCookie(headers, reqHead.Headers)
+	}
+	if !streaming && strings.EqualFold(reqMethod, "GET") {
+		if !acceptsEncoding(headers.Get("vary"), "Accept-Encoding") {
+			headers.Add("vary", "Accept-Encoding")
+		}
 	}
 
 	if respErr != nil {
@@ -472,9 +539,18 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 		if err != nil {
 			return nil, err
 		}
+		status := codeToConnectHTTPStatus(errors.From(respErr).Code)
+		if unsupportedMethod && errors.From(respErr).Code == errors.CodeUnimplemented {
+			status = 405
+			if spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern) {
+				headers.Set("allow", "POST")
+			} else {
+				headers.Set("allow", "POST, GET")
+			}
+		}
 		return &transport.Packet{
 			Headers: headers,
-			Attrs:   map[string]string{attrHTTPStatus: strconv.Itoa(codeToConnectHTTPStatus(errors.From(respErr).Code))},
+			Attrs:   map[string]string{attrHTTPStatus: strconv.Itoa(status)},
 			Payload: bodyBytes,
 		}, nil
 	}
@@ -545,6 +621,13 @@ func (c EnvelopeCodec) EncodeStreamEnd(_ context.Context, ps transport.PacketStr
 	if streamErr != nil {
 		wire.Error = encodeConnectError(streamErr)
 	}
+	if ps != nil {
+		if trl := ps.Trailers(); len(trl) > 0 {
+			if md := encodeEndStreamMetadata(trl); len(md) > 0 {
+				wire.Metadata = md
+			}
+		}
+	}
 	payload, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
@@ -559,6 +642,15 @@ func (c EnvelopeCodec) EncodeStreamEnd(_ context.Context, ps transport.PacketStr
 		Flags:   envelope5.FlagEndStream,
 		Payload: payload,
 	}, nil
+}
+
+func encodeEndStreamMetadata(trl message.Metadata) map[string][]string {
+	out := make(message.Metadata)
+	copyUserHeaders(trl, out, true)
+	if len(out) == 0 {
+		return nil
+	}
+	return map[string][]string(out)
 }
 
 func (c EnvelopeCodec) PrepareStreamHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry, head *transport.StreamHead) error {
@@ -733,7 +825,22 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 
 	if streaming {
 		if httpStatus != 0 && httpStatus != 200 {
-			return nil, errors.Newf(connectHTTPFallbackCode(httpStatus), "Connect HTTP status %d", httpStatus).
+			if strings.Contains(mediaType(ct), "json") && len(payload) > 0 {
+				var wire connectErrorWire
+				if err := json.Unmarshal(payload, &wire); err == nil {
+					return nil, decodeConnectError(&wire, httpStatus)
+				}
+			}
+			return nil, connectHTTPError(httpStatus)
+		}
+		if ct != "" && !isConnectStreamCT(ct) {
+			if strings.Contains(mediaType(ct), "json") && len(payload) > 0 {
+				var wire connectErrorWire
+				if err := json.Unmarshal(payload, &wire); err == nil && (wire.Code != "" || wire.Message != "" || len(wire.Details) > 0) {
+					return nil, decodeConnectError(&wire, httpStatus)
+				}
+			}
+			return nil, errors.Newf(errors.CodeUnknown, "unexpected Connect streaming response content-type %q", ct).
 				WithDomain(errors.DomainProtocol)
 		}
 		if flags&envelope5.FlagCompressed != 0 {
@@ -762,6 +869,19 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 					return nil, errors.Wrap(errors.CodeInternal, "invalid Connect EndStreamResponse", err).
 						WithDomain(errors.DomainProtocol)
 				}
+			}
+			if ps != nil && len(wire.Metadata) > 0 {
+				trl := make(message.Metadata, len(wire.Metadata))
+				for k, vals := range wire.Metadata {
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if lk != "" {
+						trl[lk] = slices.Clone(vals)
+					}
+				}
+				if err := validateInboundBinaryHeaders(trl); err != nil {
+					return nil, err
+				}
+				_ = ps.WriteTrailers(trl)
 			}
 			if wire.Error != nil {
 				return nil, decodeConnectError(wire.Error, httpStatus)
@@ -801,12 +921,11 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 	if httpStatus != 0 && httpStatus != 200 {
 		if strings.Contains(mediaType(ct), "json") && len(payload) > 0 {
 			var wire connectErrorWire
-			if err := json.Unmarshal(payload, &wire); err == nil && wire.Code != "" {
+			if err := json.Unmarshal(payload, &wire); err == nil {
 				return nil, decodeConnectError(&wire, httpStatus)
 			}
 		}
-		return nil, errors.Newf(connectHTTPFallbackCode(httpStatus), "Connect HTTP status %d", httpStatus).
-			WithDomain(errors.DomainProtocol)
+		return nil, connectHTTPError(httpStatus)
 	}
 
 	ser, err := resolveConnectUnarySerializer(ct, reg)
@@ -827,8 +946,7 @@ func (c EnvelopeCodec) HandleEOF(_ context.Context, ps transport.PacketStream, s
 	head := ps.Head()
 	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
 	if httpStatus != 0 && httpStatus != 200 {
-		return nil, errors.Newf(connectHTTPFallbackCode(httpStatus), "Connect HTTP status %d", httpStatus).
-			WithDomain(errors.DomainProtocol)
+		return nil, connectHTTPError(httpStatus)
 	}
 	if isConnectStreamCT(head.Headers.Get("content-type")) || (spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)) {
 		return nil, errors.New(errors.CodeInternal, "Connect stream closed without EndStreamResponse").
@@ -1060,17 +1178,25 @@ func encodeConnectError(err error) *connectErrorWire {
 
 func decodeConnectError(wire *connectErrorWire, httpStatus int) error {
 	if wire == nil {
-		return errors.Newf(connectHTTPFallbackCode(httpStatus), "Connect error HTTP %d", httpStatus).
-			WithDomain(errors.DomainProtocol)
+		return connectHTTPError(httpStatus)
 	}
 	code, ok := errors.ParseCode(wire.Code)
+	fromHTTP := false
 	if !ok || code == errors.CodeOK {
+		fromHTTP = true
 		code = connectHTTPFallbackCode(httpStatus)
 		if code == errors.CodeOK {
 			code = errors.CodeUnknown
 		}
 	}
-	ae := errors.New(code, wire.Message).WithDomain(errors.DomainBusiness)
+	msg := wire.Message
+	if msg == "" && fromHTTP && httpStatus != 0 {
+		msg = "Connect HTTP status " + strconv.Itoa(httpStatus)
+	}
+	ae := errors.New(code, msg).WithDomain(errors.DomainBusiness)
+	if fromHTTP && (httpStatus == 502 || httpStatus == 503 || httpStatus == 504) {
+		ae = ae.WithRetryable(true)
+	}
 	for _, d := range wire.Details {
 		det := errors.Detail{
 			Type: strings.TrimPrefix(d.Type, typeGoogleAPIsPrefix),
@@ -1088,6 +1214,16 @@ func decodeConnectError(wire *connectErrorWire, httpStatus int) error {
 			}
 		}
 		ae = ae.WithDetails(det)
+	}
+	return ae
+}
+
+func connectHTTPError(status int) *errors.Error {
+	ae := errors.Newf(connectHTTPFallbackCode(status), "Connect HTTP status %d", status).
+		WithDomain(errors.DomainProtocol)
+	switch status {
+	case 502, 503, 504:
+		ae = ae.WithRetryable(true)
 	}
 	return ae
 }

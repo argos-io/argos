@@ -9,7 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"runtime/debug"
-	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -27,6 +27,10 @@ const (
 	KindRequest         = "request"
 	KindResponse        = "response"
 )
+
+// DefaultMaxConcurrentRequestsPerConn bounds concurrently executing inbound unary
+// requests on one Peer session.
+const DefaultMaxConcurrentRequestsPerConn = 1024
 
 // Role indicates whether this Peer acts as the Server or Client side during handshake.
 type Role uint8
@@ -49,7 +53,11 @@ func WithRole(r Role) Option {
 
 // WithContracts sets the OperationLookup used to decode inbound requests.
 func WithContracts(reg *contract.Registry) Option {
-	return func(p *Peer) { p.contracts = reg }
+	return func(p *Peer) {
+		if reg != nil {
+			p.contracts = reg
+		}
+	}
 }
 
 // WithInboundInterceptors appends interceptors for inbound requests handled by this Peer.
@@ -131,7 +139,9 @@ func WithOutboundFilterChain(chain *pipeline.FilterChain) Option {
 // WithPacketFilters attaches optional low-level PacketFilterSpecs to this Peer.
 func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
 	return func(p *Peer) {
-		p.localPacket = append(p.localPacket, specs...)
+		for _, sp := range specs {
+			p.localPacket = append(p.localPacket, sp.Clone())
+		}
 	}
 }
 
@@ -141,6 +151,15 @@ func WithPacketFilterChain(chain *transport.PacketFilterChain) Option {
 		if chain != nil {
 			p.packetFilters = chain
 		}
+	}
+}
+
+// WithMaxConcurrentRequestsPerConn bounds concurrently executing inbound unary
+// requests on this Peer. When reached, Run pauses reading further frames until
+// an in-flight request completes. n <= 0 disables the bound.
+func WithMaxConcurrentRequestsPerConn(n int) Option {
+	return func(p *Peer) {
+		p.maxConnConcurrency = n
 	}
 }
 
@@ -164,7 +183,11 @@ func WithExposeInternalErrors(expose bool) Option {
 
 // WithClassifier customizes correlation ID extraction for non-Argos protocols (e.g. JSON-RPC id).
 func WithClassifier(fn Classifier) Option {
-	return func(p *Peer) { p.classifier = fn }
+	return func(p *Peer) {
+		if fn != nil {
+			p.classifier = fn
+		}
+	}
 }
 
 // Peer is a symmetric bidirectional message endpoint running over a PacketStream.
@@ -183,15 +206,16 @@ type Peer struct {
 	classifier    Classifier
 	correlator    *protocol.Correlator[string]
 
-	mu        sync.RWMutex
-	session   message.SessionView
-	nextSeq   atomic.Uint64
-	writeMu   sync.Mutex
-	inFlight  sync.WaitGroup
-	readyOnce sync.Once
-	readyCh   chan struct{}
-	readyErr  error
-	logger    *slog.Logger
+	mu                 sync.RWMutex
+	session            message.SessionView
+	nextSeq            atomic.Uint64
+	writeMu            sync.Mutex
+	inFlight           sync.WaitGroup
+	readyOnce          sync.Once
+	readyCh            chan struct{}
+	readyErr           error
+	logger             *slog.Logger
+	maxConnConcurrency int
 
 	exposeInternal bool
 }
@@ -199,17 +223,18 @@ type Peer struct {
 // New creates a new symmetric Peer over ps using proto.
 func New(ps transport.PacketStream, proto protocol.Protocol, opts ...Option) *Peer {
 	p := &Peer{
-		ps:            ps,
-		proto:         proto,
-		role:          RoleClient,
-		contracts:     contract.NewRegistry(),
-		handlers:      make(map[string]pipeline.Handler),
-		inboundChain:  pipeline.NewFilterChain(),
-		outboundChain: pipeline.NewFilterChain(),
-		packetFilters: transport.NewPacketFilterChain(),
-		correlator:    protocol.NewCorrelator[string](),
-		classifier:    defaultClassifier,
-		readyCh:       make(chan struct{}),
+		ps:                 ps,
+		proto:              proto,
+		role:               RoleClient,
+		contracts:          contract.NewRegistry(),
+		handlers:           make(map[string]pipeline.Handler),
+		inboundChain:       pipeline.NewFilterChain(),
+		outboundChain:      pipeline.NewFilterChain(),
+		packetFilters:      transport.NewPacketFilterChain(),
+		correlator:         protocol.NewCorrelator[string](),
+		classifier:         defaultClassifier,
+		readyCh:            make(chan struct{}),
+		maxConnConcurrency: DefaultMaxConcurrentRequestsPerConn,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -257,7 +282,11 @@ func (p *Peer) LocalOutboundFilters() []pipeline.FilterSpec {
 
 // LocalPacketFilters returns a copy of PacketFilters added directly via Peer options.
 func (p *Peer) LocalPacketFilters() []transport.PacketFilterSpec {
-	return slices.Clone(p.localPacket)
+	out := make([]transport.PacketFilterSpec, len(p.localPacket))
+	for i, sp := range p.localPacket {
+		out[i] = sp.Clone()
+	}
+	return out
 }
 
 func (p *Peer) markReady(err error) {
@@ -291,6 +320,29 @@ func (p *Peer) Session() message.SessionView {
 	return p.session
 }
 
+type peerLockedWriteStream struct {
+	transport.PacketStream
+	mu *sync.Mutex
+}
+
+func (s *peerLockedWriteStream) WriteHead(ctx context.Context, head transport.StreamHead) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteHead(ctx, head)
+}
+
+func (s *peerLockedWriteStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WritePacket(ctx, pkt)
+}
+
+func (s *peerLockedWriteStream) WriteTrailers(trailers message.Metadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteTrailers(trailers)
+}
+
 // Run performs optional protocol handshake and processes inbound requests & correlated responses
 // until ctx cancels or ps closes/errors.
 func (p *Peer) Run(ctx context.Context) error {
@@ -300,8 +352,17 @@ func (p *Peer) Run(ctx context.Context) error {
 		return err
 	}
 
-	p.ps = p.packetFilters.WrapPacketStream(p.ps, p.proto.Name(), "", "")
+	headPeer, headLocal := peerHeadAddrs(p.ps.Head())
+	p.ps = p.packetFilters.WrapPacketStream(p.ps, p.proto.Name(), headPeer, headLocal)
 	p.ps = transport.LimitRecv(p.ps, p.proto.CodecRegistry().EffectiveMaxRecvSize())
+
+	// Framed streams block in the transport reader without observing ctx;
+	// closing the stream on cancellation honors Run's "until ctx cancels" contract
+	// across both handshake and message loop.
+	stopCancelWatch := context.AfterFunc(ctx, func() { _ = p.ps.Close() })
+	defer stopCancelWatch()
+
+	ctrlStream := &peerLockedWriteStream{PacketStream: p.ps, mu: &p.writeMu}
 
 	if hs := p.proto.Handshaker(); hs != nil {
 		var (
@@ -309,11 +370,14 @@ func (p *Peer) Run(ctx context.Context) error {
 			err  error
 		)
 		if p.role == RoleServer {
-			sess, err = hs.ServerHandshake(ctx, p.ps)
+			sess, err = hs.ServerHandshake(ctx, ctrlStream)
 		} else {
-			sess, err = hs.ClientHandshake(ctx, p.ps)
+			sess, err = hs.ClientHandshake(ctx, ctrlStream)
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = errors.From(ctxErr)
+			}
 			p.markReady(err)
 			p.correlator.Close(err)
 			return err
@@ -331,15 +395,17 @@ func (p *Peer) Run(ctx context.Context) error {
 	defer func() {
 		p.inFlight.Wait()
 	}()
-	// Framed streams block in the transport reader without observing ctx;
-	// closing the stream on cancellation honors Run's "until ctx cancels" contract.
-	stopCancelWatch := context.AfterFunc(ctx, func() { _ = p.ps.Close() })
-	defer stopCancelWatch()
+
+	var connSem chan struct{}
+	if p.maxConnConcurrency > 0 {
+		connSem = make(chan struct{}, p.maxConnConcurrency)
+	}
 
 	for {
 		pkt, err := p.ps.ReadPacket(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
+				cancelHandlers()
 				p.correlator.Close(errors.From(ctx.Err()))
 				return nil
 			}
@@ -360,8 +426,9 @@ func (p *Peer) Run(ctx context.Context) error {
 		}
 
 		if ch := p.proto.ControlHandler(); ch != nil {
-			handled, err := ch.HandleControl(ctx, p.ps, pkt)
+			handled, err := ch.HandleControl(ctx, ctrlStream, pkt)
 			if err != nil {
+				cancelHandlers()
 				p.correlator.Close(err)
 				return err
 			}
@@ -376,9 +443,22 @@ func (p *Peer) Run(ctx context.Context) error {
 			continue
 		}
 
+		if connSem != nil {
+			select {
+			case connSem <- struct{}{}:
+			case <-ctx.Done():
+				cancelHandlers()
+				p.correlator.Close(errors.From(ctx.Err()))
+				return nil
+			}
+		}
+
 		p.inFlight.Add(1)
 		go func(inPkt *transport.Packet, id string) {
 			defer p.inFlight.Done()
+			if connSem != nil {
+				defer func() { <-connSem }()
+			}
 			p.handleInboundPacket(handlerCtx, inPkt, id)
 		}(pkt, corrID)
 	}
@@ -397,6 +477,7 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 	case <-ctx.Done():
 		return nil, errors.From(ctx.Err())
 	}
+	env = env.Clone()
 	if env.Pattern == 0 {
 		if spec != nil && spec.Operation != nil && spec.Operation.Pattern != "" {
 			env.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
@@ -416,16 +497,16 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 
 	base := func(callCtx context.Context, reqEnv *message.Envelope) (*message.Envelope, error) {
 		// Never mutate the caller's envelope metadata.
-		attemptEnv := *reqEnv
-		attemptEnv.Meta = reqEnv.Meta.Clone()
-		if attemptEnv.Meta == nil {
-			attemptEnv.Meta = make(message.Metadata)
-		}
-		reqEnv = &attemptEnv
+		attemptEnv := reqEnv.Clone()
+		attemptEnv.Meta = message.EnsureMetadata(attemptEnv.Meta)
+		reqEnv = attemptEnv
 		if reqEnv.Pattern == message.PatternOneWay {
 			pkt, err := p.proto.Codec().EncodeRequest(callCtx, reqEnv, spec, p.proto.CodecRegistry())
 			if err != nil {
 				return nil, err
+			}
+			if pkt == nil {
+				pkt = &transport.Packet{}
 			}
 			if pkt.Headers == nil {
 				pkt.Headers = make(message.Metadata)
@@ -455,6 +536,9 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 		if err != nil {
 			pending.Cancel()
 			return nil, err
+		}
+		if pkt == nil {
+			pkt = &transport.Packet{}
 		}
 		if pkt.Headers == nil {
 			pkt.Headers = make(message.Metadata)
@@ -512,7 +596,7 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 		wrapped := p.inboundChain.WrapUnary(callInfo, func(context.Context, *message.Envelope) (*message.Envelope, error) {
 			return nil, decodeErr
 		})
-		respEnv, outErr := wrapped(callCtx, env)
+		respEnv, outErr := p.callUnary(callCtx, wrapped, env, callInfo)
 		if outErr == nil && respEnv == nil {
 			outErr = decodeErr
 		}
@@ -526,15 +610,16 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 		return
 	}
 
+	fullKey := strings.Trim(strings.TrimSpace(env.Service), "/") + "/" + strings.Trim(strings.TrimSpace(env.Method), "/")
 	p.mu.RLock()
-	h, ok := p.handlers[env.Service+"/"+env.Method]
+	h, ok := p.handlers[fullKey]
 	p.mu.RUnlock()
 	if !ok {
 		unimpl := errors.Newf(errors.CodeUnimplemented, "method %s not registered on peer", env.FullMethod())
 		wrapped := p.inboundChain.WrapUnary(callInfo, func(context.Context, *message.Envelope) (*message.Envelope, error) {
 			return nil, unimpl
 		})
-		respEnv, outErr := wrapped(callCtx, env)
+		respEnv, outErr := p.callUnary(callCtx, wrapped, env, callInfo)
 		if outErr == nil && respEnv == nil {
 			outErr = unimpl
 		}
@@ -556,15 +641,32 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 	p.sendResponse(callCtx, respEnv, respErr, spec, corrID)
 }
 
+func peerHeadAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
+	if len(h.Attrs) == 0 {
+		return "", ""
+	}
+	return h.Attrs["remote_addr"], h.Attrs["local_addr"]
+}
+
 func (p *Peer) buildCallInfo(stage pipeline.Stage, env *message.Envelope, spec *contract.OperationSpec, sess message.SessionView) pipeline.CallInfo {
-	info := pipeline.CallInfo{
-		Stage:    stage,
-		Protocol: p.proto.Name(),
-		Session:  sess,
+	var peerAddr, localAddr string
+	if p.ps != nil {
+		peerAddr, localAddr = peerHeadAddrs(p.ps.Head())
 	}
 	if sess != nil {
-		info.PeerAddr = sess.RemoteAddr()
-		info.LocalAddr = sess.LocalAddr()
+		if r := sess.RemoteAddr(); r != "" {
+			peerAddr = r
+		}
+		if l := sess.LocalAddr(); l != "" {
+			localAddr = l
+		}
+	}
+	info := pipeline.CallInfo{
+		Stage:     stage,
+		Protocol:  p.proto.Name(),
+		Session:   sess,
+		PeerAddr:  peerAddr,
+		LocalAddr: localAddr,
 	}
 	if spec != nil && spec.Operation != nil {
 		info.Operation = spec.Operation
@@ -598,7 +700,7 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 		}
 	}
 	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, p.wireErr(ctx, respErr), spec, p.proto.CodecRegistry())
-	if err != nil {
+	if err != nil || pkt == nil {
 		return
 	}
 	if pkt.Headers == nil {

@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -93,11 +94,12 @@ func (a *App) reconcileFilters(ctx context.Context, cfgStore *config.Store) erro
 
 	nextFactoryFilters := make(map[string]*managedFilterInstance)
 	nextPacketFilters := make(map[string]*managedPacketFilterInstance)
+	stopCtx := context.WithoutCancel(ctx)
 	var newlyCreated []any
 	rollbackCreated := func() {
 		for i := len(newlyCreated) - 1; i >= 0; i-- {
 			if st, ok := newlyCreated[i].(plugin.Stopper); ok {
-				_ = st.Stop(ctx)
+				_ = st.Stop(stopCtx)
 			}
 		}
 	}
@@ -286,16 +288,40 @@ func (a *App) reconcileFilters(ctx context.Context, cfgStore *config.Store) erro
 		}
 	}
 
+	manifestPackets := clonePacketFilterSpecs(basePackets)
+	seenPacketPtrs := make(map[string]struct{}, len(manifestPackets))
+	for _, sp := range manifestPackets {
+		seenPacketPtrs[sp.Plugin+"|"+sp.Name] = struct{}{}
+	}
+	appendUniquePackets := func(list []transport.PacketFilterSpec) {
+		for _, sp := range list {
+			k := sp.Plugin + "|" + sp.Name
+			if _, dup := seenPacketPtrs[k]; !dup {
+				seenPacketPtrs[k] = struct{}{}
+				manifestPackets = append(manifestPackets, sp.Clone())
+			}
+		}
+	}
+	for i := range srvPacketMerged {
+		appendUniquePackets(srvPacketMerged[i])
+	}
+	for _, name := range clientNames {
+		appendUniquePackets(cliPacketMerged[name])
+	}
+	for i := range peerPacketMerged {
+		appendUniquePackets(peerPacketMerged[i])
+	}
+
 	a.mu.Lock()
 	a.factoryFilters = nextFactoryFilters
 	a.factoryPacketFilters = nextPacketFilters
 	a.effectiveFilters = effectiveMap
-	a.effectivePacketFilter = clonePacketFilterSpecs(basePackets)
+	a.effectivePacketFilter = manifestPackets
 	a.mu.Unlock()
 
 	for _, old := range retiredInterceptors {
 		if st, ok := old.(plugin.Stopper); ok {
-			_ = st.Stop(ctx)
+			_ = st.Stop(stopCtx)
 		}
 	}
 	return nil
@@ -358,7 +384,7 @@ func (a *App) collectAutoSpecs(order []*plugin.Descriptor, instances map[plugin.
 
 		if pfp, ok := inst.(plugin.PacketFilterProvider); ok {
 			for _, psp := range pfp.PacketFilters() {
-				cp := psp
+				cp := psp.Clone()
 				if cp.Plugin == "" {
 					cp.Plugin = desc.Ref.String()
 				}
@@ -382,7 +408,9 @@ func (a *App) collectAutoSpecs(order []*plugin.Descriptor, instances map[plugin.
 	for _, sp := range a.appFilters {
 		filters = append(filters, sp.Clone())
 	}
-	packets = append(packets, a.appPacketFilters...)
+	for _, sp := range a.appPacketFilters {
+		packets = append(packets, sp.Clone())
+	}
 	return filters, packets
 }
 
@@ -498,6 +526,7 @@ func (a *App) buildStageFilters(
 								if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
 									return nil, true, err
 								}
+								prev.fingerprint = fp
 								ic = prev.interceptor
 								reused = true
 							} else {
@@ -658,7 +687,7 @@ func (a *App) buildPacketFilters(
 		var enabled []transport.PacketFilterSpec
 		for _, sp := range autoPackets {
 			if sp.IsEnabled() && sp.Filter != nil {
-				enabled = append(enabled, sp)
+				enabled = append(enabled, sp.Clone())
 			}
 		}
 		transport.SortPacketFilterSpecs(enabled)
@@ -730,6 +759,7 @@ func (a *App) buildPacketFilters(
 							if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
 								return nil, true, err
 							}
+							prev.fingerprint = fp
 							pf = prev.filter
 							reused = true
 						} else {
@@ -766,7 +796,7 @@ func (a *App) buildPacketFilters(
 						Name:     name,
 						Plugin:   ref.String(),
 						Priority: prio,
-						Match:    rule.Match,
+						Match:    rule.Match.Clone(),
 						Enabled:  rule.Enabled,
 						Filter:   pf,
 					})
@@ -777,7 +807,7 @@ func (a *App) buildPacketFilters(
 		}
 
 		if base, matched := lookupAutoPacketFilter(autoByName, autoByPlugin, rule); matched {
-			cp := base
+			cp := base.Clone()
 			if rule.Name != "" {
 				cp.Name = rule.Name
 			}
@@ -811,7 +841,7 @@ func (a *App) buildPacketFilters(
 						Name:     name,
 						Plugin:   ref.String(),
 						Priority: prio,
-						Match:    rule.Match,
+						Match:    rule.Match.Clone(),
 						Enabled:  rule.Enabled,
 						Filter:   pf,
 					}
@@ -843,7 +873,7 @@ func (a *App) buildPacketFilters(
 		if _, con := consumedKeys["p:"+strings.ToLower(sp.Plugin)]; con {
 			continue
 		}
-		unmentioned = append(unmentioned, sp)
+		unmentioned = append(unmentioned, sp.Clone())
 	}
 	transport.SortPacketFilterSpecs(unmentioned)
 
@@ -888,10 +918,10 @@ func mergeWithLocalSpecs(base, local []pipeline.FilterSpec, hasExplicit bool, st
 
 func mergePacketSpecs(base, local []transport.PacketFilterSpec, hasExplicit bool) []transport.PacketFilterSpec {
 	out := make([]transport.PacketFilterSpec, 0, len(base)+len(local))
-	out = append(out, base...)
+	out = append(out, clonePacketFilterSpecs(base)...)
 	for _, sp := range local {
 		if sp.IsEnabled() && sp.Filter != nil {
-			out = append(out, sp)
+			out = append(out, sp.Clone())
 		}
 	}
 	if !hasExplicit {
@@ -901,6 +931,9 @@ func mergePacketSpecs(base, local []transport.PacketFilterSpec, hasExplicit bool
 }
 
 func cloneFilterSpecs(in []pipeline.FilterSpec) []pipeline.FilterSpec {
+	if len(in) == 0 {
+		return nil
+	}
 	out := make([]pipeline.FilterSpec, len(in))
 	for i, sp := range in {
 		out[i] = sp.Clone()
@@ -909,7 +942,14 @@ func cloneFilterSpecs(in []pipeline.FilterSpec) []pipeline.FilterSpec {
 }
 
 func clonePacketFilterSpecs(in []transport.PacketFilterSpec) []transport.PacketFilterSpec {
-	return slices.Clone(in)
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]transport.PacketFilterSpec, len(in))
+	for i, sp := range in {
+		out[i] = sp.Clone()
+	}
+	return out
 }
 
 func lookupAutoFilter(byName, byPlugin map[string]pipeline.FilterSpec, rule filterRuleConfig) (pipeline.FilterSpec, bool) {
@@ -1018,7 +1058,9 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 			return nil, true, errors.Wrap(errors.CodeInvalidArgument, "invalid filter rule list at "+path, err).
 				WithRemediation("Configure " + path + " as a list of rule objects.")
 		}
-		if err := json.Unmarshal(b, &base); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		if err := dec.Decode(&base); err != nil {
 			return nil, true, errors.Wrap(errors.CodeInvalidArgument, "invalid filter rule list at "+path, err).
 				WithRemediation("Configure " + path + " as a list of rule objects (name, plugin, priority, match, config).")
 		}
@@ -1070,7 +1112,9 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 		for _, fullKey := range idxKeys {
 			rel := strings.TrimPrefix(fullKey, prefix)
 			val, _ := sub.Get(fullKey)
-			setNestedMap(base[idx], strings.Split(rel, "."), val)
+			if err := setNestedValue(base[idx], strings.Split(rel, "."), val); err != nil {
+				return nil, true, err
+			}
 		}
 	}
 	var out []map[string]any
@@ -1082,20 +1126,63 @@ func extractFilterRuleMaps(cfgStore *config.Store, path string) ([]map[string]an
 	return out, true, nil
 }
 
-func setNestedMap(m map[string]any, parts []string, val any) {
-	cur := m
-	for i, part := range parts {
-		if i == len(parts)-1 {
-			cur[part] = val
-			return
-		}
-		child, ok := cur[part].(map[string]any)
-		if !ok {
-			child = make(map[string]any)
-			cur[part] = child
-		}
-		cur = child
+func setNestedValue(m map[string]any, parts []string, val any) error {
+	if len(parts) == 0 {
+		return nil
 	}
+	part := parts[0]
+	if len(parts) == 1 {
+		m[part] = val
+		return nil
+	}
+	nextPart := parts[1]
+	if isListIdx, idx := parseRuleListIndex(nextPart); isListIdx {
+		if idx > config.MaxListIndex {
+			return errors.Newf(errors.CodeInvalidArgument,
+				"filter config list index %d exceeds maximum %d", idx, config.MaxListIndex)
+		}
+		arr, _ := m[part].([]any)
+		for len(arr) <= idx {
+			arr = append(arr, nil)
+		}
+		if len(parts) == 2 {
+			arr[idx] = val
+			m[part] = arr
+			return nil
+		}
+		childMap, ok := arr[idx].(map[string]any)
+		if !ok {
+			childMap = make(map[string]any)
+			arr[idx] = childMap
+		}
+		m[part] = arr
+		return setNestedValue(childMap, parts[2:], val)
+	}
+	child, ok := m[part].(map[string]any)
+	if !ok {
+		child = make(map[string]any)
+		m[part] = child
+	}
+	return setNestedValue(child, parts[1:], val)
+}
+
+func parseRuleListIndex(seg string) (bool, int) {
+	if seg == "" || len(seg) > 10 {
+		return false, 0
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false, 0
+		}
+	}
+	if len(seg) > 1 && seg[0] == '0' {
+		return false, 0
+	}
+	idx, err := strconv.Atoi(seg)
+	if err != nil || idx < 0 {
+		return false, 0
+	}
+	return true, idx
 }
 
 func decodeFilterRule(m map[string]any) (filterRuleConfig, error) {
@@ -1105,7 +1192,9 @@ func decodeFilterRule(m map[string]any) (filterRuleConfig, error) {
 		return filterRuleConfig{}, errors.Wrap(errors.CodeInvalidArgument, "invalid filter rule config", err)
 	}
 	var out filterRuleConfig
-	if err := json.Unmarshal(raw, &out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
 		return filterRuleConfig{}, errors.Wrap(errors.CodeInvalidArgument, "failed to decode filter rule config", err)
 	}
 	return out, nil
@@ -1118,7 +1207,9 @@ func decodePacketFilterRule(m map[string]any) (packetFilterRuleConfig, error) {
 		return packetFilterRuleConfig{}, errors.Wrap(errors.CodeInvalidArgument, "invalid packet filter rule config", err)
 	}
 	var out packetFilterRuleConfig
-	if err := json.Unmarshal(raw, &out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
 		return packetFilterRuleConfig{}, errors.Wrap(errors.CodeInvalidArgument, "failed to decode packet filter rule config", err)
 	}
 	return out, nil

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/argos-io/argos/core/client"
+	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -143,6 +146,8 @@ func TestWSOriginAndSubprotocolAndSizeLimit(t *testing.T) {
 	if websocket.CloseStatus(readErr) != websocket.StatusMessageTooBig {
 		t.Fatalf("expected WebSocket close status 1009 StatusMessageTooBig, got %v", readErr)
 	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
 	var gotResExhausted bool
 	for !gotResExhausted {
 		select {
@@ -150,7 +155,7 @@ func TestWSOriginAndSubprotocolAndSizeLimit(t *testing.T) {
 			if errors.CodeOf(sErr) == errors.CodeResourceExhausted {
 				gotResExhausted = true
 			}
-		default:
+		case <-waitCtx.Done():
 			t.Fatal("expected server ReadPacket CodeResourceExhausted error")
 		}
 	}
@@ -239,6 +244,12 @@ func TestConnectWebSocketStreamingRFC008(t *testing.T) {
 		return env, nil
 	})
 	_ = srv.RegisterStream(cliStreamOp, func(_ context.Context, s pipeline.Stream) error {
+		if got := s.Meta().Get("x-custom-meta"); got != "ok" {
+			return errors.Newf(errors.CodeFailedPrecondition, "stream.Meta missing x-custom-meta, got %q", got)
+		}
+		if got := s.Meta().Get("x-blocked-meta"); got != "" {
+			return errors.Newf(errors.CodeFailedPrecondition, "stream.Meta leaked disallowed header %q", got)
+		}
 		var parts []string
 		var sum int32
 		for {
@@ -248,6 +259,9 @@ func TestConnectWebSocketStreamingRFC008(t *testing.T) {
 			}
 			if err != nil {
 				return err
+			}
+			if env.Meta.Get("x-custom-meta") != "ok" || env.Meta.Get("x-blocked-meta") != "" {
+				return errors.Newf(errors.CodeFailedPrecondition, "Recv env.Meta mismatch: %+v", env.Meta)
 			}
 			m := env.Body.(*echoMsg)
 			parts = append(parts, m.Message)
@@ -296,7 +310,10 @@ func TestConnectWebSocketStreamingRFC008(t *testing.T) {
 	)
 
 	// 1. ClientStream (M -> B -> B -> C -> M -> B -> S{})
-	cs, err := cli.OpenStream(ctx, "test.v1.EchoService", "ClientStream", message.Metadata{"x-custom-meta": []string{"ok"}})
+	cs, err := cli.OpenStream(ctx, "test.v1.EchoService", "ClientStream", message.Metadata{
+		"x-custom-meta":  []string{"ok"},
+		"x-blocked-meta": []string{"must-drop"},
+	})
 	if err != nil {
 		t.Fatalf("OpenStream ClientStream failed: %v", err)
 	}
@@ -391,5 +408,162 @@ func TestConnectWebSocketStreamingRFC008(t *testing.T) {
 	}
 	if typ, f, err := rawBidi.Read(ctx); err != nil || typ != websocket.MessageText || string(f) != "S{}" {
 		t.Fatalf("expected S{} text end-stream frame, got typ=%v %q err=%v", typ, string(f), err)
+	}
+}
+
+func TestWSPacketV1MalformedAndConnectWSHardening(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// 1. argos.packet.v1 malformed JSON and malformed base64 must return CodeDataLoss.
+	stPkt, err := ws.Listen("127.0.0.1:0", ws.WithSubprotocols(ws.SubprotocolArgosPacket))
+	if err != nil {
+		t.Fatalf("ws.Listen: %v", err)
+	}
+	defer stPkt.Close(context.Background())
+
+	readErrCh := make(chan error, 2)
+	go func() {
+		_ = stPkt.ServePackets(ctx, func(sCtx context.Context, ps transport.PacketStream) {
+			_, err := ps.ReadPacket(sCtx)
+			readErrCh <- err
+		})
+	}()
+
+	for _, badFrame := range []string{`{not-json`, `{"payload":"***not-base64***"}`} {
+		rawConn, _, err := websocket.Dial(ctx, "ws://"+stPkt.Addr()+"/pkt", &websocket.DialOptions{
+			Subprotocols: []string{ws.SubprotocolArgosPacket},
+		})
+		if err != nil {
+			t.Fatalf("Dial badFrame: %v", err)
+		}
+		_ = rawConn.Write(ctx, websocket.MessageText, []byte(badFrame))
+		if gotErr := <-readErrCh; errors.CodeOf(gotErr) != errors.CodeDataLoss {
+			t.Fatalf("expected CodeDataLoss for %q, got %v", badFrame, gotErr)
+		}
+		_ = rawConn.CloseNow()
+	}
+
+	// 2. Duplicate / post-B server M[...] frames rejected with close code 3102 (CodeDataLoss),
+	// and EndStreamResponse.Metadata wired <-> ps.Trailers().
+	for _, mode := range []string{"duplicate_m", "post_b_m", "trailers_ok"} {
+		stCustom, err := ws.Listen("127.0.0.1:0", ws.WithSubprotocols(ws.SubprotocolJSON))
+		if err != nil {
+			t.Fatalf("ws.Listen custom: %v", err)
+		}
+		go func(m string) {
+			_ = stCustom.ServePackets(ctx, func(sCtx context.Context, ps transport.PacketStream) {
+				// Read client leading M[...]
+				_, _ = ps.ReadPacket(sCtx)
+				switch m {
+				case "duplicate_m":
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte("M[]")})
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte("M[]")})
+					_, _ = ps.ReadPacket(sCtx)
+				case "post_b_m":
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte("M[]")})
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte(`B{"ok":true}`)})
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte("M[]")})
+					_, _ = ps.ReadPacket(sCtx)
+				case "trailers_ok":
+					srvProto := ws.NewConnectProtocol()
+					_ = ps.WritePacket(sCtx, &transport.Packet{Attrs: map[string]string{ws.AttrMessageType: ws.MessageTypeText}, Payload: []byte("M[]")})
+					_ = ps.WriteHead(sCtx, transport.StreamHead{Attrs: map[string]string{"ws.connect.server_m_sent": "true"}})
+					_ = ps.WriteTrailers(message.Metadata{"x-end-meta": []string{"done"}})
+					sf := srvProto.Codec().(codec.StreamFinalizer)
+					endPkt, _ := sf.EncodeStreamEnd(sCtx, ps, true, nil, nil, srvProto.CodecRegistry())
+					_ = ps.WritePacket(sCtx, endPkt)
+				}
+			})
+		}(mode)
+
+		ct := ws.NewClientTransport()
+		proto := ws.NewConnectProtocol(ws.WithConnectCodecName("json"))
+		head := transport.StreamHead{
+			Path:  "/svc/Bidi",
+			Attrs: map[string]string{ws.AttrSubprotocol: ws.SubprotocolJSON},
+		}
+		ps, err := ct.OpenPacketStream(ctx, transport.Target{Address: stCustom.Addr()}, head)
+		if err != nil {
+			t.Fatalf("OpenPacketStream(%s): %v", mode, err)
+		}
+		_, _ = proto.Handshaker().ClientHandshake(ctx, ps)
+
+		switch mode {
+		case "duplicate_m":
+			first, err := ps.ReadPacket(ctx)
+			if err != nil {
+				t.Fatalf("ReadPacket duplicate_m: %v", err)
+			}
+			_, decErr := proto.Codec().DecodeResponse(ctx, ps, first, nil, proto.CodecRegistry())
+			if errors.CodeOf(decErr) != errors.CodeDataLoss {
+				t.Fatalf("expected CodeDataLoss on duplicate server M, got %v", decErr)
+			}
+			if ps.Head().Attrs[ws.AttrCloseCode] != "3102" {
+				t.Fatalf("expected close code 3102 on duplicate M, got %q", ps.Head().Attrs[ws.AttrCloseCode])
+			}
+		case "post_b_m":
+			first, err := ps.ReadPacket(ctx)
+			if err != nil {
+				t.Fatalf("ReadPacket post_b_m 1: %v", err)
+			}
+			if _, decErr := proto.Codec().DecodeResponse(ctx, ps, first, nil, proto.CodecRegistry()); decErr != nil {
+				t.Fatalf("expected first B to decode cleanly, got %v", decErr)
+			}
+			second, err := ps.ReadPacket(ctx)
+			if err != nil {
+				t.Fatalf("ReadPacket post_b_m 2: %v", err)
+			}
+			_, decErr := proto.Codec().DecodeResponse(ctx, ps, second, nil, proto.CodecRegistry())
+			if errors.CodeOf(decErr) != errors.CodeDataLoss || ps.Head().Attrs[ws.AttrCloseCode] != "3102" {
+				t.Fatalf("expected CodeDataLoss + 3102 on post-B M, got err=%v code=%q", decErr, ps.Head().Attrs[ws.AttrCloseCode])
+			}
+		case "trailers_ok":
+			first, err := ps.ReadPacket(ctx)
+			if err != nil {
+				t.Fatalf("ReadPacket trailers_ok: %v", err)
+			}
+			_, decErr := proto.Codec().DecodeResponse(ctx, ps, first, nil, proto.CodecRegistry())
+			if decErr != io.EOF {
+				t.Fatalf("expected io.EOF on S frame, got %v", decErr)
+			}
+			if got := ps.Trailers().Get("x-end-meta"); got != "done" {
+				t.Fatalf("expected trailer x-end-meta=done, got %+v", ps.Trailers())
+			}
+		}
+
+		_ = ps.Close()
+		_ = ct.Close(context.Background())
+		_ = stCustom.Close(context.Background())
+	}
+
+	// 3. Handshake HTTP error status mapping: 400 -> CodeInternal, 504 -> CodeUnavailable (retryable),
+	// and message-only Connect JSON error body decoded.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/400", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("bad handshake"))
+	})
+	mux.HandleFunc("/504-msg", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte(`{"message":"upstream gateway timeout"}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	tsHost := strings.TrimPrefix(ts.URL, "http://")
+
+	ctCheck := ws.NewClientTransport()
+	defer ctCheck.Close(context.Background())
+	_, err400 := ctCheck.OpenPacketStream(ctx, transport.Target{Address: tsHost}, transport.StreamHead{Path: "/400"})
+	if errors.CodeOf(err400) != errors.CodeInternal {
+		t.Fatalf("expected HTTP 400 handshake rejection to map to CodeInternal, got %v", err400)
+	}
+	_, err504 := ctCheck.OpenPacketStream(ctx, transport.Target{Address: tsHost}, transport.StreamHead{Path: "/504-msg"})
+	ae504 := errors.From(err504)
+	if ae504 == nil || ae504.Code != errors.CodeUnavailable || !ae504.Retryable || !strings.Contains(ae504.Message, "upstream gateway timeout") {
+		t.Fatalf("expected retryable CodeUnavailable with decoded message on HTTP 504, got %+v", ae504)
 	}
 }

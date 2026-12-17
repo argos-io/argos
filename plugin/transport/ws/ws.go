@@ -430,10 +430,11 @@ func WithClientHTTPClient(hc *http.Client) ClientOption {
 
 // ClientTransport initiates outbound WebSocket RFC 6455 connections as PacketStreams.
 type ClientTransport struct {
-	tlsCfg     *tls.Config
-	maxRecv    int64
-	maxSend    int64
-	httpClient *http.Client
+	tlsCfg         *tls.Config
+	maxRecv        int64
+	maxSend        int64
+	httpClient     *http.Client
+	ownsHTTPClient bool
 }
 
 var _ transport.ClientTransport = (*ClientTransport)(nil)
@@ -448,6 +449,18 @@ func NewClientTransport(opts ...ClientOption) *ClientTransport {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.httpClient == nil {
+		var tr *http.Transport
+		if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
+			tr = defTr.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.Proxy = nil // Never implicitly read HTTP_PROXY environment variables per AGENTS.md
+		tr.TLSClientConfig = c.tlsCfg
+		c.httpClient = &http.Client{Transport: tr}
+		c.ownsHTTPClient = true
 	}
 	return c
 }
@@ -521,15 +534,8 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 		}
 	}
 
-	hc := c.httpClient
-	if hc == nil && c.tlsCfg != nil {
-		hc = &http.Client{
-			Transport: &http.Transport{TLSClientConfig: c.tlsCfg},
-		}
-	}
-
 	dialOpts := &websocket.DialOptions{
-		HTTPClient:   hc,
+		HTTPClient:   c.httpClient,
 		HTTPHeader:   hdr,
 		Subprotocols: subprotos,
 	}
@@ -557,7 +563,12 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxSend), nil
 }
 
-func (c *ClientTransport) Close(context.Context) error { return nil }
+func (c *ClientTransport) Close(context.Context) error {
+	if c.ownsHTTPClient && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	return nil
+}
 
 // Descriptor exposes WebSocket transport registration metadata for plugin.Catalog.
 func Descriptor() *plugin.Descriptor {
@@ -669,10 +680,17 @@ func (s *wsPacketStream) Head() transport.StreamHead {
 	return s.head.Clone()
 }
 
+const attrReplaceHeaders = "ws.internal.replace_headers"
+
 func (s *wsPacketStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.headMu.Lock()
 	cp := s.head.Clone()
-	if len(head.Headers) > 0 {
+	if head.Attrs[attrReplaceHeaders] == "true" {
+		cp.Headers = head.Headers.Clone()
+		if cp.Headers == nil {
+			cp.Headers = make(message.Metadata)
+		}
+	} else if len(head.Headers) > 0 {
 		cp.Headers = message.EnsureMetadata(cp.Headers)
 		for k, vals := range head.Headers {
 			cp.Headers.Set(k, vals...)
@@ -683,6 +701,9 @@ func (s *wsPacketStream) WriteHead(_ context.Context, head transport.StreamHead)
 			cp.Attrs = make(map[string]string, len(head.Attrs))
 		}
 		for k, v := range head.Attrs {
+			if k == attrReplaceHeaders {
+				continue
+			}
 			cp.Attrs[k] = v
 		}
 		if cw := cp.Attrs[AttrCloseWriteText]; cw != "" {
@@ -721,23 +742,33 @@ func (s *wsPacketStream) ReadPacket(ctx context.Context) (*transport.Packet, err
 	if err != nil {
 		return nil, mapReadError(ctx, err)
 	}
-	if s.headerFraming && msgType == websocket.MessageText {
-		var env wsEnvelopePacket
-		if err := json.Unmarshal(raw, &env); err == nil {
-			payload, decErr := base64.StdEncoding.DecodeString(env.Payload)
-			if decErr == nil {
-				attrs := env.Attrs
-				if attrs == nil {
-					attrs = make(map[string]string)
-				}
-				attrs[AttrMessageType] = MessageTypeText
-				return &transport.Packet{
-					Headers: env.Headers,
-					Attrs:   attrs,
-					Payload: payload,
-				}, nil
-			}
+	if s.headerFraming {
+		if msgType != websocket.MessageText {
+			return nil, errors.New(errors.CodeDataLoss, "argos.packet.v1 frame must be UTF-8 text JSON").
+				WithDomain(errors.DomainProtocol)
 		}
+		var env wsEnvelopePacket
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return nil, errors.Wrap(errors.CodeDataLoss, "malformed argos.packet.v1 JSON envelope", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		payload, decErr := base64.StdEncoding.DecodeString(env.Payload)
+		if decErr != nil {
+			return nil, errors.Wrap(errors.CodeDataLoss, "malformed argos.packet.v1 base64 payload", decErr).
+				WithDomain(errors.DomainProtocol)
+		}
+		attrs := env.Attrs
+		if attrs == nil {
+			attrs = make(map[string]string)
+		}
+		if attrs[AttrMessageType] == "" {
+			attrs[AttrMessageType] = MessageTypeText
+		}
+		return &transport.Packet{
+			Headers: env.Headers,
+			Attrs:   attrs,
+			Payload: payload,
+		}, nil
 	}
 
 	wsType := MessageTypeBinary
@@ -888,12 +919,17 @@ func mapDialError(err error, resp *http.Response) error {
 			WithRetryable(true)
 	}
 	if resp.Body != nil {
+		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		var cw connectErrorWire
-		if len(body) > 0 && json.Unmarshal(body, &cw) == nil && cw.Code != "" {
+		if len(body) > 0 && json.Unmarshal(body, &cw) == nil && (cw.Code != "" || cw.Message != "" || len(cw.Details) > 0) {
 			return decodeConnectErrorWire(&cw, resp.StatusCode)
 		}
 	}
-	return errors.Newf(connectHTTPStatusToCode(resp.StatusCode), "WebSocket handshake HTTP %d: %v", resp.StatusCode, err).
+	ae := errors.Newf(connectHTTPStatusToCode(resp.StatusCode), "WebSocket handshake HTTP %d: %v", resp.StatusCode, err).
 		WithDomain(errors.DomainProtocol)
+	if resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
+		ae = ae.WithRetryable(true)
+	}
+	return ae
 }

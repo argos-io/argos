@@ -70,74 +70,166 @@ func (r *Reloader) LoadCAFile(caFile string) error {
 }
 
 // ServerTLSConfig returns a TLS 1.3+ *tls.Config wired with zero-downtime certificate reloading.
+// GetConfigForClient clones the returned base config on every handshake so caller customizations
+// (such as NextProtos = ["h2"], MinVersion, or CipherSuites) are preserved across rotations.
 func (r *Reloader) ServerTLSConfig(clientAuth tls.ClientAuthType) *tls.Config {
-	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ClientAuth: clientAuth,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			cert := r.cert.Load()
-			if cert == nil {
-				return nil, errors.New(errors.CodeUnavailable, "no server TLS certificate configured")
-			}
-			return cert, nil
-		},
-		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-			return &tls.Config{
-				MinVersion: tls.VersionTLS13,
-				ClientAuth: clientAuth,
-				ClientCAs:  r.clientCAs.Load(),
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-					cert := r.cert.Load()
-					if cert == nil {
-						return nil, errors.New(errors.CodeUnavailable, "no server TLS certificate configured")
-					}
-					return cert, nil
-				},
-			}, nil
-		},
+	getCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		cert := r.cert.Load()
+		if cert == nil {
+			return nil, errors.New(errors.CodeUnavailable, "no server TLS certificate configured")
+		}
+		return cert, nil
 	}
+	var base *tls.Config
+	base = &tls.Config{
+		MinVersion:     tls.VersionTLS13,
+		ClientAuth:     clientAuth,
+		GetCertificate: getCert,
+	}
+	base.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		cloned := base.Clone()
+		cloned.ClientCAs = r.clientCAs.Load()
+		cloned.GetCertificate = getCert
+		cloned.GetConfigForClient = nil
+		return cloned, nil
+	}
+	return base
 }
 
 // ClientTLSConfig returns a TLS 1.3+ *tls.Config wired with hot-reloaded client certs and root CAs.
+// Server certificates are verified dynamically against the latest swapped CA pool on every handshake,
+// so live *tls.Config instances held by HTTP/gRPC transports pick up CA rotations without recreation.
 func (r *Reloader) ClientTLSConfig(serverName string) *tls.Config {
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ServerName: serverName,
-		RootCAs:    r.clientCAs.Load(),
+	var cfg *tls.Config
+	cfg = &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		ServerName:         serverName,
+		RootCAs:            r.clientCAs.Load(),
+		InsecureSkipVerify: true, // Verified strictly in VerifyConnection against dynamic r.clientCAs.Load()
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			if cert := r.cert.Load(); cert != nil {
 				return cert, nil
 			}
 			return &tls.Certificate{}, nil
 		},
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New(errors.CodeUnauthenticated, "mtls: server presented no peer certificates")
+			}
+			dnsName := cs.ServerName
+			if dnsName == "" {
+				dnsName = serverName
+			}
+			if dnsName == "" {
+				return errors.New(errors.CodeUnauthenticated, "mtls: missing TLS ServerName for certificate verification")
+			}
+			roots := r.clientCAs.Load()
+			if roots == nil {
+				roots = cfg.RootCAs
+			}
+			intermediates := x509.NewCertPool()
+			for _, ic := range cs.PeerCertificates[1:] {
+				intermediates.AddCert(ic)
+			}
+			opts := x509.VerifyOptions{
+				Roots:         roots,
+				DNSName:       dnsName,
+				Intermediates: intermediates,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			if cfg.Time != nil {
+				opts.CurrentTime = cfg.Time()
+			}
+			if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+				return err
+			}
+			return nil
+		},
 	}
 	return cfg
 }
 
-// IdentityFromPeerCert maps an X.509 peer certificate (preferring SPIFFE URI SAN) to security.Identity.
+// IdentityFromPeerCert maps an X.509 peer certificate to security.Identity,
+// prioritizing SPIFFE URI SAN -> URI SAN -> DNS SAN -> Email SAN -> Subject CommonName
+// -> IP SAN -> Subject DN / SerialNumber so SAN-only certificates with empty Subjects
+// always resolve a deterministic principal ID.
 func IdentityFromPeerCert(cert *x509.Certificate) *security.Identity {
 	if cert == nil {
 		return nil
 	}
-	var subject string
+	var (
+		spiffeURI string
+		firstURI  string
+	)
 	for _, u := range cert.URIs {
-		if strings.EqualFold(u.Scheme, "spiffe") {
-			subject = u.String()
-			break
+		if u == nil {
+			continue
+		}
+		s := strings.TrimSpace(u.String())
+		if s == "" {
+			continue
+		}
+		if firstURI == "" {
+			firstURI = s
+		}
+		if spiffeURI == "" && strings.EqualFold(u.Scheme, "spiffe") {
+			spiffeURI = s
+		}
+	}
+
+	subject := spiffeURI
+	if subject == "" {
+		subject = firstURI
+	}
+	if subject == "" {
+		for _, dns := range cert.DNSNames {
+			if d := strings.TrimSpace(dns); d != "" {
+				subject = d
+				break
+			}
 		}
 	}
 	if subject == "" {
-		subject = cert.Subject.CommonName
+		for _, em := range cert.EmailAddresses {
+			if e := strings.TrimSpace(em); e != "" {
+				subject = e
+				break
+			}
+		}
 	}
-	if subject == "" && len(cert.DNSNames) > 0 {
-		subject = cert.DNSNames[0]
+	if subject == "" {
+		subject = strings.TrimSpace(cert.Subject.CommonName)
 	}
+	if subject == "" {
+		for _, ip := range cert.IPAddresses {
+			if len(ip) > 0 {
+				subject = ip.String()
+				break
+			}
+		}
+	}
+	if subject == "" {
+		subject = strings.TrimSpace(cert.Subject.String())
+	}
+	if subject == "" && cert.SerialNumber != nil {
+		subject = "serial:" + cert.SerialNumber.String()
+	}
+
 	claims := map[string]any{}
 	if cert.SerialNumber != nil {
 		claims["serial"] = cert.SerialNumber.String()
 	}
-	if len(cert.URIs) > 0 {
-		claims["uri"] = cert.URIs[0].String()
+	if spiffeURI != "" {
+		claims["uri"] = spiffeURI
+		claims["spiffe_id"] = spiffeURI
+	} else if firstURI != "" {
+		claims["uri"] = firstURI
+	}
+	if len(cert.DNSNames) > 0 && strings.TrimSpace(cert.DNSNames[0]) != "" {
+		claims["dns"] = strings.TrimSpace(cert.DNSNames[0])
+	}
+	if len(cert.EmailAddresses) > 0 && strings.TrimSpace(cert.EmailAddresses[0]) != "" {
+		claims["email"] = strings.TrimSpace(cert.EmailAddresses[0])
 	}
 	return &security.Identity{
 		Subject: subject,

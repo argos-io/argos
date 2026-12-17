@@ -209,3 +209,89 @@ func TestNATSServerDropsDisallowedReplyToAndAllowsInbox(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestNATSMaxSendReplyMaxRecvHeadAndStandaloneClose(t *testing.T) {
+	t.Parallel()
+
+	url, stopServer := startEmbeddedNATSServer(t)
+	defer stopServer()
+
+	// 1. Standalone ServerTransport.Close closes owned *nats.Conn (Ready fails afterwards).
+	standalone, err := natstransport.NewServerTransport(
+		natstransport.WithURL(url),
+		natstransport.WithSubject("standalone.subj"),
+	)
+	if err != nil {
+		t.Fatalf("NewServerTransport standalone: %v", err)
+	}
+	if err := standalone.Ready(t.Context()); err != nil {
+		t.Fatalf("Ready before Close: %v", err)
+	}
+	if err := standalone.Close(context.Background()); err != nil {
+		t.Fatalf("standalone.Close: %v", err)
+	}
+	if err := standalone.Ready(t.Context()); err == nil {
+		t.Fatal("expected Ready to fail after standalone ServerTransport.Close closed owned connection")
+	}
+
+	// 2. WithMaxSendMsgSize enforced on client/server & OpenPacketStream enforces MaxRecvMsgSize on replies,
+	// and WriteHead never clobbers inbound Head.Scheme / Head.Path.
+	ct, err := natstransport.NewClientTransport(
+		natstransport.WithURL(url),
+		natstransport.WithMaxRecvMsgSize(16),
+		natstransport.WithMaxSendMsgSize(24),
+	)
+	if err != nil {
+		t.Fatalf("NewClientTransport: %v", err)
+	}
+	defer ct.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	replySubj := nats.NewInbox()
+	ps, err := ct.OpenPacketStream(ctx, transport.Target{Address: "req.subj"}, transport.StreamHead{
+		Path:  "req.subj",
+		Attrs: map[string]string{"mq.reply_to": replySubj},
+	})
+	if err != nil {
+		t.Fatalf("OpenPacketStream: %v", err)
+	}
+	defer ps.Close()
+
+	// WriteHead must not clobber Scheme/Path.
+	_ = ps.WriteHead(ctx, transport.StreamHead{
+		Attrs: map[string]string{"custom": "1"},
+	})
+	if h := ps.Head(); h.Scheme != "nats" || h.Path != "req.subj" {
+		t.Fatalf("WriteHead clobbered inbound Head: %+v", h)
+	}
+
+	// Oversized WritePacket (> 24 bytes) fails with CodeResourceExhausted.
+	err = ps.WritePacket(ctx, &transport.Packet{Payload: []byte(strings.Repeat("x", 32))})
+	if errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected CodeResourceExhausted on >24B WritePacket, got %v", err)
+	}
+
+	// Oversized reply (> 16 bytes) on OpenPacketStream reply subscription is dropped; valid reply arrives.
+	rawNC, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawNC.Close()
+	if err := rawNC.Publish(replySubj, []byte(strings.Repeat("y", 64))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawNC.Publish(replySubj, []byte("small-ok")); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawNC.Flush()
+
+	got, err := ps.ReadPacket(ctx)
+	if err != nil {
+		t.Fatalf("ReadPacket reply: %v", err)
+	}
+	if string(got.Payload) != "small-ok" {
+		t.Fatalf("expected oversized reply dropped and 'small-ok' delivered, got %q", got.Payload)
+	}
+}

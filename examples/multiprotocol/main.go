@@ -1,7 +1,8 @@
 // Command multiprotocol demonstrates exposing ONE Argos business service over
 // Native Connect RPC, Native gRPC / gRPC-Web, HTTP/REST + SSE, and MCP Streamable HTTP
-// on a single HTTP port, managed by *app.App with zero-config/YAML/env/flag overrides
-// and an isolated Admin introspection server.
+// on a single HTTP port, managed by *app.App with zero-config defaults, optional YAML
+// (--config), and CLI flag (--set / flags) overrides alongside an isolated Admin
+// introspection server.
 package main
 
 import (
@@ -67,7 +68,7 @@ func (r *CreateOrderRequest) Validate() error {
 	return nil
 }
 
-// CreateOrderResponse is shared across Connect, gRPC, HTTP/REST, and MCP callers.
+// CreateOrderResponse is shared across Connect, gRPC / gRPC-Web, HTTP/REST, and MCP callers.
 type CreateOrderResponse struct {
 	OrderID  string `json:"order_id"`
 	OrgID    string `json:"org_id"`
@@ -113,7 +114,7 @@ func startExample(ctx context.Context, args []string, logOut io.Writer) (*runnin
 			Path:        "server.listen",
 			Type:        "string",
 			Default:     "127.0.0.1:8080",
-			Description: "Single business HTTP listener for Connect, gRPC, REST+SSE, and MCP",
+			Description: "Single business HTTP listener for Connect, gRPC / gRPC-Web, REST+SSE, and MCP",
 			Mutability:  config.MutabilityStatic,
 		},
 		config.FieldMeta{
@@ -178,7 +179,7 @@ func startExample(ctx context.Context, args []string, logOut io.Writer) (*runnin
 	createOp := &contract.Operation{
 		Service:     "acme.order.v1.OrderService",
 		Name:        "CreateOrder",
-		Description: "Create an order via Connect, native gRPC, HTTP/REST, or MCP",
+		Description: "Create an order via Connect, native gRPC / gRPC-Web, HTTP/REST, or MCP",
 		Pattern:     contract.PatternUnary,
 		SideEffect:  contract.SideEffectMutating,
 		Idempotent:  true,

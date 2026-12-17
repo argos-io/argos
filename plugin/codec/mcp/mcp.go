@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -24,6 +25,7 @@ import (
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/peer"
+	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/protocol"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
@@ -70,7 +72,7 @@ const notificationCorrelationID = "mcp:notification"
 // survives even when the response envelope is rebuilt by core.
 const detailRPCCode = "argos.mcp/jsonrpc-code"
 
-// detailHTTPStatus tags transport-level MCP errors (400/403/404/503) so the
+// detailHTTPStatus tags transport-level MCP errors (400/403/404/405/503) so the
 // HTTP status survives core's error sanitization.
 const detailHTTPStatus = "argos.mcp/http-status"
 
@@ -128,6 +130,15 @@ func WithToolLookup(contracts *contract.Registry) Option {
 	return func(p *Protocol) { p.contracts = contracts }
 }
 
+// WithRegistry sets a custom codec.Registry (using reg.DefaultSerializer when available for typed tool payloads).
+func WithRegistry(reg *codec.Registry) Option {
+	return func(p *Protocol) {
+		if reg != nil {
+			p.reg = reg
+		}
+	}
+}
+
 // WithSessionIdleTTL configures how long an idle Streamable HTTP MCP session remains valid
 // (default DefaultSessionIdleTTL = 30m).
 func WithSessionIdleTTL(d time.Duration) Option {
@@ -171,10 +182,33 @@ func WithRequireSession(require bool) Option {
 	return func(p *Protocol) { p.requireSession = require }
 }
 
+const (
+	defaultSessionNotifyBuffer = 64
+	streamNotificationsMethod  = "notifications/stream"
+	kindSSEOpen                = "sse_open"
+)
+
+type sessionSubscriber struct {
+	ch chan json.RawMessage
+}
+
 type sessionEntry struct {
 	id         string
 	lastAccess time.Time
 	lruElem    *list.Element
+	closed     chan struct{}
+	isShut     bool
+	subs       map[*sessionSubscriber]struct{}
+	backlog    []json.RawMessage
+}
+
+func (e *sessionEntry) closeLocked() {
+	if !e.isShut {
+		e.isShut = true
+		close(e.closed)
+		clear(e.subs)
+		e.backlog = nil
+	}
 }
 
 type sessionStore struct {
@@ -201,6 +235,7 @@ func (s *sessionStore) purgeExpiredLocked(now time.Time) {
 		if now.Sub(e.lastAccess) < s.idleTTL {
 			break
 		}
+		e.closeLocked()
 		s.lru.Remove(el)
 		delete(s.items, e.id)
 		el = prev
@@ -223,7 +258,12 @@ func (s *sessionStore) create(now time.Time) (string, error) {
 			WithRemediation("Terminate unused sessions via DELETE /mcp or wait for idle sessions to expire.").
 			WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(http.StatusServiceUnavailable))})
 	}
-	e := &sessionEntry{id: sid, lastAccess: now}
+	e := &sessionEntry{
+		id:         sid,
+		lastAccess: now,
+		closed:     make(chan struct{}),
+		subs:       make(map[*sessionSubscriber]struct{}),
+	}
 	e.lruElem = s.lru.PushFront(e)
 	s.items[sid] = e
 	return sid, nil
@@ -237,6 +277,7 @@ func (s *sessionStore) validateAndTouch(sid string, now time.Time) bool {
 		return false
 	}
 	if now.Sub(e.lastAccess) >= s.idleTTL {
+		e.closeLocked()
 		s.lru.Remove(e.lruElem)
 		delete(s.items, sid)
 		return false
@@ -253,9 +294,139 @@ func (s *sessionStore) delete(sid string, now time.Time) bool {
 	if !ok {
 		return false
 	}
+	alive := now.Sub(e.lastAccess) < s.idleTTL
+	e.closeLocked()
 	s.lru.Remove(e.lruElem)
 	delete(s.items, sid)
-	return now.Sub(e.lastAccess) < s.idleTTL
+	return alive
+}
+
+func (s *sessionStore) subscribe(sid string, now time.Time) (*sessionSubscriber, <-chan struct{}, func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.items[sid]
+	if !ok || e.isShut {
+		return nil, nil, nil, false
+	}
+	if now.Sub(e.lastAccess) >= s.idleTTL {
+		e.closeLocked()
+		s.lru.Remove(e.lruElem)
+		delete(s.items, sid)
+		return nil, nil, nil, false
+	}
+	e.lastAccess = now
+	s.lru.MoveToFront(e.lruElem)
+
+	sub := &sessionSubscriber{
+		ch: make(chan json.RawMessage, defaultSessionNotifyBuffer),
+	}
+	for _, msg := range e.backlog {
+		sub.ch <- msg
+	}
+	e.backlog = nil
+	e.subs[sub] = struct{}{}
+
+	unsub := func() {
+		s.mu.Lock()
+		if cur, exists := s.items[sid]; exists {
+			delete(cur.subs, sub)
+		}
+		s.mu.Unlock()
+	}
+	return sub, e.closed, unsub, true
+}
+
+func (s *sessionStore) remainingTTL(sid string, now time.Time) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.items[sid]
+	if !ok || e.isShut {
+		return 0, false
+	}
+	rem := s.idleTTL - now.Sub(e.lastAccess)
+	if rem <= 0 {
+		e.closeLocked()
+		s.lru.Remove(e.lruElem)
+		delete(s.items, sid)
+		return 0, false
+	}
+	return rem, true
+}
+
+func (s *sessionStore) pushSession(sid string, raw json.RawMessage, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.items[sid]
+	if !ok || e.isShut {
+		return errors.New(errors.CodeNotFound, "MCP session not found or expired").
+			WithDomain(errors.DomainProtocol).
+			WithRemediation("Initialize a new MCP session before pushing notifications.")
+	}
+	if now.Sub(e.lastAccess) >= s.idleTTL {
+		e.closeLocked()
+		s.lru.Remove(e.lruElem)
+		delete(s.items, sid)
+		return errors.New(errors.CodeNotFound, "MCP session not found or expired").
+			WithDomain(errors.DomainProtocol).
+			WithRemediation("Initialize a new MCP session before pushing notifications.")
+	}
+	e.lastAccess = now
+	s.lru.MoveToFront(e.lruElem)
+
+	if len(e.subs) == 0 {
+		if len(e.backlog) >= defaultSessionNotifyBuffer {
+			return errors.New(errors.CodeResourceExhausted, "MCP session SSE notification buffer is full").
+				WithDomain(errors.DomainProtocol).
+				WithRetryable(true)
+		}
+		e.backlog = append(e.backlog, raw)
+		return nil
+	}
+	var full bool
+	for sub := range e.subs {
+		select {
+		case sub.ch <- raw:
+		default:
+			full = true
+		}
+	}
+	if full {
+		return errors.New(errors.CodeResourceExhausted, "MCP session SSE notification buffer is full").
+			WithDomain(errors.DomainProtocol).
+			WithRetryable(true)
+	}
+	return nil
+}
+
+func (s *sessionStore) broadcast(raw json.RawMessage, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.purgeExpiredLocked(now)
+	var full bool
+	for _, e := range s.items {
+		if e.isShut {
+			continue
+		}
+		if len(e.subs) == 0 {
+			if len(e.backlog) < defaultSessionNotifyBuffer {
+				e.backlog = append(e.backlog, raw)
+			}
+			continue
+		}
+		for sub := range e.subs {
+			select {
+			case sub.ch <- raw:
+			default:
+				full = true
+			}
+		}
+	}
+	if full {
+		return errors.New(errors.CodeResourceExhausted, "MCP session SSE notification buffer is full").
+			WithDomain(errors.DomainProtocol).
+			WithRetryable(true)
+	}
+	return nil
 }
 
 // Protocol implements protocol.Protocol for MCP over Stdio or Streamable HTTP.
@@ -324,11 +495,21 @@ func (p *Protocol) Match(head transport.StreamHead) bool {
 	return len(head.PeekedBytes) > 0 && head.PeekedBytes[0] == '{'
 }
 
+var _ protocol.HeadFramerProvider = (*Protocol)(nil)
+
 func (p *Protocol) NewFramer() transport.Framer {
 	if p.mode == ModeStreamableHTTP {
 		return &httpMCPFramer{wb: wholebody.New()}
 	}
 	return ndjson.Framer{}
+}
+
+// NewFramerForHead selects SSE framing for Streamable HTTP GET /mcp notification streams.
+func (p *Protocol) NewFramerForHead(head transport.StreamHead) transport.Framer {
+	if p.mode == ModeStreamableHTTP && strings.EqualFold(head.Method, http.MethodGet) {
+		return &mcpSSEFramer{wb: wholebody.New()}
+	}
+	return p.NewFramer()
 }
 
 func (p *Protocol) Codec() codec.EnvelopeCodec              { return &mcpCodec{proto: p} }
@@ -342,8 +523,122 @@ func (p *Protocol) Handshaker() protocol.Handshaker {
 	return nil
 }
 
-// BindServer attaches MCP system handlers (initialize, notifications/initialized, tools/list, ping, session/delete)
-// and shares srv.Contracts() so tools/list dynamically projects all Unary tools.
+func (p *Protocol) encodeNotification(method string, params any) (json.RawMessage, error) {
+	method = strings.TrimSpace(method)
+	if method == "" {
+		return nil, errors.New(errors.CodeInvalidArgument, "MCP notification method must not be empty").
+			WithDomain(errors.DomainProtocol)
+	}
+	ser := codec.Serializer(jsoncodec.Serializer{})
+	if p != nil && p.reg != nil && p.reg.DefaultSerializer != nil {
+		ser = p.reg.DefaultSerializer
+	}
+	var paramBytes json.RawMessage
+	if params != nil {
+		if raw, ok := params.(json.RawMessage); ok {
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if !json.Valid(raw) {
+					return nil, errors.New(errors.CodeInvalidArgument, "invalid raw JSON notification params").
+						WithDomain(errors.DomainProtocol)
+				}
+				paramBytes = bytes.Clone(raw)
+			}
+		} else {
+			b, err := ser.Marshal(params)
+			if err != nil {
+				return nil, err
+			}
+			if json.Valid(b) {
+				paramBytes = b
+			} else {
+				jb, err := json.Marshal(b)
+				if err != nil {
+					return nil, marshalErr(err)
+				}
+				paramBytes = jb
+			}
+		}
+	}
+	b, err := json.Marshal(jsonRPCMessage{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  paramBytes,
+	})
+	if err != nil {
+		return nil, marshalErr(err)
+	}
+	return json.RawMessage(b), nil
+}
+
+// NotifySession pushes a JSON-RPC 2.0 server notification to all active GET /mcp
+// SSE listeners bound to sessionID (or buffers up to queue capacity if no SSE
+// listener has attached yet), refreshing the session's idle TTL.
+func (p *Protocol) NotifySession(ctx context.Context, sessionID string, method string, params any) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.From(err)
+		}
+	}
+	if p == nil || p.sessions == nil {
+		return errors.New(errors.CodeFailedPrecondition, "MCP protocol sessions not initialized").
+			WithDomain(errors.DomainProtocol)
+	}
+	raw, err := p.encodeNotification(method, params)
+	if err != nil {
+		return err
+	}
+	return p.sessions.pushSession(strings.TrimSpace(sessionID), raw, time.Now())
+}
+
+// BroadcastNotification pushes a JSON-RPC 2.0 server notification to all active
+// non-expired Streamable HTTP sessions.
+func (p *Protocol) BroadcastNotification(ctx context.Context, method string, params any) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.From(err)
+		}
+	}
+	if p == nil || p.sessions == nil {
+		return errors.New(errors.CodeFailedPrecondition, "MCP protocol sessions not initialized").
+			WithDomain(errors.DomainProtocol)
+	}
+	raw, err := p.encodeNotification(method, params)
+	if err != nil {
+		return err
+	}
+	return p.sessions.broadcast(raw, time.Now())
+}
+
+func unwrapInnerStream(s pipeline.Stream) pipeline.Stream {
+	for s != nil {
+		u, ok := s.(interface{ Unwrap() pipeline.Stream })
+		if !ok {
+			return s
+		}
+		next := u.Unwrap()
+		if next == nil {
+			return s
+		}
+		s = next
+	}
+	return s
+}
+
+func notificationsStreamSpec() *contract.OperationSpec {
+	falseVal := false
+	return &contract.OperationSpec{
+		Operation: &contract.Operation{
+			Service: InternalService,
+			Name:    streamNotificationsMethod,
+			Pattern: contract.PatternServerStream,
+			Tool:    contract.ToolAnnotations{Exposed: &falseVal, Hidden: true},
+		},
+	}
+}
+
+// BindServer attaches MCP system handlers (initialize, notifications/initialized,
+// tools/list, ping, session/delete, notifications/stream) and shares srv.Contracts()
+// so tools/list dynamically projects all Unary tools.
 func (p *Protocol) BindServer(srv *server.Server) {
 	if srv == nil {
 		return
@@ -407,6 +702,105 @@ func (p *Protocol) BindServer(srv *server.Server) {
 		}, nil
 	})
 
+	_ = srv.RegisterStream(notificationsStreamSpec(), func(hCtx context.Context, sw pipeline.Stream) error {
+		sid := strings.TrimSpace(sw.Meta().Get(HeaderMCPSessionID))
+		if sid == "" {
+			if reqHead, ok := transport.StreamHeadFromContext(hCtx); ok {
+				sid = strings.TrimSpace(reqHead.Headers.Get(HeaderMCPSessionID))
+			}
+		}
+		if sid == "" {
+			return errors.New(errors.CodeInvalidArgument, "GET /mcp requires Mcp-Session-Id header").
+				WithDomain(errors.DomainProtocol).
+				WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(http.StatusBadRequest))})
+		}
+
+		sub, closedCh, unsub, ok := p.sessions.subscribe(sid, time.Now())
+		if !ok {
+			return errors.New(errors.CodeNotFound, "MCP session not found or expired").
+				WithDomain(errors.DomainProtocol).
+				WithRemediation("Initialize a new MCP session before retrying.").
+				WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(http.StatusNotFound))})
+		}
+		defer unsub()
+
+		// Immediately commit and flush HTTP 200 OK SSE headers on the underlying
+		// stream (bypassing OnSend business hooks) so HTTP clients complete handshake
+		// before the first notification arrives.
+		openMeta := message.EnsureMetadata(nil)
+		openMeta.Set(HeaderMCPKind, kindSSEOpen)
+		openMeta.Set(HeaderMCPSessionID, sid)
+		if err := unwrapInnerStream(sw).Send(&message.Envelope{
+			Service: InternalService,
+			Method:  streamNotificationsMethod,
+			Pattern: message.PatternServerStream,
+			Meta:    openMeta,
+		}); err != nil {
+			return err
+		}
+
+		sendNotif := func(raw json.RawMessage) error {
+			m := message.EnsureMetadata(nil)
+			m.Set(HeaderMCPSessionID, sid)
+			m.Set("sse.event", "message")
+			return sw.Send(&message.Envelope{
+				Service: InternalService,
+				Method:  streamNotificationsMethod,
+				Pattern: message.PatternServerStream,
+				Meta:    m,
+				Body:    raw,
+				Raw:     raw,
+			})
+		}
+
+		var (
+			idleTimer *time.Timer
+			idleCh    <-chan time.Time
+		)
+		if p.sessionIdleTTL > 0 {
+			idleTimer = time.NewTimer(p.sessionIdleTTL)
+			defer idleTimer.Stop()
+			idleCh = idleTimer.C
+		}
+
+		for {
+			select {
+			case raw := <-sub.ch:
+				if err := sendNotif(raw); err != nil {
+					return err
+				}
+				continue
+			default:
+			}
+
+			select {
+			case <-hCtx.Done():
+				return nil
+			case <-closedCh:
+				for {
+					select {
+					case raw := <-sub.ch:
+						if err := sendNotif(raw); err != nil {
+							return err
+						}
+					default:
+						return nil
+					}
+				}
+			case raw := <-sub.ch:
+				if err := sendNotif(raw); err != nil {
+					return err
+				}
+			case <-idleCh:
+				rem, alive := p.sessions.remainingTTL(sid, time.Now())
+				if !alive {
+					return nil
+				}
+				idleTimer.Reset(rem)
+			}
+		}
+	})
+
 	_ = srv.RegisterUnary(&contract.OperationSpec{
 		Operation: &contract.Operation{Service: InternalService, Name: "notifications/initialized", Pattern: contract.PatternUnary, Tool: contract.ToolAnnotations{Hidden: true}},
 	}, func(_ context.Context, req *message.Envelope) (*message.Envelope, error) {
@@ -453,10 +847,10 @@ func (p *Protocol) BindServer(srv *server.Server) {
 
 // ProjectTools exports all operations passing contract.Operation.IsToolExposed().
 func (p *Protocol) ProjectTools() []ToolDefinition {
+	out := make([]ToolDefinition, 0)
 	if p.contracts == nil {
-		return nil
+		return out
 	}
-	var out []ToolDefinition
 	for _, spec := range p.contracts.Operations() {
 		op := spec.Operation
 		if op == nil || !op.IsToolExposed() {
@@ -502,20 +896,52 @@ func PeerClassifier(pkt *transport.Packet) (string, bool) {
 	return rawIDString(msg.ID), false
 }
 
+const maxHandshakePings = 32
+
 type stdioHandshaker struct {
 	proto *Protocol
 }
 
-func (h *stdioHandshaker) ServerHandshake(ctx context.Context, ps transport.PacketStream) (message.SessionView, error) {
-	pkt, err := ps.ReadPacket(ctx)
+func replyHandshakePing(ctx context.Context, ps transport.PacketStream, id json.RawMessage) error {
+	if len(bytes.TrimSpace(id)) == 0 {
+		return nil
+	}
+	pongBytes, err := json.Marshal(jsonRPCMessage{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  json.RawMessage(`{}`),
+	})
 	if err != nil {
-		return nil, err
+		return marshalErr(err)
 	}
+	return ps.WritePacket(ctx, &transport.Packet{Payload: pongBytes})
+}
+
+func (h *stdioHandshaker) ServerHandshake(ctx context.Context, ps transport.PacketStream) (message.SessionView, error) {
 	var req jsonRPCMessage
-	if err := json.Unmarshal(pkt.Payload, &req); err != nil || req.Method != "initialize" {
-		return nil, errors.New(errors.CodeInvalidArgument, "expected MCP initialize request").
-			WithDomain(errors.DomainProtocol)
+	for pings := 0; ; pings++ {
+		pkt, err := ps.ReadPacket(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req = jsonRPCMessage{}
+		if err := json.Unmarshal(pkt.Payload, &req); err != nil {
+			return nil, errors.New(errors.CodeInvalidArgument, "expected MCP initialize request").
+				WithDomain(errors.DomainProtocol)
+		}
+		if req.Method == "ping" && pings < maxHandshakePings {
+			if err := replyHandshakePing(ctx, ps, req.ID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if req.Method != "initialize" {
+			return nil, errors.New(errors.CodeInvalidArgument, "expected MCP initialize request").
+				WithDomain(errors.DomainProtocol)
+		}
+		break
 	}
+
 	sid, err := newSessionID()
 	if err != nil {
 		return nil, err
@@ -546,16 +972,28 @@ func (h *stdioHandshaker) ServerHandshake(ctx context.Context, ps transport.Pack
 		return nil, err
 	}
 
-	// Read notifications/initialized (tolerant if client starts sending requests immediately).
-	notifPkt, err := ps.ReadPacket(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var notif jsonRPCMessage
-	_ = json.Unmarshal(notifPkt.Payload, &notif)
-	if notif.Method != "notifications/initialized" {
-		return nil, errors.Newf(errors.CodeInvalidArgument, "expected notifications/initialized, got %q", notif.Method).
-			WithDomain(errors.DomainProtocol)
+	// Read notifications/initialized while answering any pre-initialized ping requests.
+	for pings := 0; ; pings++ {
+		notifPkt, err := ps.ReadPacket(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var notif jsonRPCMessage
+		if err := json.Unmarshal(notifPkt.Payload, &notif); err != nil {
+			return nil, errors.New(errors.CodeInvalidArgument, "expected notifications/initialized").
+				WithDomain(errors.DomainProtocol)
+		}
+		if notif.Method == "ping" && pings < maxHandshakePings {
+			if err := replyHandshakePing(ctx, ps, notif.ID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if notif.Method != "notifications/initialized" {
+			return nil, errors.Newf(errors.CodeInvalidArgument, "expected notifications/initialized, got %q", notif.Method).
+				WithDomain(errors.DomainProtocol)
+		}
+		break
 	}
 
 	return &protocol.SimpleSession{
@@ -566,6 +1004,14 @@ func (h *stdioHandshaker) ServerHandshake(ctx context.Context, ps transport.Pack
 }
 
 func (h *stdioHandshaker) ClientHandshake(ctx context.Context, ps transport.PacketStream) (message.SessionView, error) {
+	initID := "init-1"
+	if h.proto != nil {
+		initID = "init-" + strconv.FormatUint(h.proto.nextReqID.Add(1), 10)
+	}
+	initIDRaw, err := json.Marshal(initID)
+	if err != nil {
+		return nil, marshalErr(err)
+	}
 	initParams, err := json.Marshal(map[string]any{
 		"protocolVersion": MCPProtocolVersion,
 		"capabilities":    map[string]any{"sampling": map[string]any{}},
@@ -576,7 +1022,7 @@ func (h *stdioHandshaker) ClientHandshake(ctx context.Context, ps transport.Pack
 	}
 	initBytes, err := json.Marshal(jsonRPCMessage{
 		JSONRPC: "2.0",
-		ID:      json.RawMessage(`"init-1"`),
+		ID:      initIDRaw,
 		Method:  "initialize",
 		Params:  initParams,
 	})
@@ -587,13 +1033,26 @@ func (h *stdioHandshaker) ClientHandshake(ctx context.Context, ps transport.Pack
 		return nil, err
 	}
 
-	respPkt, err := ps.ReadPacket(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var resp jsonRPCMessage
-	if err := json.Unmarshal(respPkt.Payload, &resp); err != nil || resp.Error != nil {
-		return nil, errors.New(errors.CodeUnavailable, "MCP initialize handshake failed").WithDomain(errors.DomainProtocol)
+	for pings := 0; ; pings++ {
+		respPkt, err := ps.ReadPacket(ctx)
+		if err != nil {
+			return nil, err
+		}
+		resp = jsonRPCMessage{}
+		if err := json.Unmarshal(respPkt.Payload, &resp); err != nil {
+			return nil, errors.New(errors.CodeUnavailable, "MCP initialize handshake failed").WithDomain(errors.DomainProtocol)
+		}
+		if resp.Method == "ping" && pings < maxHandshakePings {
+			if err := replyHandshakePing(ctx, ps, resp.ID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.Error != nil || normalizeID(resp.ID) != initID {
+			return nil, errors.New(errors.CodeUnavailable, "MCP initialize handshake failed").WithDomain(errors.DomainProtocol)
+		}
+		break
 	}
 
 	notifBytes, err := json.Marshal(jsonRPCMessage{
@@ -620,7 +1079,109 @@ type mcpCodec struct {
 	proto *Protocol
 }
 
+var (
+	_ codec.EnvelopeCodec      = (*mcpCodec)(nil)
+	_ codec.StreamHeadResolver = (*mcpCodec)(nil)
+	_ codec.StreamFinalizer    = (*mcpCodec)(nil)
+	_ codec.StreamHeadPreparer = (*mcpCodec)(nil)
+)
+
 func (c *mcpCodec) Name() string { return "mcp" }
+
+func (c *mcpCodec) payloadSerializer(reg *codec.Registry) codec.Serializer {
+	if reg != nil && reg.DefaultSerializer != nil {
+		return reg.DefaultSerializer
+	}
+	if c != nil && c.proto != nil && c.proto.reg != nil && c.proto.reg.DefaultSerializer != nil {
+		return c.proto.reg.DefaultSerializer
+	}
+	return jsoncodec.Serializer{}
+}
+
+func (c *mcpCodec) PrepareStreamHead(_ context.Context, env *message.Envelope, _ *contract.OperationSpec, _ *codec.Registry, head *transport.StreamHead) error {
+	if c == nil || c.proto == nil || c.proto.mode != ModeStreamableHTTP || head == nil {
+		return nil
+	}
+	if env != nil && env.Service == InternalService && env.Method == streamNotificationsMethod {
+		head.Method = http.MethodGet
+		head.Path = "/mcp"
+		head.Headers = message.EnsureMetadata(head.Headers)
+		for k := range head.Headers {
+			if isInternalMeta(k) {
+				head.Headers.Del(k)
+			}
+		}
+		if head.Headers.Get("accept") == "" {
+			head.Headers.Set("accept", "text/event-stream")
+		}
+	}
+	return nil
+}
+
+func (c *mcpCodec) validateGETStreamHead(head transport.StreamHead, meta message.Metadata, lookup contract.OperationLookup) (*message.Envelope, *contract.OperationSpec, error) {
+	httpErr := func(status int, err *errors.Error) (*message.Envelope, *contract.OperationSpec, error) {
+		meta.Set(HeaderMCPKind, kindRPCError)
+		return &message.Envelope{
+				Service: InternalService,
+				Method:  streamNotificationsMethod,
+				Pattern: message.PatternUnary,
+				Meta:    meta,
+			}, nil, err.WithDomain(errors.DomainProtocol).
+				WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(status))})
+	}
+
+	if err := c.proto.validateOrigin(head, meta); err != nil {
+		return httpErr(http.StatusForbidden, err)
+	}
+	if !acceptsEventStream(meta.Values("accept")) {
+		return httpErr(http.StatusNotAcceptable,
+			errors.New(errors.CodeInvalidArgument, "GET /mcp requires Accept: text/event-stream").
+				WithRemediation("Include text/event-stream or */* in the Accept header."))
+	}
+	sid := strings.TrimSpace(meta.Get(HeaderMCPSessionID))
+	if sid == "" {
+		return httpErr(http.StatusBadRequest,
+			errors.New(errors.CodeInvalidArgument, "GET /mcp requires Mcp-Session-Id header").
+				WithRemediation("Call initialize first and pass the returned Mcp-Session-Id header."))
+	}
+	if !c.proto.sessions.validateAndTouch(sid, time.Now()) {
+		return httpErr(http.StatusNotFound,
+			errors.New(errors.CodeNotFound, "MCP session not found or expired").
+				WithRemediation("Initialize a new MCP session before retrying."))
+	}
+
+	var spec *contract.OperationSpec
+	if lookup != nil {
+		spec, _ = lookup.LookupOperation(InternalService, streamNotificationsMethod)
+	}
+	if spec == nil {
+		spec = notificationsStreamSpec()
+	}
+	meta.Set(HeaderMCPSessionID, sid)
+	meta.Set(HeaderMCPKind, "system")
+	return &message.Envelope{
+		Service: InternalService,
+		Method:  streamNotificationsMethod,
+		Pattern: message.PatternServerStream,
+		Meta:    meta,
+	}, spec, nil
+}
+
+func (c *mcpCodec) ResolveStreamHead(_ context.Context, ps transport.PacketStream, lookup contract.OperationLookup, _ *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+	if c == nil || c.proto == nil || c.proto.mode != ModeStreamableHTTP || ps == nil {
+		return nil, nil, nil
+	}
+	head := ps.Head()
+	if !strings.EqualFold(head.Method, http.MethodGet) {
+		return nil, nil, nil
+	}
+	meta := message.EnsureMetadata(head.Headers.Clone())
+	meta.Del(HeaderJSONRPCID)
+	meta.Del(HeaderMCPKind)
+	meta.Del(HeaderMCPRPCCode)
+	meta.Del(peer.HeaderCorrelationID)
+	return c.validateGETStreamHead(head, meta, lookup)
+}
 
 func (c *mcpCodec) DecodeRequest(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
 	env, spec, err := c.decodeRequest(ctx, ps, pkt, lookup, reg)
@@ -635,6 +1196,7 @@ func (c *mcpCodec) DecodeRequest(ctx context.Context, ps transport.PacketStream,
 }
 
 func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+	ser := c.payloadSerializer(reg)
 	meta := make(message.Metadata)
 	if pkt != nil {
 		meta = message.EnsureMetadata(pkt.Headers.Clone())
@@ -646,6 +1208,13 @@ func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, p
 			if _, exists := meta[k]; !exists {
 				meta[k] = append([]string(nil), vals...)
 			}
+		}
+	} else if pkt != nil {
+		head = transport.StreamHead{
+			Method:  pkt.Attrs["http.method"],
+			Path:    pkt.Attrs["http.path"],
+			Headers: pkt.Headers,
+			Attrs:   pkt.Attrs,
 		}
 	}
 	// JSON-RPC correlation is derived exclusively from the message body; never
@@ -680,12 +1249,27 @@ func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, p
 				WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(status))})
 	}
 
-	// Streamable HTTP origin & DELETE session-termination handling.
+	// Streamable HTTP origin, method validation, GET SSE & DELETE session-termination handling.
 	if c.proto.mode == ModeStreamableHTTP {
 		if err := c.proto.validateOrigin(head, meta); err != nil {
 			return httpErr(http.StatusForbidden, "", err)
 		}
-		if strings.EqualFold(head.Method, http.MethodDelete) {
+		httpMethod := head.Method
+		if httpMethod == "" && pkt != nil {
+			httpMethod = pkt.Attrs["http.method"]
+		}
+		if httpMethod != "" &&
+			!strings.EqualFold(httpMethod, http.MethodGet) &&
+			!strings.EqualFold(httpMethod, http.MethodPost) &&
+			!strings.EqualFold(httpMethod, http.MethodDelete) {
+			return httpErr(http.StatusMethodNotAllowed, "",
+				errors.Newf(errors.CodeUnimplemented, "MCP Streamable HTTP method %q is not allowed", httpMethod).
+					WithRemediation("Use GET /mcp for SSE notifications, POST /mcp for JSON-RPC messages, or DELETE /mcp to terminate a session."))
+		}
+		if strings.EqualFold(httpMethod, http.MethodGet) {
+			return c.validateGETStreamHead(head, meta, lookup)
+		}
+		if strings.EqualFold(httpMethod, http.MethodDelete) {
 			var spec *contract.OperationSpec
 			if lookup != nil {
 				spec, _ = lookup.LookupOperation(InternalService, "session/delete")
@@ -793,14 +1377,14 @@ func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, p
 		if spec.NewRequest != nil {
 			target := spec.NewRequest()
 			if len(callParams.Arguments) > 0 {
-				if err := json.Unmarshal(callParams.Arguments, target); err != nil {
+				if err := ser.Unmarshal(callParams.Arguments, target); err != nil {
 					return rpcErr(rpcInvalidParams, msg.Method, spec, errors.Wrap(errors.CodeInvalidArgument, "invalid tool arguments", err))
 				}
 			}
 			body = target
 		} else if len(callParams.Arguments) > 0 {
 			var m map[string]any
-			if err := json.Unmarshal(callParams.Arguments, &m); err != nil {
+			if err := ser.Unmarshal(callParams.Arguments, &m); err != nil {
 				return rpcErr(rpcInvalidParams, msg.Method, spec, errors.Wrap(errors.CodeInvalidArgument, "invalid tool arguments", err))
 			}
 			body = m
@@ -830,14 +1414,14 @@ func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, p
 		if spec != nil && spec.NewRequest != nil {
 			target := spec.NewRequest()
 			if len(msg.Params) > 0 {
-				if err := json.Unmarshal(msg.Params, target); err != nil {
+				if err := ser.Unmarshal(msg.Params, target); err != nil {
 					return rpcErr(rpcInvalidParams, msg.Method, spec, errors.Wrap(errors.CodeInvalidArgument, "invalid params for "+msg.Method, err))
 				}
 			}
 			body = target
 		} else if len(msg.Params) > 0 {
 			var m map[string]any
-			if err := json.Unmarshal(msg.Params, &m); err != nil {
+			if err := ser.Unmarshal(msg.Params, &m); err != nil {
 				return rpcErr(rpcInvalidParams, msg.Method, spec, errors.Wrap(errors.CodeInvalidArgument, "invalid params for "+msg.Method, err))
 			}
 			body = m
@@ -854,7 +1438,8 @@ func (c *mcpCodec) decodeRequest(_ context.Context, ps transport.PacketStream, p
 	}
 }
 
-func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, _ *codec.Registry) (*transport.Packet, error) {
+func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	ser := c.payloadSerializer(reg)
 	var rawID json.RawMessage
 	var kind string
 	headers := make(message.Metadata)
@@ -885,6 +1470,64 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 	}
 	httpErrStatus, hasHTTPStatus := httpStatusDetail(ae)
 
+	if respErr == nil && spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternServerStream {
+		headers.Set("content-type", "text/event-stream")
+		headers.Set("cache-control", "no-cache")
+		attrs := map[string]string{
+			"http.status":  "200",
+			"http.framing": "sse",
+		}
+		if kind == kindSSEOpen {
+			attrs["mcp.sse_open"] = "true"
+			return &transport.Packet{
+				Headers: headers,
+				Attrs:   attrs,
+			}, nil
+		}
+		evName := "message"
+		if env != nil {
+			if ev := env.Meta.Get("sse.event"); ev != "" {
+				evName = ev
+			}
+			if id := env.Meta.Get("sse.id"); id != "" {
+				attrs["sse.id"] = id
+			}
+		}
+		attrs["sse.event"] = evName
+		var payload []byte
+		if env != nil {
+			switch b := env.Body.(type) {
+			case json.RawMessage:
+				payload = bytes.Clone(b)
+			case []byte:
+				if json.Valid(b) {
+					payload = bytes.Clone(b)
+				} else {
+					var err error
+					payload, err = ser.Marshal(b)
+					if err != nil {
+						return nil, err
+					}
+				}
+			case nil:
+				if len(env.Raw) > 0 {
+					payload = bytes.Clone(env.Raw)
+				}
+			default:
+				var err error
+				payload, err = ser.Marshal(b)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		return &transport.Packet{
+			Headers: headers,
+			Attrs:   attrs,
+			Payload: payload,
+		}, nil
+	}
+
 	if !hasHTTPStatus {
 		if kind == "session_deleted" {
 			return &transport.Packet{
@@ -910,6 +1553,9 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 	attrs := map[string]string{"http.status": "200"}
 	if hasHTTPStatus {
 		attrs["http.status"] = strconv.Itoa(httpErrStatus)
+		if httpErrStatus == http.StatusMethodNotAllowed {
+			headers.Set("allow", "GET, POST, DELETE")
+		}
 	}
 	pkt := func(payload []byte) *transport.Packet {
 		return &transport.Packet{Headers: headers, Attrs: attrs, Payload: payload}
@@ -929,7 +1575,7 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 		}
 		resBytes := json.RawMessage(`{}`)
 		if env != nil && env.Body != nil {
-			b, err := json.Marshal(env.Body)
+			b, err := ser.Marshal(env.Body)
 			if err != nil {
 				payload, encErr := encodeRPCError(rawID, rpcInternalError, marshalErr(err))
 				if encErr != nil {
@@ -937,7 +1583,15 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 				}
 				return pkt(payload), nil
 			}
-			resBytes = b
+			if json.Valid(b) {
+				resBytes = b
+			} else {
+				jb, err := json.Marshal(b)
+				if err != nil {
+					return nil, marshalErr(err)
+				}
+				resBytes = jb
+			}
 		}
 		payload, err := json.Marshal(jsonRPCMessage{JSONRPC: "2.0", ID: rawID, Result: resBytes})
 		if err != nil {
@@ -952,12 +1606,16 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 		bodyVal = env.Body
 	}
 	var textJSON []byte
+	var structuredVal any = bodyVal
 	if respErr == nil {
-		b, err := json.Marshal(bodyVal)
+		b, err := ser.Marshal(bodyVal)
 		if err != nil {
 			respErr = marshalErr(err)
 		} else {
 			textJSON = b
+			if json.Valid(b) {
+				structuredVal = json.RawMessage(b)
+			}
 		}
 	}
 	var toolResult map[string]any
@@ -994,7 +1652,7 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 			"content": []map[string]any{
 				{"type": "text", "text": string(textJSON)},
 			},
-			"structuredContent": bodyVal,
+			"structuredContent": structuredVal,
 		}
 	}
 
@@ -1011,6 +1669,16 @@ func (c *mcpCodec) EncodeResponse(_ context.Context, env *message.Envelope, resp
 		return nil, marshalErr(err)
 	}
 	return pkt(payload), nil
+}
+
+func (c *mcpCodec) EncodeStreamEnd(ctx context.Context, _ transport.PacketStream, headWritten bool, streamErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	if streamErr == nil {
+		return nil, nil
+	}
+	if !headWritten {
+		return c.EncodeResponse(ctx, nil, streamErr, spec, reg)
+	}
+	return nil, nil
 }
 
 // jsonRPCCodeFor selects the JSON-RPC error code: an explicit code recorded
@@ -1096,52 +1764,98 @@ func isInternalMeta(k string) bool {
 	return strings.HasPrefix(k, "x-argos-") || strings.HasPrefix(k, "x-mcp-")
 }
 
-func (c *mcpCodec) EncodeRequest(_ context.Context, env *message.Envelope, _ *contract.OperationSpec, _ *codec.Registry) (*transport.Packet, error) {
+func (c *mcpCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	if env == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "mcp: nil request envelope").WithDomain(errors.DomainProtocol)
 	}
+	ser := c.payloadSerializer(reg)
+
+	var idRaw json.RawMessage
+	cid := env.Meta.Get(peer.HeaderCorrelationID)
 	idStr := env.Meta.Get(HeaderJSONRPCID)
 	if idStr != "" && !json.Valid([]byte(idStr)) {
 		idStr = ""
 	}
-	if idStr == "" {
-		cid := env.Meta.Get(peer.HeaderCorrelationID)
-		if cid == "" {
-			// Per-call unique default id.
-			cid = "argos-" + strconv.FormatUint(c.proto.nextReqID.Add(1), 10)
+	if cid != "" && cid != notificationCorrelationID {
+		// When core/peer registers a correlation ID in its Correlator, the wire
+		// JSON-RPC id MUST normalize back to cid so concurrent Peer calls match.
+		if idStr != "" && normalizeID(json.RawMessage(idStr)) == cid {
+			idRaw = json.RawMessage(idStr)
+		} else {
+			b, err := json.Marshal(cid)
+			if err != nil {
+				return nil, marshalErr(err)
+			}
+			idRaw = b
 		}
-		b, err := json.Marshal(cid)
+	} else if idStr != "" {
+		idRaw = json.RawMessage(idStr)
+	} else if env.Pattern != message.PatternOneWay && cid != notificationCorrelationID {
+		var seq uint64 = 1
+		if c.proto != nil {
+			seq = c.proto.nextReqID.Add(1)
+		}
+		b, err := json.Marshal("argos-" + strconv.FormatUint(seq, 10))
 		if err != nil {
 			return nil, marshalErr(err)
 		}
-		idStr = string(b)
+		idRaw = b
 	}
 
-	method := env.Method
-	var params any = env.Body
-
-	if env.Service == InternalService {
-		method = env.Method
-	} else if env.Service != "" {
-		// Wrap as MCP tools/call unless explicitly marked raw_rpc.
-		if env.Meta.Get(HeaderMCPKind) != "raw_rpc" {
-			method = "tools/call"
-			params = map[string]any{
-				"name":      strings.ReplaceAll(strings.TrimPrefix(env.Service, "/")+"."+env.Method, "/", "."),
-				"arguments": env.Body,
-			}
+	var encodedBody json.RawMessage
+	if env.Body != nil {
+		b, err := ser.Marshal(env.Body)
+		if err != nil {
+			return nil, err
+		}
+		if json.Valid(b) {
+			encodedBody = b
 		} else {
-			method = env.Service + "/" + env.Method
+			jb, err := json.Marshal(b)
+			if err != nil {
+				return nil, marshalErr(err)
+			}
+			encodedBody = jb
 		}
 	}
 
-	paramBytes, err := json.Marshal(params)
-	if err != nil {
-		return nil, marshalErr(err)
+	method := env.Method
+	var paramBytes json.RawMessage
+
+	if env.Service == InternalService {
+		method = env.Method
+		paramBytes = encodedBody
+	} else if env.Service != "" {
+		// Wrap as MCP tools/call unless explicitly marked raw_rpc.
+		if env.Meta.Get(HeaderMCPKind) != "raw_rpc" {
+			toolName := strings.ReplaceAll(strings.TrimPrefix(env.Service, "/")+"."+env.Method, "/", ".")
+			if spec != nil && spec.Operation != nil && spec.Operation.Tool.Name != "" {
+				toolName = spec.Operation.Tool.Name
+			}
+			method = "tools/call"
+			var argVal any
+			if len(encodedBody) > 0 {
+				argVal = encodedBody
+			}
+			pb, err := json.Marshal(map[string]any{
+				"name":      toolName,
+				"arguments": argVal,
+			})
+			if err != nil {
+				return nil, marshalErr(err)
+			}
+			paramBytes = pb
+		} else {
+			method = env.Service + "/" + env.Method
+			paramBytes = encodedBody
+		}
+	} else {
+		paramBytes = encodedBody
 	}
+
 	wireBytes, err := json.Marshal(jsonRPCMessage{
 		JSONRPC: "2.0",
-		ID:      json.RawMessage(idStr),
+		ID:      idRaw,
 		Method:  method,
 		Params:  paramBytes,
 	})
@@ -1164,7 +1878,7 @@ func (c *mcpCodec) EncodeRequest(_ context.Context, env *message.Envelope, _ *co
 		"http.method": http.MethodPost,
 		"http.path":   "/mcp",
 	}
-	if c.proto.mode == ModeStdio {
+	if c.proto != nil && c.proto.mode == ModeStdio {
 		attrs["argos.keep_open"] = "true"
 	}
 	return &transport.Packet{
@@ -1174,7 +1888,11 @@ func (c *mcpCodec) EncodeRequest(_ context.Context, env *message.Envelope, _ *co
 	}, nil
 }
 
-func (c *mcpCodec) DecodeResponse(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, _ *codec.Registry) (*message.Envelope, error) {
+func (c *mcpCodec) DecodeResponse(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
+	if pkt == nil {
+		return nil, errors.New(errors.CodeInternal, "mcp: nil response packet").WithDomain(errors.DomainProtocol)
+	}
+	ser := c.payloadSerializer(reg)
 	var msg jsonRPCMessage
 	if err := json.Unmarshal(pkt.Payload, &msg); err != nil {
 		return nil, errors.Wrap(errors.CodeInternal, "invalid MCP response JSON", err).WithDomain(errors.DomainProtocol)
@@ -1184,7 +1902,7 @@ func (c *mcpCodec) DecodeResponse(_ context.Context, ps transport.PacketStream, 
 		return nil, errors.New(code, msg.Error.Message).WithDomain(errors.DomainProtocol).WithRemediation(rem)
 	}
 
-	respMeta := pkt.Headers.Clone()
+	respMeta := message.EnsureMetadata(pkt.Headers.Clone())
 	if ps != nil {
 		for k, vals := range ps.Head().Headers {
 			respMeta.Set(k, vals...)
@@ -1200,42 +1918,120 @@ func (c *mcpCodec) DecodeResponse(_ context.Context, ps transport.PacketStream, 
 		} `json:"content"`
 	}
 	if json.Unmarshal(msg.Result, &callRes) == nil && (len(callRes.StructuredContent) > 0 || len(callRes.Content) > 0) {
+		sc := bytes.TrimSpace(callRes.StructuredContent)
+		hasStructured := len(sc) > 0 && string(sc) != "null"
+
 		if callRes.IsError {
 			var errMap map[string]any
-			if len(callRes.StructuredContent) > 0 {
-				_ = json.Unmarshal(callRes.StructuredContent, &errMap)
+			if hasStructured {
+				_ = json.Unmarshal(sc, &errMap)
+			} else if len(callRes.Content) > 0 && callRes.Content[0].Text != "" {
+				_ = json.Unmarshal([]byte(callRes.Content[0].Text), &errMap)
 			}
 			code := errors.CodeInternal
 			if cs, ok := errMap["code"].(string); ok {
-				if parsed, ok := errors.ParseCode(cs); ok {
+				if parsed, ok := errors.ParseCode(cs); ok && parsed != errors.CodeOK {
 					code = parsed
 				}
 			}
 			msgTxt, _ := errMap["message"].(string)
+			if msgTxt == "" && len(callRes.Content) > 0 {
+				msgTxt = callRes.Content[0].Text
+			}
 			rem, _ := errMap["remediation"].(string)
 			return nil, errors.New(code, msgTxt).WithRemediation(rem)
 		}
+
+		var rawBody []byte
+		if hasStructured {
+			rawBody = sc
+		} else if len(callRes.Content) > 0 && callRes.Content[0].Text != "" {
+			rawBody = []byte(callRes.Content[0].Text)
+		}
+
 		var body any
-		if spec != nil && spec.NewResponse != nil && len(callRes.StructuredContent) > 0 {
+		if spec != nil && spec.NewResponse != nil {
 			target := spec.NewResponse()
-			_ = json.Unmarshal(callRes.StructuredContent, target)
+			if len(rawBody) > 0 {
+				if err := ser.Unmarshal(rawBody, target); err != nil {
+					return nil, wrapDecodeErr(err)
+				}
+			}
 			body = target
-		} else if len(callRes.StructuredContent) > 0 {
+		} else if len(rawBody) > 0 {
 			var m map[string]any
-			_ = json.Unmarshal(callRes.StructuredContent, &m)
+			if err := ser.Unmarshal(rawBody, &m); err != nil {
+				return nil, wrapDecodeErr(err)
+			}
 			body = m
 		}
 		return &message.Envelope{Body: body, Meta: respMeta}, nil
 	}
 
 	var body any
-	if len(msg.Result) > 0 {
-		var m map[string]any
-		if json.Unmarshal(msg.Result, &m) == nil {
+	resTrim := bytes.TrimSpace(msg.Result)
+	if len(resTrim) == 0 && msg.Method != "" {
+		// Server-pushed JSON-RPC notification over GET /mcp SSE stream.
+		svc, meth := splitMethod(msg.Method)
+		paramsTrim := bytes.TrimSpace(msg.Params)
+		if len(paramsTrim) > 0 && string(paramsTrim) != "null" {
+			if spec != nil && spec.NewResponse != nil {
+				target := spec.NewResponse()
+				if err := ser.Unmarshal(paramsTrim, target); err != nil {
+					return nil, wrapDecodeErr(err)
+				}
+				body = target
+			} else {
+				var m map[string]any
+				if err := ser.Unmarshal(paramsTrim, &m); err != nil {
+					return nil, wrapDecodeErr(err)
+				}
+				body = m
+			}
+		}
+		if ev := pkt.Attrs["sse.event"]; ev != "" {
+			respMeta.Set("sse.event", ev)
+		}
+		if id := pkt.Attrs["sse.id"]; id != "" {
+			respMeta.Set("sse.id", id)
+		}
+		return &message.Envelope{
+			Service: svc,
+			Method:  meth,
+			Pattern: message.PatternServerStream,
+			Body:    body,
+			Raw:     msg.Params,
+			Meta:    respMeta,
+		}, nil
+	}
+	if len(resTrim) > 0 && string(resTrim) != "null" {
+		if spec != nil && spec.NewResponse != nil {
+			target := spec.NewResponse()
+			if err := ser.Unmarshal(resTrim, target); err != nil {
+				return nil, wrapDecodeErr(err)
+			}
+			body = target
+		} else {
+			var m map[string]any
+			if err := ser.Unmarshal(resTrim, &m); err != nil {
+				return nil, wrapDecodeErr(err)
+			}
 			body = m
 		}
 	}
 	return &message.Envelope{Body: body, Meta: respMeta}, nil
+}
+
+func wrapDecodeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	ae := errors.From(err)
+	if ae.Code == errors.CodeUnknown {
+		return errors.Wrap(errors.CodeInvalidArgument, "failed to decode MCP tool response payload", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	return ae
 }
 
 type httpMCPFramer struct {
@@ -1249,10 +2045,84 @@ func (f *httpMCPFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet
 }
 
 func (f *httpMCPFramer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
+	if pkt != nil && pkt.Attrs["mcp.sse_open"] == "true" {
+		return nil
+	}
 	if pkt != nil && pkt.Attrs["http.framing"] == "sse" {
 		return sse.Framer{}.WritePacket(w, pkt, maxBytes)
 	}
 	return f.wb.WritePacket(w, pkt, maxBytes)
+}
+
+var _ transport.ByteStreamFramer = (*mcpSSEFramer)(nil)
+
+type mcpSSEFramer struct {
+	sse.Framer
+	wb *wholebody.Framer
+}
+
+func (f *mcpSSEFramer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	head := bs.Head()
+	rawStatus := strings.TrimSpace(head.Attrs["http.status"])
+	ct := strings.ToLower(strings.TrimSpace(head.Headers.Get("content-type")))
+	if (rawStatus != "" && rawStatus != "200") || (ct != "" && !strings.HasPrefix(ct, "text/event-stream")) {
+		if f.wb == nil {
+			f.wb = wholebody.New()
+		}
+		return f.wb.ReadPacket(bs.Reader(), maxBytes)
+	}
+	return f.Framer.ReadByteStreamPacket(bs, maxBytes)
+}
+
+func (f *mcpSSEFramer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
+	if pkt != nil && pkt.Attrs["mcp.sse_open"] == "true" {
+		return nil
+	}
+	if pkt != nil && pkt.Attrs["http.framing"] != "sse" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(pkt.Headers.Get("content-type"))), "application/json") {
+		if f.wb == nil {
+			f.wb = wholebody.New()
+		}
+		return f.wb.WritePacket(w, pkt, maxBytes)
+	}
+	return f.Framer.WritePacket(w, pkt, maxBytes)
+}
+
+func acceptsEventStream(values []string) bool {
+	hasExplicit := false
+	for _, rawVal := range values {
+		if strings.TrimSpace(rawVal) == "" {
+			continue
+		}
+		hasExplicit = true
+		for part := range strings.SplitSeq(rawVal, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			mediaRange, params, _ := strings.Cut(part, ";")
+			mr := strings.ToLower(strings.TrimSpace(mediaRange))
+			qZero := false
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(k), "q") {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+						qZero = true
+					}
+				}
+			}
+			if qZero {
+				continue
+			}
+			if mr == "text/event-stream" || mr == "*/*" || mr == "text/*" {
+				return true
+			}
+		}
+	}
+	return !hasExplicit
 }
 
 func toolNameForOp(op *contract.Operation) string {
@@ -1414,8 +2284,9 @@ func (p *Protocol) validateOrigin(head transport.StreamHead, meta message.Metada
 
 	// Default loopback DNS-rebinding protection.
 	localAddr := head.Attrs["local_addr"]
+	remoteAddr := head.Attrs["remote_addr"]
 	hostHdr := meta.Get("host")
-	if isLoopbackHost(localAddr) || isLoopbackHost(hostHdr) {
+	if isLoopbackHost(localAddr) || isLoopbackHost(remoteAddr) || isLoopbackHost(hostHdr) {
 		u, err := url.Parse(origin)
 		if err != nil || u.Scheme == "" || u.Host == "" || !isLoopbackName(u.Hostname()) {
 			return errors.Newf(errors.CodePermissionDenied, "non-local origin %q rejected on loopback MCP server", origin).

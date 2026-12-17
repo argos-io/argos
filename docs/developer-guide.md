@@ -159,9 +159,9 @@ application := app.New(
 | 场景 | 推荐插件与核心做法 |
 | :--- | :--- |
 | 认证与主体传递 | `plugin/security/apikey`（Constant-time + 热轮转）或 `plugin/security/jwt`（静态公钥 / RFC 7517 JWKS 轮换 / `act.sub` 委托），自动向 `ctx` 注入 `*security.Identity` |
-| 细粒度授权 & Agent 审批 | `plugin/security/rbac.NewAuthorizer` + `WithAgentApprovalHook`（`PrincipalAgent` 执行 `destructive` 操作需显式审批） |
+| 细粒度授权 & Agent 审批 | `plugin/security/rbac.NewAuthorizer`（默认 0 规则 Fail-Closed，开发期可显式 `WithAllowEmptyRules(true)`）+ `WithAgentApprovalHook`（`PrincipalAgent` 执行 `destructive` 操作需显式审批） |
 | PII 脱敏 | `plugin/security/redact.NewRedactor(...)` 在结构化日志、OTel Span 与录制回放样本自动掩码为 `***REDACTED***` |
-| 韧性治理 | Client Logical 层挂载 `timeout.ClientInterceptor`、`breaker.Interceptor`、`retry.ClientInterceptor`（仅对 `Idempotent` + `Retryable` 错误触发）、`hedging.ClientInterceptor` |
+| 韧性治理 | Client Logical 层挂载 `timeout.ClientInterceptor`（自动收敛至 `min(callerDeadline, d)`）、`breaker.Interceptor`、`retry.ClientInterceptor`（仅对 `Idempotent` + `Retryable` 错误触发）、`hedging.ClientInterceptor` |
 | OTel 全信号观测 | 挂载 `plugin/telemetry/otel.NewProvider(...)` + `otel.ServerInterceptor` / `otel.ClientInterceptor`，自动传播 W3C `traceparent` 与关联 `slog` 日志 |
 
 ---
@@ -201,6 +201,8 @@ Argos 遵循**无配置文件、无进程环境变量依赖即可生产启动**�
    - `PacketStream` 传输 → `argostest.VerifyPacketTransport`
    - 帧切分器 → `argostest.VerifyFramer`
    - 协议栈 → `argostest.VerifyCodec`
+   - 序列化器 → `argostest.VerifySerializer`
+   - 压缩器 → `argostest.VerifyCompressor`
 
 ---
 

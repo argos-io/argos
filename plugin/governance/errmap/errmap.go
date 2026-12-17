@@ -6,6 +6,7 @@ package errmap
 import (
 	"context"
 	stderrors "errors"
+	"io"
 	"slices"
 
 	argoserr "github.com/argos-io/argos/core/errors"
@@ -200,6 +201,12 @@ func (m *Mapper) Map(err error) error {
 		if mapped, ok := rule(err); ok && mapped != nil {
 			return mapped
 		}
+	}
+	if err == io.EOF {
+		return io.EOF
+	}
+	if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
+		return argoserr.From(err)
 	}
 	if m.fallback != nil {
 		return m.fallback.Clone()

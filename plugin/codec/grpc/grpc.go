@@ -1,7 +1,9 @@
 package grpccodec
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"slices"
 	"strconv"
@@ -47,8 +49,25 @@ func WithRegistry(reg *codec.Registry) Option {
 func WithWebMode(web bool) Option {
 	return func(p *Protocol) {
 		p.webMode = web
+		if !web {
+			p.webTextMode = false
+		}
 		if web && !p.forceH2CSet {
 			p.forceH2C = false
+		}
+	}
+}
+
+// WithWebTextMode enables application/grpc-web-text Base64 framing for outbound client calls
+// (and defaults server responses to grpc-web-text when request Content-Type is omitted).
+func WithWebTextMode(text bool) Option {
+	return func(p *Protocol) {
+		p.webTextMode = text
+		if text {
+			p.webMode = true
+			if !p.forceH2CSet {
+				p.forceH2C = false
+			}
 		}
 	}
 }
@@ -75,16 +94,23 @@ func WithForceH2C(force bool) Option {
 	}
 }
 
-// Protocol implements protocol.Protocol for native gRPC (HTTP/2) and gRPC-Web.
+// Protocol implements protocol.Protocol and protocol.HeadFramerProvider for native gRPC (HTTP/2),
+// gRPC-Web, and gRPC-Web-Text.
 type Protocol struct {
 	reg            *codec.Registry
 	webMode        bool
+	webTextMode    bool
 	codecName      string
 	compressorName string
 	forceH2C       bool
 	forceH2CSet    bool
 	codec          EnvelopeCodec
 }
+
+var (
+	_ protocol.Protocol           = (*Protocol)(nil)
+	_ protocol.HeadFramerProvider = (*Protocol)(nil)
+)
 
 // NewProtocol constructs a native gRPC / gRPC-Web Protocol with zero third-party RPC dependencies.
 func NewProtocol(opts ...Option) *Protocol {
@@ -117,31 +143,97 @@ func (p *Protocol) Name() string {
 func (p *Protocol) Match(head transport.StreamHead) bool {
 	ct := mediaType(head.Headers.Get("content-type"))
 	if p.webMode {
-		return ct == "application/grpc-web" || strings.HasPrefix(ct, "application/grpc-web+")
+		return isGRPCWebContentType(ct)
 	}
-	return ct == "application/grpc" ||
-		strings.HasPrefix(ct, "application/grpc+") ||
-		ct == "application/grpc-web" ||
-		strings.HasPrefix(ct, "application/grpc-web+")
+	return isAnyGRPCContentType(ct)
 }
 
 // NewFramer returns a per-stream envelope5 framer that stamps each inbound
 // data message with its 1-based ordinal (attrMsgSeq) so the codec can reject
 // a second request message on non-client-streaming RPCs.
-func (p *Protocol) NewFramer() transport.Framer { return &seqFramer{} }
+func (p *Protocol) NewFramer() transport.Framer {
+	return &seqFramer{
+		readText:  p != nil && p.webTextMode,
+		writeText: p != nil && p.webTextMode,
+	}
+}
+
+// NewFramerForHead configures chunk-aligned Base64 stream framing when the
+// inbound request or outbound client stream uses application/grpc-web-text*.
+func (p *Protocol) NewFramerForHead(head transport.StreamHead) transport.Framer {
+	reqCT := head.Headers.Get("content-type")
+	reqAccept := head.Headers.Get("accept")
+	reqText := isGRPCWebTextContentType(reqCT)
+	isServerHead := head.Scheme != "" || head.Attrs["remote_addr"] != "" || len(head.PeekedBytes) > 0
+	writeText := reqText || (p != nil && p.webTextMode)
+	if isServerHead && acceptsGRPCWebText(reqAccept) {
+		writeText = true
+	}
+	return &seqFramer{
+		readText:  reqText,
+		writeText: writeText,
+	}
+}
 
 // attrMsgSeq carries the 1-based ordinal of a data message within its stream.
 const attrMsgSeq = "grpc.msg_seq"
 
-// seqFramer wraps envelope5.Framer, counting data (non-trailer) frames. Reads
-// are serialized by transport.Frame, so the counter needs no locking.
+var _ transport.ByteStreamFramer = (*seqFramer)(nil)
+
+// seqFramer wraps envelope5.Framer, counting data (non-trailer) frames,
+// supporting chunk-aligned Base64 grpc-web-text framing, and falling back to a
+// bounded raw body read on non-200 / non-gRPC HTTP error responses.
 type seqFramer struct {
 	envelope5.Framer
-	n int
+	n         int
+	readText  bool
+	writeText bool
+	bsReader  io.Reader
+	textSrc   io.Reader
+	textDec   *grpcWebTextReader
+	rawDone   bool
+}
+
+func (f *seqFramer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
+	if !f.writeText {
+		return f.Framer.WritePacket(w, pkt, maxBytes)
+	}
+	var raw bytes.Buffer
+	if err := f.Framer.WritePacket(&raw, pkt, maxBytes); err != nil {
+		return err
+	}
+	// Each flushed 5-byte envelope frame is independently padded to a 4-byte
+	// Base64 quantum so progressive XHR / streaming clients can decode every
+	// frame immediately without waiting for subsequent frames.
+	enc := make([]byte, base64.StdEncoding.EncodedLen(raw.Len()))
+	base64.StdEncoding.Encode(enc, raw.Bytes())
+	for len(enc) > 0 {
+		n, err := w.Write(enc)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		enc = enc[n:]
+	}
+	return nil
+}
+
+func (f *seqFramer) textReader(r io.Reader) io.Reader {
+	if f.textDec == nil || f.textSrc != r {
+		f.textSrc = r
+		f.textDec = &grpcWebTextReader{r: r}
+	}
+	return f.textDec
 }
 
 func (f *seqFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
-	pkt, err := f.Framer.ReadPacket(r, maxBytes)
+	src := r
+	if f.readText {
+		src = f.textReader(r)
+	}
+	pkt, err := f.Framer.ReadPacket(src, maxBytes)
 	if err != nil || pkt == nil || pkt.Flags&envelope5.FlagGRPCWebTrailer != 0 {
 		return pkt, err
 	}
@@ -153,6 +245,106 @@ func (f *seqFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, er
 	return pkt, nil
 }
 
+func (f *seqFramer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxRecvMsgSize
+	}
+	if f.bsReader == nil {
+		f.bsReader = bs.Reader()
+	}
+	r := f.bsReader
+	head := bs.Head()
+	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
+	ct := mediaType(head.Headers.Get("content-type"))
+	if (httpStatus != 0 && httpStatus != 200) || (ct != "" && !isAnyGRPCContentType(ct)) {
+		if f.rawDone {
+			return nil, io.EOF
+		}
+		f.rawDone = true
+		data, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+		if err != nil {
+			return nil, errors.From(err)
+		}
+		if len(data) > maxBytes {
+			return nil, errors.Newf(errors.CodeResourceExhausted,
+				"gRPC raw HTTP response size %d exceeds max %d", len(data), maxBytes).
+				WithDomain(errors.DomainProtocol)
+		}
+		if len(data) == 0 {
+			return nil, io.EOF
+		}
+		return &transport.Packet{Payload: data}, nil
+	}
+	if ct != "" {
+		f.readText = isGRPCWebTextContentType(ct)
+	}
+	return f.ReadPacket(r, maxBytes)
+}
+
+// grpcWebTextReader decodes concatenated chunk-aligned Base64 segments
+// (including mid-stream '=' padding between independently flushed frames).
+type grpcWebTextReader struct {
+	r       io.Reader
+	rawBuf  [4096]byte
+	rawOff  int
+	rawLen  int
+	pending [3]byte
+	pendOff int
+	pendLen int
+}
+
+func (d *grpcWebTextReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if d.pendOff < d.pendLen {
+		n := copy(p, d.pending[d.pendOff:d.pendLen])
+		d.pendOff += n
+		return n, nil
+	}
+
+	var q [4]byte
+	qLen := 0
+	for qLen < 4 {
+		if d.rawOff >= d.rawLen {
+			n, err := d.r.Read(d.rawBuf[:])
+			if n > 0 {
+				d.rawOff = 0
+				d.rawLen = n
+			}
+			if n == 0 && err != nil {
+				if err == io.EOF {
+					if qLen == 0 {
+						return 0, io.EOF
+					}
+					return 0, errors.New(errors.CodeDataLoss, "truncated grpc-web-text base64 chunk").
+						WithDomain(errors.DomainProtocol)
+				}
+				return 0, err
+			}
+		}
+		for d.rawOff < d.rawLen && qLen < 4 {
+			b := d.rawBuf[d.rawOff]
+			d.rawOff++
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			q[qLen] = b
+			qLen++
+		}
+	}
+
+	decN, err := base64.StdEncoding.Decode(d.pending[:], q[:])
+	if err != nil {
+		return 0, errors.Wrap(errors.CodeDataLoss, "invalid grpc-web-text base64 payload", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	n := copy(p, d.pending[:decN])
+	d.pendOff = n
+	d.pendLen = decN
+	return n, nil
+}
+
 func (p *Protocol) Codec() codec.EnvelopeCodec { return p.codec }
 func (p *Protocol) CodecRegistry() *codec.Registry {
 	return p.reg
@@ -161,7 +353,7 @@ func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return nil }
 
 func (p *Protocol) outboundCodecName(reg *codec.Registry) string {
-	if p.codecName != "" {
+	if p != nil && p.codecName != "" {
 		return p.codecName
 	}
 	if reg != nil {
@@ -175,16 +367,22 @@ func (p *Protocol) outboundCodecName(reg *codec.Registry) string {
 	return "json"
 }
 
-func (p *Protocol) outboundContentType(reg *codec.Registry) string {
+func (p *Protocol) outboundContentTypeForMode(reg *codec.Registry, isWeb, isText bool) string {
 	sub := p.outboundCodecName(reg)
 	prefix := "application/grpc"
-	if p.webMode {
+	if isText {
+		prefix = "application/grpc-web-text"
+	} else if isWeb {
 		prefix = "application/grpc-web"
 	}
 	if sub == "" {
 		return prefix
 	}
 	return prefix + "+" + sub
+}
+
+func (p *Protocol) outboundContentType(reg *codec.Registry) string {
+	return p.outboundContentTypeForMode(reg, p != nil && p.webMode, p != nil && p.webTextMode)
 }
 
 // EnvelopeCodec implements native gRPC and gRPC-Web request/response/stream translation.
@@ -366,25 +564,30 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	reqHead, hasReqHead := transport.StreamHeadFromContext(ctx)
 	isWeb := c.p != nil && c.p.webMode
-	var reqCT, reqAcceptEnc string
+	isText := c.p != nil && c.p.webTextMode
+	var reqCT, reqAccept, reqAcceptEnc string
 	if hasReqHead {
 		reqCT = reqHead.Headers.Get("content-type")
+		reqAccept = reqHead.Headers.Get("accept")
 		reqAcceptEnc = reqHead.Headers.Get("grpc-accept-encoding")
-		if isGRPCWebContentType(reqCT) {
-			isWeb = true
-		}
 	} else if env != nil {
 		reqCT = env.Meta.Get("content-type")
+		reqAccept = env.Meta.Get("accept")
 		reqAcceptEnc = env.Meta.Get("grpc-accept-encoding")
-		if isGRPCWebContentType(reqCT) {
-			isWeb = true
-		}
+	}
+	if isGRPCWebTextContentType(reqCT) || acceptsGRPCWebText(reqAccept) {
+		isText = true
+		isWeb = true
+	} else if isGRPCWebContentType(reqCT) {
+		isWeb = true
 	}
 
-	ser, respCT, serErr := c.responseSerializerAndCT(reqCT, isWeb, reg)
+	ser, respCT, serErr := c.responseSerializerAndCT(reqCT, reqAccept, isWeb, reg)
 	if serErr != nil {
 		respCT = "application/grpc"
-		if isWeb {
+		if isText {
+			respCT = "application/grpc-web-text"
+		} else if isWeb {
 			respCT = "application/grpc-web"
 		}
 		if respErr == nil {
@@ -476,14 +679,16 @@ func (c EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope
 
 func (c EnvelopeCodec) EncodeStreamEnd(_ context.Context, ps transport.PacketStream, headWritten bool, streamErr error, _ *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	isWeb := c.p != nil && c.p.webMode
-	var reqCT string
+	var reqCT, reqAccept string
 	if ps != nil {
-		reqCT = ps.Head().Headers.Get("content-type")
-		if isGRPCWebContentType(reqCT) {
+		h := ps.Head().Headers
+		reqCT = h.Get("content-type")
+		reqAccept = h.Get("accept")
+		if isGRPCWebContentType(reqCT) || acceptsGRPCWebText(reqAccept) {
 			isWeb = true
 		}
 	}
-	_, respCT, _ := c.responseSerializerAndCT(reqCT, isWeb, reg)
+	_, respCT, _ := c.responseSerializerAndCT(reqCT, reqAccept, isWeb, reg)
 
 	trailers := message.Metadata{"grpc-status": []string{"0"}}
 	if streamErr != nil {
@@ -538,6 +743,9 @@ func (c EnvelopeCodec) PrepareStreamHead(ctx context.Context, env *message.Envel
 		head.Attrs = make(map[string]string)
 	}
 	head.Headers.Set("content-type", c.p.outboundContentType(reg))
+	if c.p != nil && c.p.webTextMode {
+		head.Headers.Set("accept", "application/grpc-web-text")
+	}
 	if !c.p.webMode {
 		head.Headers.Set("te", "trailers")
 		if c.p.forceH2C {
@@ -562,6 +770,9 @@ func (c EnvelopeCodec) EncodeRequest(ctx context.Context, env *message.Envelope,
 	svc, meth := resolveTargetServiceMethod(env, spec)
 	headers := make(message.Metadata)
 	headers.Set("content-type", c.p.outboundContentType(reg))
+	if c.p != nil && c.p.webTextMode {
+		headers.Set("accept", "application/grpc-web-text")
+	}
 	if !c.p.webMode {
 		headers.Set("te", "trailers")
 	}
@@ -810,25 +1021,43 @@ func (c EnvelopeCodec) HandleEOF(_ context.Context, ps transport.PacketStream, s
 	}
 
 	if httpStatus != 0 && httpStatus != 200 {
-		return nil, errors.Newf(httpStatusToGRPCCode(httpStatus), "gRPC HTTP status %d", httpStatus).
-			WithDomain(errors.DomainProtocol)
+		return nil, httpStatusToGRPCError(httpStatus)
 	}
 	return nil, errors.New(errors.CodeUnknown, "gRPC stream ended without grpc-status trailer").
 		WithDomain(errors.DomainProtocol)
 }
 
-func (c EnvelopeCodec) responseSerializerAndCT(reqCT string, isWeb bool, reg *codec.Registry) (codec.Serializer, string, error) {
+func (c EnvelopeCodec) responseSerializerAndCT(reqCT, reqAccept string, isWeb bool, reg *codec.Registry) (codec.Serializer, string, error) {
 	norm := mediaType(reqCT)
+	isText := (c.p != nil && c.p.webTextMode) || isGRPCWebTextContentType(norm) || acceptsGRPCWebText(reqAccept)
+	if isText {
+		isWeb = true
+	}
 	if norm == "" {
-		respCT := c.p.outboundContentType(reg)
+		respCT := c.p.outboundContentTypeForMode(reg, isWeb, isText)
 		ser, err := resolveGRPCSerializer(respCT, reg)
 		return ser, respCT, err
 	}
 	ser, err := resolveGRPCSerializer(norm, reg)
-	if err != nil {
-		return nil, norm, err
+	_, sub, hasSub := strings.Cut(norm, "+")
+	respCT := norm
+	if isText {
+		if hasSub {
+			respCT = "application/grpc-web-text+" + sub
+		} else {
+			respCT = "application/grpc-web-text"
+		}
+	} else if isWeb {
+		if hasSub {
+			respCT = "application/grpc-web+" + sub
+		} else {
+			respCT = "application/grpc-web"
+		}
 	}
-	return ser, norm, nil
+	if err != nil {
+		return nil, respCT, err
+	}
+	return ser, respCT, nil
 }
 
 func (c EnvelopeCodec) clientSerializer(reg *codec.Registry) codec.Serializer {
@@ -889,7 +1118,7 @@ func acceptsEncoding(header, target string) bool {
 
 func resolveGRPCSerializer(ct string, reg *codec.Registry) (codec.Serializer, error) {
 	mt := mediaType(ct)
-	if mt == "" || mt == "application/grpc" || mt == "application/grpc-web" {
+	if mt == "" || mt == "application/grpc" || mt == "application/grpc-web" || mt == "application/grpc-web-text" {
 		if reg != nil {
 			if s, ok := reg.ResolveSerializer("application/proto"); ok {
 				return s, nil
@@ -899,6 +1128,10 @@ func resolveGRPCSerializer(ct string, reg *codec.Registry) (codec.Serializer, er
 			}
 		}
 		return jsoncodec.Serializer{}, nil
+	}
+	if !isAnyGRPCContentType(mt) {
+		return nil, errors.Newf(errors.CodeUnimplemented, "unsupported gRPC content-type %q", ct).
+			WithDomain(errors.DomainProtocol)
 	}
 	if reg != nil {
 		if s, ok := reg.ResolveSerializer(mt); ok {
@@ -917,9 +1150,28 @@ func mediaType(ct string) string {
 	return strings.ToLower(strings.TrimSpace(base))
 }
 
+func isGRPCWebTextContentType(ct string) bool {
+	mt := mediaType(ct)
+	return mt == "application/grpc-web-text" || strings.HasPrefix(mt, "application/grpc-web-text+")
+}
+
+func acceptsGRPCWebText(accept string) bool {
+	for _, part := range strings.Split(accept, ",") {
+		if isGRPCWebTextContentType(part) {
+			return true
+		}
+	}
+	return false
+}
+
 func isGRPCWebContentType(ct string) bool {
 	mt := mediaType(ct)
-	return mt == "application/grpc-web" || strings.HasPrefix(mt, "application/grpc-web+")
+	return mt == "application/grpc-web" || strings.HasPrefix(mt, "application/grpc-web+") || isGRPCWebTextContentType(mt)
+}
+
+func isAnyGRPCContentType(ct string) bool {
+	mt := mediaType(ct)
+	return mt == "application/grpc" || strings.HasPrefix(mt, "application/grpc+") || isGRPCWebContentType(mt)
 }
 
 func splitFullMethod(path string) (string, string) {
@@ -1093,8 +1345,7 @@ func statusErrorFromMeta(md message.Metadata, httpStatus int) error {
 	rawCode := strings.TrimSpace(md.Get("grpc-status"))
 	if rawCode == "" {
 		if httpStatus != 0 && httpStatus != 200 {
-			return errors.Newf(httpStatusToGRPCCode(httpStatus), "gRPC HTTP status %d", httpStatus).
-				WithDomain(errors.DomainProtocol)
+			return httpStatusToGRPCError(httpStatus)
 		}
 		return nil
 	}
@@ -1141,6 +1392,16 @@ func parseHTTPStatus(raw string) int {
 	}
 	n, _ := strconv.Atoi(raw)
 	return n
+}
+
+func httpStatusToGRPCError(status int) *errors.Error {
+	ae := errors.Newf(httpStatusToGRPCCode(status), "gRPC HTTP status %d", status).
+		WithDomain(errors.DomainProtocol)
+	switch status {
+	case 502, 503, 504:
+		ae = ae.WithRetryable(true)
+	}
+	return ae
 }
 
 func httpStatusToGRPCCode(status int) errors.Code {

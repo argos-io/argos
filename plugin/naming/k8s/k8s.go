@@ -4,6 +4,7 @@ package k8s
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -33,28 +34,33 @@ const (
 	defaultCAPath        = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	defaultNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
-	defaultWatchTimeout         = 5 * time.Minute
-	defaultTokenRefreshInterval = time.Minute
+	defaultResponseHeaderTimeout = 10 * time.Second
+	defaultRequestTimeout        = 10 * time.Second
+	defaultWatchTimeout          = 5 * time.Minute
+	defaultTokenRefreshInterval  = time.Minute
 	// watchdogGrace is added to WatchTimeout: a watch stream that delivers no
 	// bytes (not even bookmarks) for longer than that is considered stalled.
-	watchdogGrace = 30 * time.Second
+	watchdogGrace        = 30 * time.Second
+	maxResponseBytes     = 16 << 20 // 16 MiB
+	maxErrorSnippetBytes = 4 << 10  // 4 KiB
 )
 
 // Options configures a Kubernetes EndpointSlice naming Registry.
 type Options struct {
-	APIServer     string
-	Namespace     string
-	Token         string
-	PortName      string
-	DefaultPort   int
-	TLSConfig     *tls.Config
-	HTTPClient    *http.Client
-	Proxy         func(*http.Request) (*url.URL, error)
-	TokenPath     string
-	CAPath        string
-	NamespacePath string
-	MinBackoff    time.Duration
-	MaxBackoff    time.Duration
+	APIServer      string
+	Namespace      string
+	Token          string
+	PortName       string
+	DefaultPort    int
+	TLSConfig      *tls.Config
+	HTTPClient     *http.Client
+	Proxy          func(*http.Request) (*url.URL, error)
+	TokenPath      string
+	CAPath         string
+	NamespacePath  string
+	MinBackoff     time.Duration
+	MaxBackoff     time.Duration
+	RequestTimeout time.Duration
 	// WatchTimeout is sent as the watch timeoutSeconds so the API server ends
 	// streams periodically; a client-side watchdog also aborts streams idle
 	// for longer than WatchTimeout plus a grace period (default 5m).
@@ -140,6 +146,15 @@ func WithReconnectBackoff(min, max time.Duration) Option {
 	}
 }
 
+// WithRequestTimeout sets the per-request timeout applied to unary HTTP requests (default 10s).
+func WithRequestTimeout(d time.Duration) Option {
+	return func(o *Options) {
+		if d > 0 {
+			o.RequestTimeout = d
+		}
+	}
+}
+
 // WithWatchTimeout sets the server-side watch timeoutSeconds and the basis of
 // the client-side stalled-stream watchdog (default 5m).
 func WithWatchTimeout(d time.Duration) Option {
@@ -189,6 +204,7 @@ func defaultRegistryOptions() Options {
 		NamespacePath:        defaultNamespacePath,
 		MinBackoff:           100 * time.Millisecond,
 		MaxBackoff:           5 * time.Second,
+		RequestTimeout:       defaultRequestTimeout,
 		WatchTimeout:         defaultWatchTimeout,
 		TokenRefreshInterval: defaultTokenRefreshInterval,
 	}
@@ -208,6 +224,9 @@ func New(opts ...Option) (*Registry, error) {
 	if o.Namespace == "" {
 		o.Namespace = "default"
 	}
+	if o.RequestTimeout <= 0 {
+		o.RequestTimeout = defaultRequestTimeout
+	}
 	if o.WatchTimeout <= 0 {
 		o.WatchTimeout = defaultWatchTimeout
 	}
@@ -225,6 +244,7 @@ func New(opts ...Option) (*Registry, error) {
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = o.Proxy
+		tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
@@ -300,7 +320,9 @@ func NewInCluster(opts ...Option) (*Registry, error) {
 }
 
 func (r *Registry) Ready(ctx context.Context) error {
-	resp, err := r.doGet(ctx, r.opts.APIServer+"/version")
+	reqCtx, cancel := r.unaryContext(ctx)
+	defer cancel()
+	resp, err := r.doGet(reqCtx, r.opts.APIServer+"/version")
 	if err != nil {
 		if _, ok := err.(*errors.Error); ok {
 			return err
@@ -308,9 +330,17 @@ func (r *Registry) Ready(ctx context.Context) error {
 		return errors.Wrap(errors.CodeUnavailable, "k8s API server unreachable", err).
 			WithRetryable(true)
 	}
-	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return errors.Wrap(errors.CodeUnavailable, "failed reading k8s /version response", readErr).
+			WithRetryable(true)
+	}
+	if len(raw) > maxResponseBytes {
+		return errors.Newf(errors.CodeResourceExhausted, "k8s /version response exceeded %d bytes", maxResponseBytes)
+	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return errors.Newf(errors.CodeUnavailable, "k8s /version returned HTTP %d", resp.StatusCode).
+		return errors.Newf(errors.CodeUnavailable, "k8s /version returned HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw)).
 			WithRetryable(resp.StatusCode >= 500)
 	}
 	return nil
@@ -323,6 +353,9 @@ func (r *Registry) Stop(context.Context) error {
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if r.client != nil {
+		r.client.CloseIdleConnections()
 	}
 	return nil
 }
@@ -342,6 +375,9 @@ func (r *Registry) Resolve(ctx context.Context, target string) ([]naming.Endpoin
 
 // Watch performs initial EndpointSlice List and streams incremental Watch updates with 410 Gone re-list recovery.
 func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Event, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ns, svc, portName := r.parseTarget(target)
 	if svc == "" {
 		return nil, errors.New(errors.CodeInvalidArgument, "k8s target service cannot be empty")
@@ -494,7 +530,8 @@ func (r *Registry) streamWatch(
 		return res
 	}
 	if resp.StatusCode != http.StatusOK {
-		res.err = fmt.Errorf("k8s watch HTTP %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorSnippetBytes+1))
+		res.err = fmt.Errorf("k8s watch HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw))
 		return res
 	}
 
@@ -562,8 +599,29 @@ func (r *Registry) streamWatch(
 	return res
 }
 
+func (r *Registry) unaryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := r.opts.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func truncateErrorSnippet(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > maxErrorSnippetBytes {
+		trimmed = trimmed[:maxErrorSnippetBytes]
+	}
+	return string(trimmed)
+}
+
 func (r *Registry) listSlices(ctx context.Context, ns, svc string) (*endpointSliceList, error) {
-	resp, err := r.doGet(ctx, r.buildSliceURL(ns, svc, false, ""))
+	reqCtx, cancel := r.unaryContext(ctx)
+	defer cancel()
+	resp, err := r.doGet(reqCtx, r.buildSliceURL(ns, svc, false, ""))
 	if err != nil {
 		if _, ok := err.(*errors.Error); ok {
 			return nil, err
@@ -571,12 +629,14 @@ func (r *Registry) listSlices(ctx context.Context, ns, svc string) (*endpointSli
 		return nil, errors.Wrap(errors.CodeUnavailable, "k8s EndpointSlice list request failed", err).
 			WithRetryable(true)
 	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	_ = resp.Body.Close()
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed reading k8s EndpointSlice response", err).
 			WithRetryable(true)
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, errors.Newf(errors.CodeResourceExhausted, "k8s EndpointSlice response exceeded %d bytes", maxResponseBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
 		code := errors.CodeUnavailable
@@ -587,7 +647,7 @@ func (r *Registry) listSlices(ctx context.Context, ns, svc string) (*endpointSli
 		} else if resp.StatusCode == http.StatusNotFound {
 			code = errors.CodeNotFound
 		}
-		return nil, errors.Newf(code, "k8s EndpointSlice list HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))).
+		return nil, errors.Newf(code, "k8s EndpointSlice list HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw)).
 			WithRetryable(code == errors.CodeUnavailable)
 	}
 
@@ -632,7 +692,7 @@ func (r *Registry) doGet(ctx context.Context, u string) (*http.Response, error) 
 	if err != nil || resp.StatusCode != http.StatusUnauthorized || !r.opts.tokenFromFile {
 		return resp, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorSnippetBytes))
 	_ = resp.Body.Close()
 	return send(true)
 }

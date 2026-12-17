@@ -78,7 +78,9 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 	// Sign v2 under the SAME CA as pool1? Actually sign v2 with same CA or swap pool2 + certV2!
 	// Even better: verify swapping certV1 -> certV2 with its matching pool2 updates BOTH client & server cleanly!
 	reloader := mtls.NewReloader(&certV1, pool1)
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", reloader.ServerTLSConfig(tls.RequireAndVerifyClientCert))
+	srvCfg := reloader.ServerTLSConfig(tls.RequireAndVerifyClientCert)
+	srvCfg.NextProtos = []string{"h2", "http/1.1"}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvCfg)
 	if err != nil {
 		t.Fatalf("tls.Listen failed: %v", err)
 	}
@@ -103,6 +105,10 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 					srvErr <- net.InvalidAddrError("expected TLS 1.3")
 					return
 				}
+				if state.NegotiatedProtocol != "h2" {
+					srvErr <- net.InvalidAddrError("expected ALPN h2 preserved by GetConfigForClient, got " + state.NegotiatedProtocol)
+					return
+				}
 				if len(state.PeerCertificates) == 0 {
 					srvErr <- net.InvalidAddrError("missing client peer cert")
 					return
@@ -113,8 +119,12 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 		}
 	}()
 
+	// Construct ONE live client *tls.Config upfront to prove dynamic CA rotation works without recreating it!
+	liveClientCfg := reloader.ClientTLSConfig("localhost")
+	liveClientCfg.NextProtos = []string{"h2"}
+
 	dialCheck := func(expectedSubject, expectedSerial string) {
-		c, err := tls.Dial("tcp", ln.Addr().String(), reloader.ClientTLSConfig("localhost"))
+		c, err := tls.Dial("tcp", ln.Addr().String(), liveClientCfg)
 		if err != nil {
 			t.Fatalf("tls.Dial failed: %v", err)
 		}
@@ -122,6 +132,9 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 		st := c.ConnectionState()
 		if st.Version != tls.VersionTLS13 {
 			t.Fatalf("expected TLS 1.3 on client, got %x", st.Version)
+		}
+		if st.NegotiatedProtocol != "h2" {
+			t.Fatalf("expected ALPN h2 on client, got %q", st.NegotiatedProtocol)
 		}
 		if st.PeerCertificates[0].SerialNumber.String() != expectedSerial {
 			t.Fatalf("expected peer cert serial %s, got %s", expectedSerial, st.PeerCertificates[0].SerialNumber)
@@ -140,7 +153,7 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 	}
 	dialCheck("spiffe://argos.local/ns/prod/sa/orders", "1001")
 
-	// Hot-swap server/client certificate AND CA atomically on live listener!
+	// Hot-swap server/client certificate AND CA atomically on live listener AND live client *tls.Config!
 	pool2, certV2Fresh := genSelfSignedCAAndLeaf(t, 2002, "spiffe://argos.local/ns/prod/sa/orders-v2")
 	_ = certV2
 	reloader.SwapClientCAs(pool2)
@@ -148,9 +161,61 @@ func TestMTLSReloaderTLS13HotSwapAndIdentity(t *testing.T) {
 
 	dialCheck("spiffe://argos.local/ns/prod/sa/orders-v2", "2002")
 
+	// A stale client pinned ONLY to pool1 must fail verification against pool2's server cert.
+	staleReloader := mtls.NewReloader(&certV2Fresh, pool1)
+	if c, err := tls.Dial("tcp", ln.Addr().String(), staleReloader.ClientTLSConfig("localhost")); err == nil {
+		_ = c.Close()
+		t.Fatal("expected dial with unrotated CA pool1 to fail against pool2 server cert")
+	}
+	// Drain expected server handshake error from the rejected dial.
 	select {
-	case err := <-srvErr:
-		t.Fatalf("server mTLS handshake error: %v", err)
+	case <-srvErr:
 	default:
+	}
+}
+
+func TestIdentityFromPeerCertSANPriorityAndEmptySubject(t *testing.T) {
+	t.Parallel()
+
+	crlURI, _ := url.Parse("https://ca.argos.local/crl")
+	spiffeURI, _ := url.Parse("spiffe://argos.local/ns/core/sa/billing")
+
+	// 1. SPIFFE URI wins even when not URIs[0] and populates claims["uri"] with SPIFFE ID.
+	idSpiffe := mtls.IdentityFromPeerCert(&x509.Certificate{
+		SerialNumber:   big.NewInt(77),
+		URIs:           []*url.URL{nil, crlURI, spiffeURI},
+		DNSNames:       []string{"billing.argos.local"},
+		EmailAddresses: []string{"billing@argos.local"},
+	})
+	if idSpiffe.Subject != spiffeURI.String() || idSpiffe.Claims["uri"] != spiffeURI.String() {
+		t.Fatalf("expected SPIFFE URI subject and claim, got %+v", idSpiffe)
+	}
+
+	// 2. Empty Subject with DNS SAN -> DNS SAN wins.
+	idDNS := mtls.IdentityFromPeerCert(&x509.Certificate{
+		SerialNumber:   big.NewInt(78),
+		DNSNames:       []string{"orders.prod.svc"},
+		EmailAddresses: []string{"orders@argos.local"},
+	})
+	if idDNS.Subject != "orders.prod.svc" {
+		t.Fatalf("expected DNS SAN subject, got %+v", idDNS)
+	}
+
+	// 3. Empty Subject with Email SAN -> Email SAN wins.
+	idEmail := mtls.IdentityFromPeerCert(&x509.Certificate{
+		SerialNumber:   big.NewInt(79),
+		EmailAddresses: []string{"ops@argos.local"},
+	})
+	if idEmail.Subject != "ops@argos.local" {
+		t.Fatalf("expected Email SAN subject, got %+v", idEmail)
+	}
+
+	// 4. Subject CommonName fallback when no SANs exist.
+	idCN := mtls.IdentityFromPeerCert(&x509.Certificate{
+		SerialNumber: big.NewInt(80),
+		Subject:      pkix.Name{CommonName: "legacy-cn"},
+	})
+	if idCN.Subject != "legacy-cn" {
+		t.Fatalf("expected CN fallback, got %+v", idCN)
 	}
 }

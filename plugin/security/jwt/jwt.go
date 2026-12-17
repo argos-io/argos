@@ -14,9 +14,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"math/big"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -44,6 +44,11 @@ const (
 	defaultFailureBackoff    = 1 * time.Second
 	defaultFailureBackoffMax = 1 * time.Minute
 	maxJWKSBodyBytes         = 4 << 20
+	// DefaultMaxTokenBytes caps raw inbound JWT string length (16 KiB) before parsing.
+	DefaultMaxTokenBytes = 16 << 10
+	// DelegationHeader is stripped from inbound metadata unless matched by verified JWT delegation.
+	DelegationHeader = "x-delegated-by"
+	minRSABits       = 2048
 )
 
 var defaultAllowedAlgs = []string{
@@ -159,6 +164,23 @@ func WithHTTPClient(c *http.Client) Option {
 	}
 }
 
+// WithProxy configures an explicit proxy selector for the default JWKS HTTP transport.
+// By default no proxy is used (HTTP_PROXY/HTTPS_PROXY environment variables are never read).
+func WithProxy(fn func(*http.Request) (*url.URL, error)) Option {
+	return func(a *Authenticator) {
+		a.proxy = fn
+	}
+}
+
+// WithMaxTokenBytes sets the maximum permitted raw JWT string size in bytes (default 16 KiB).
+func WithMaxTokenBytes(n int) Option {
+	return func(a *Authenticator) {
+		if n > 0 {
+			a.maxTokenBytes = n
+		}
+	}
+}
+
 // WithAllowedAlgs restricts accepted JWS signing algorithms (explicitly blocks "none" and unapproved algs).
 func WithAllowedAlgs(algs ...string) Option {
 	return func(a *Authenticator) {
@@ -217,10 +239,20 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// jwkKey pairs a decoded public key with its optional JWK "alg" constraint.
+type jwkKey struct {
+	pub any
+	alg string
+}
+
 // Authenticator verifies incoming Bearer/header JWT tokens and projects verified claims into *security.Identity.
 type Authenticator struct {
 	mu        sync.RWMutex
 	refreshMu sync.Mutex
+
+	// baseOpts stores programmatic Options (excluding dynamic config keys) so Reload
+	// rebuilds verifier state cleanly without stale fields left over from old configs.
+	baseOpts []Option
 
 	// Settings (applied by Options at construction and atomically replaced by Reload).
 	headerName        string
@@ -231,6 +263,8 @@ type Authenticator struct {
 	failureBackoff    time.Duration
 	failureBackoffMax time.Duration
 	httpClient        *http.Client
+	proxy             func(*http.Request) (*url.URL, error)
+	maxTokenBytes     int
 	allowedAlgs       []string
 	issuer            string
 	audiences         []string
@@ -240,7 +274,7 @@ type Authenticator struct {
 
 	// JWKS cache state.
 	jwksGen         uint64 // bumped whenever jwksURL changes so in-flight fetches for the old URL are discarded
-	jwksKeys        map[string]any
+	jwksKeys        map[string]jwkKey
 	jwksFetchedAt   time.Time // last successful fetch
 	lastRefreshAt   time.Time // last completed fetch attempt (unknown-kid cooldown anchor)
 	refreshFailures int       // consecutive failed fetches
@@ -251,34 +285,64 @@ var (
 	_ security.Authenticator = (*Authenticator)(nil)
 	_ plugin.Reloader        = (*Authenticator)(nil)
 	_ plugin.Inspector       = (*Authenticator)(nil)
+	_ plugin.Stopper         = (*Authenticator)(nil)
 	_ plugin.FilterProvider  = (*Authenticator)(nil)
 	_ plugin.FilterFactory   = (*Authenticator)(nil)
 )
 
-// NewAuthenticator creates an isolated JWT Authenticator instance.
-func NewAuthenticator(opts ...Option) (*Authenticator, error) {
-	a := &Authenticator{
+func newDefaultHTTPClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = proxy // nil by default: never read HTTP_PROXY/HTTPS_PROXY implicitly
+	tr.ResponseHeaderTimeout = 5 * time.Second
+	return &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
+	}
+}
+
+func newBareAuthenticator() *Authenticator {
+	return &Authenticator{
 		headerName:        defaultHeaderName,
 		staticKeys:        make(map[string]any),
-		jwksKeys:          make(map[string]any),
+		jwksKeys:          make(map[string]jwkKey),
 		jwksTTL:           defaultJWKSTTL,
 		refreshCooldown:   defaultRefreshCooldown,
 		failureBackoff:    defaultFailureBackoff,
 		failureBackoffMax: defaultFailureBackoffMax,
-		httpClient:        &http.Client{Timeout: 5 * time.Second},
+		maxTokenBytes:     DefaultMaxTokenBytes,
 		allowedAlgs:       slices.Clone(defaultAllowedAlgs),
 		rolePrefix:        "role:",
 		now:               time.Now,
 	}
+}
+
+// NewAuthenticator creates an isolated JWT Authenticator instance.
+func NewAuthenticator(opts ...Option) (*Authenticator, error) {
+	a := newBareAuthenticator()
+	a.baseOpts = slices.Clone(opts)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
 		}
 	}
+	if a.httpClient == nil {
+		a.httpClient = newDefaultHTTPClient(a.proxy)
+	}
 	if err := a.validateSettings(); err != nil {
 		return nil, err
 	}
 	return a, nil
+}
+
+// Stop closes idle JWKS HTTP transport connections.
+func (a *Authenticator) Stop(_ context.Context) error {
+	a.mu.RLock()
+	hc := a.httpClient
+	a.mu.RUnlock()
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+	return nil
 }
 
 // validateSettings enforces the configuration invariants shared by construction and Reload.
@@ -293,9 +357,19 @@ func (a *Authenticator) validateSettings() error {
 	}
 	hasHMACKey := false
 	for _, k := range a.staticKeys {
-		if _, ok := k.([]byte); ok {
+		switch tv := k.(type) {
+		case []byte:
 			hasHMACKey = true
-			break
+		case *rsa.PublicKey:
+			if tv == nil || tv.N == nil || tv.N.BitLen() < minRSABits {
+				return errors.Newf(errors.CodeInvalidArgument, "jwt: RSA verification key must be at least %d bits", minRSABits).
+					WithDomain(errors.DomainFramework)
+			}
+		case rsa.PublicKey:
+			if tv.N == nil || tv.N.BitLen() < minRSABits {
+				return errors.Newf(errors.CodeInvalidArgument, "jwt: RSA verification key must be at least %d bits", minRSABits).
+					WithDomain(errors.DomainFramework)
+			}
 		}
 	}
 	if hasHMACKey && !slices.ContainsFunc(a.allowedAlgs, func(alg string) bool { return strings.HasPrefix(alg, "HS") }) {
@@ -304,27 +378,6 @@ func (a *Authenticator) validateSettings() error {
 			WithRemediation("Add HS256 (or HS384/HS512) to allowed_algs, or remove hmac_secret / []byte static keys.")
 	}
 	return nil
-}
-
-// cloneSettingsLocked returns a detached Authenticator carrying a deep copy of a's settings.
-// Callers must hold a.mu.
-func (a *Authenticator) cloneSettingsLocked() *Authenticator {
-	return &Authenticator{
-		headerName:        a.headerName,
-		staticKeys:        maps.Clone(a.staticKeys),
-		jwksURL:           a.jwksURL,
-		jwksTTL:           a.jwksTTL,
-		refreshCooldown:   a.refreshCooldown,
-		failureBackoff:    a.failureBackoff,
-		failureBackoffMax: a.failureBackoffMax,
-		httpClient:        a.httpClient,
-		allowedAlgs:       slices.Clone(a.allowedAlgs),
-		issuer:            a.issuer,
-		audiences:         slices.Clone(a.audiences),
-		leeway:            a.leeway,
-		rolePrefix:        a.rolePrefix,
-		now:               a.now,
-	}
 }
 
 // applySettingsLocked copies every setting from src into a. Callers must hold a.mu for writing.
@@ -337,6 +390,8 @@ func (a *Authenticator) applySettingsLocked(src *Authenticator) {
 	a.failureBackoff = src.failureBackoff
 	a.failureBackoffMax = src.failureBackoffMax
 	a.httpClient = src.httpClient
+	a.proxy = src.proxy
+	a.maxTokenBytes = src.maxTokenBytes
 	a.allowedAlgs = src.allowedAlgs
 	a.issuer = src.issuer
 	a.audiences = src.audiences
@@ -358,6 +413,7 @@ type rawConfig struct {
 	AllowedAlgs           stringList    `json:"allowed_algs" yaml:"allowed_algs"`
 	Leeway                durationValue `json:"leeway" yaml:"leeway"`
 	HMACSecret            string        `json:"hmac_secret" yaml:"hmac_secret"`
+	MaxTokenBytes         int           `json:"max_token_bytes" yaml:"max_token_bytes"`
 }
 
 func decodeConfig(cfg config.Decoder) (rawConfig, error) {
@@ -372,6 +428,13 @@ func decodeConfig(cfg config.Decoder) (rawConfig, error) {
 // options converts present (non-empty) configuration keys into Options; absent keys yield no Option.
 func (r rawConfig) options() ([]Option, error) {
 	var opts []Option
+	if r.MaxTokenBytes < 0 {
+		return nil, errors.New(errors.CodeInvalidArgument, "jwt: max_token_bytes must not be negative").
+			WithDomain(errors.DomainFramework)
+	}
+	if r.MaxTokenBytes > 0 {
+		opts = append(opts, WithMaxTokenBytes(r.MaxTokenBytes))
+	}
 	if r.Header != "" {
 		opts = append(opts, WithHeaderName(r.Header))
 	}
@@ -485,7 +548,7 @@ func (v durationValue) parse(key string) (time.Duration, bool, error) {
 }
 
 // stringList accepts either a JSON/YAML list of strings or a single comma-separated string
-// (the natural shape of ARGOS_* environment variables and --set flags).
+// (the natural shape of --set flags).
 type stringList []string
 
 func (l *stringList) UnmarshalJSON(b []byte) error {
@@ -513,35 +576,50 @@ func (l *stringList) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+func allHSAlgs(algs []string) bool {
+	if len(algs) == 0 {
+		return false
+	}
+	for _, a := range algs {
+		if !strings.HasPrefix(a, "HS") {
+			return false
+		}
+	}
+	return true
+}
+
 // NewFromConfig builds a JWT Authenticator from scoped configuration keys under security.jwt.
 func NewFromConfig(ctx context.Context, cfg config.Decoder, extra ...Option) (*Authenticator, error) {
-	var opts []Option
+	var cfgOpts []Option
 	if cfg != nil {
 		raw, err := decodeConfig(cfg)
 		if err != nil {
 			return nil, err
 		}
-		if opts, err = raw.options(); err != nil {
+		if cfgOpts, err = raw.options(); err != nil {
 			return nil, err
 		}
 	}
-	opts = append(opts, extra...)
-	a, err := NewAuthenticator(opts...)
+	allOpts := make([]Option, 0, len(cfgOpts)+len(extra))
+	allOpts = append(allOpts, cfgOpts...)
+	allOpts = append(allOpts, extra...)
+	a, err := NewAuthenticator(allOpts...)
 	if err != nil {
 		return nil, err
 	}
+	// Record only programmatic extra options as baseOpts so Reload rebuilds cleanly from
+	// defaults + extra + new cfg (clearing omitted config fields like hmac_secret/issuer/audiences).
+	a.baseOpts = slices.Clone(extra)
 	if ctx != nil && a.jwksURL != "" && len(a.staticKeys) == 0 {
 		_ = a.RefreshJWKS(ctx)
 	}
 	return a, nil
 }
 
-// Reload applies runtime-reloadable verification settings with the same parsing and validation
-// as NewFromConfig. Keys absent from cfg keep their current value; list keys (audiences,
-// allowed_algs) replace the current list. An invalid configuration is rejected without
-// changing any setting. When jwks_url changes, keys cached from the previous endpoint are
-// discarded (never served stale for the new issuer) and the new endpoint is fetched; a fetch
-// failure is returned but the new settings stay applied and keys are fetched lazily later.
+// Reload rebuilds runtime verification settings cleanly from initial programmatic baseOpts
+// plus the newly decoded cfg, so cleared fields (hmac_secret, issuer, audiences, jwks_url)
+// and HMAC <-> JWKS mode switches take effect without stale state. An invalid configuration
+// is rejected atomically without mutating live settings.
 func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	if cfg == nil {
 		return nil
@@ -550,18 +628,58 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	if err != nil {
 		return err
 	}
-	opts, err := raw.options()
+	cfgOpts, err := raw.options()
 	if err != nil {
 		return err
 	}
 
 	a.mu.Lock()
-	cand := a.cloneSettingsLocked()
-	if len(raw.Audiences) > 0 {
+	cand := newBareAuthenticator()
+	cand.httpClient = a.httpClient
+	for _, opt := range a.baseOpts {
+		if opt != nil {
+			opt(cand)
+		}
+	}
+	if cand.httpClient == nil {
+		cand.httpClient = newDefaultHTTPClient(cand.proxy)
+	}
+
+	_, hasJWKS := cfg.Get("jwks_url")
+	_, hasHMAC := cfg.Get("hmac_secret")
+	_, hasIssuer := cfg.Get("issuer")
+	_, hasAud := cfg.Get("audiences")
+	_, hasAlgs := cfg.Get("allowed_algs")
+
+	if hasIssuer && strings.TrimSpace(raw.Issuer) == "" {
+		cand.issuer = ""
+	}
+	if hasAud {
 		cand.audiences = nil
 	}
-	for _, opt := range opts {
-		opt(cand)
+	if hasHMAC && raw.HMACSecret == "" {
+		delete(cand.staticKeys, "")
+	}
+	if hasJWKS && strings.TrimSpace(raw.JWKSURL) == "" {
+		cand.jwksURL = ""
+	}
+	// Mode switches when constructed directly via NewAuthenticator(baseOpts...):
+	if strings.TrimSpace(raw.JWKSURL) != "" && !hasHMAC {
+		if _, isBytes := cand.staticKeys[""].([]byte); isBytes {
+			delete(cand.staticKeys, "")
+			if !hasAlgs && allHSAlgs(cand.allowedAlgs) {
+				cand.allowedAlgs = slices.Clone(defaultAllowedAlgs)
+			}
+		}
+	}
+	if raw.HMACSecret != "" && !hasJWKS {
+		cand.jwksURL = ""
+	}
+
+	for _, opt := range cfgOpts {
+		if opt != nil {
+			opt(cand)
+		}
 	}
 	if err := cand.validateSettings(); err != nil {
 		a.mu.Unlock()
@@ -571,15 +689,16 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	a.applySettingsLocked(cand)
 	if urlChanged {
 		a.jwksGen++
-		a.jwksKeys = make(map[string]any)
+		a.jwksKeys = make(map[string]jwkKey)
 		a.jwksFetchedAt = time.Time{}
 		a.lastRefreshAt = time.Time{}
 		a.refreshFailures = 0
 		a.nextRefreshAt = time.Time{}
 	}
+	hasNewURL := a.jwksURL != ""
 	a.mu.Unlock()
 
-	if urlChanged {
+	if urlChanged && hasNewURL {
 		return a.RefreshJWKS(ctx)
 	}
 	return nil
@@ -597,6 +716,7 @@ func (a *Authenticator) Inspect() any {
 		"jwks_cached_kids":      len(a.jwksKeys),
 		"jwks_refresh_failures": a.refreshFailures,
 		"static_kids":           len(a.staticKeys),
+		"max_token_bytes":       a.maxTokenBytes,
 		"allowed_algs":          slices.Clone(a.allowedAlgs),
 		"issuer":                a.issuer,
 		"audiences":             slices.Clone(a.audiences),
@@ -655,7 +775,7 @@ func (a *Authenticator) failureDelayLocked() time.Duration {
 	return min(d, limit)
 }
 
-func fetchJWKS(ctx context.Context, client *http.Client, url string) (map[string]any, error) {
+func fetchJWKS(ctx context.Context, client *http.Client, url string) (map[string]jwkKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeInternal, "jwt: build JWKS request", err).
@@ -693,6 +813,7 @@ func fetchJWKS(ctx context.Context, client *http.Client, url string) (map[string
 func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]string) (*security.Identity, error) {
 	a.mu.RLock()
 	headerName := a.headerName
+	maxTokenBytes := a.maxTokenBytes
 	allowedAlgs := slices.Clone(a.allowedAlgs)
 	issuer := a.issuer
 	audiences := slices.Clone(a.audiences)
@@ -707,11 +828,17 @@ func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]stri
 			WithDomain(errors.DomainFramework).
 			WithRemediation("Provide a valid Bearer JWT in the authorization metadata header.")
 	}
+	if maxTokenBytes > 0 && len(rawToken) > maxTokenBytes {
+		return nil, errors.Newf(errors.CodeUnauthenticated, "JWT token exceeds maximum size of %d bytes", maxTokenBytes).
+			WithDomain(errors.DomainFramework).
+			WithRemediation("Reduce JWT claim payload size or increase max_token_bytes.")
+	}
 
 	parserOpts := []jwtlib.ParserOption{
 		jwtlib.WithValidMethods(allowedAlgs),
 		jwtlib.WithTimeFunc(nowFn),
 		jwtlib.WithExpirationRequired(),
+		jwtlib.WithIssuedAt(),
 	}
 	if issuer != "" {
 		parserOpts = append(parserOpts, jwtlib.WithIssuer(issuer))
@@ -737,7 +864,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, meta map[string][]stri
 				WithDomain(errors.DomainFramework)
 		}
 		kid, _ := t.Header["kid"].(string)
-		return a.lookupVerificationKey(ctx, kid)
+		return a.lookupVerificationKey(ctx, kid, alg)
 	}, parserOpts...)
 	if err != nil || tok == nil || !tok.Valid {
 		// Propagate explicit unavailable JWKS errors as Unavailable rather than masking upstream outages.
@@ -775,7 +902,15 @@ func (a *Authenticator) jwksFreshLocked(now time.Time) bool {
 	return !a.jwksFetchedAt.IsZero() && now.Sub(a.jwksFetchedAt) < a.jwksTTL
 }
 
-func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (any, error) {
+func verifyJWKAlg(jk jwkKey, kid, tokenAlg string) (any, error) {
+	if jk.alg != "" && jk.alg != tokenAlg {
+		return nil, errors.Newf(errors.CodeUnauthenticated, "JWT alg %q does not match JWK alg %q for kid %q", tokenAlg, jk.alg, kid).
+			WithDomain(errors.DomainFramework)
+	}
+	return jk.pub, nil
+}
+
+func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid, tokenAlg string) (any, error) {
 	// 1. Static keys checked first, then a fresh JWKS cache hit (read-lock fast path).
 	a.mu.RLock()
 	if key, ok := findKey(a.staticKeys, kid); ok {
@@ -787,9 +922,9 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 		return nil, errUnknownKid(kid)
 	}
 	if a.jwksFreshLocked(a.now()) {
-		if key, ok := findKey(a.jwksKeys, kid); ok {
+		if jk, ok := findKey(a.jwksKeys, kid); ok {
 			a.mu.RUnlock()
-			return key, nil
+			return verifyJWKAlg(jk, kid, tokenAlg)
 		}
 	}
 	a.mu.RUnlock()
@@ -811,7 +946,7 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 	a.mu.RUnlock()
 
 	if fresh && found {
-		return cached, nil
+		return verifyJWKAlg(cached, kid, tokenAlg)
 	}
 	if fresh && (recentlyRefreshed || backoffLeft > 0) {
 		// Within TTL the cached set is authoritative; don't let unknown kids hammer the endpoint.
@@ -820,14 +955,14 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 	if backoffLeft > 0 {
 		// Stale cache during failure backoff: serve the last good key if we have it.
 		if found {
-			return cached, nil
+			return verifyJWKAlg(cached, kid, tokenAlg)
 		}
 		return nil, errKeysUnavailable(backoffLeft)
 	}
 
 	if err := a.RefreshJWKS(ctx); err != nil {
 		if found {
-			return cached, nil // stale-if-error
+			return verifyJWKAlg(cached, kid, tokenAlg) // stale-if-error
 		}
 		if fresh {
 			return nil, errUnknownKid(kid)
@@ -843,15 +978,16 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid string) (
 
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if key, ok := findKey(a.jwksKeys, kid); ok {
-		return key, nil
+	if jk, ok := findKey(a.jwksKeys, kid); ok {
+		return verifyJWKAlg(jk, kid, tokenAlg)
 	}
 	return nil, errUnknownKid(kid)
 }
 
-func findKey(keys map[string]any, kid string) (any, bool) {
+func findKey[V any](keys map[string]V, kid string) (V, bool) {
+	var zero V
 	if len(keys) == 0 {
-		return nil, false
+		return zero, false
 	}
 	if key, ok := keys[kid]; ok {
 		return key, true
@@ -861,7 +997,7 @@ func findKey(keys map[string]any, kid string) (any, bool) {
 			return only, true
 		}
 	}
-	return nil, false
+	return zero, false
 }
 
 // Filters implements plugin.FilterProvider so JWT auth can attach declaratively via app.App.
@@ -882,7 +1018,52 @@ func (a *Authenticator) NewFilter(_ context.Context, _ config.Decoder) (pipeline
 	return ServerInterceptor(a), nil
 }
 
-// ServerInterceptor enforces JWT authentication on Unary and Stream calls and injects security.Identity into Context.
+func hasUntrustedDelegationHeader(meta map[string][]string, id *security.Identity) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	found := false
+	for k := range meta {
+		if strings.EqualFold(k, DelegationHeader) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if id == nil || id.DelegatedBy == "" {
+		return true
+	}
+	return strings.TrimSpace(lookupHeader(meta, DelegationHeader)) != id.DelegatedBy
+}
+
+func stripHeaderClone(meta message.Metadata, name string) message.Metadata {
+	cp := meta.Clone()
+	for k := range cp {
+		if strings.EqualFold(k, name) {
+			delete(cp, k)
+		}
+	}
+	return cp
+}
+
+type sanitizedStream struct {
+	pipeline.Stream
+	meta message.Metadata
+}
+
+func (s *sanitizedStream) Meta() message.Metadata { return s.meta }
+func (s *sanitizedStream) Unwrap() pipeline.Stream { return s.Stream }
+func (s *sanitizedStream) Close() error {
+	if cl, ok := s.Stream.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
+
+// ServerInterceptor enforces JWT authentication on Unary and Stream calls, strips untrusted
+// inbound x-delegated-by metadata headers, and injects security.Identity into Context.
 func ServerInterceptor(auth security.Authenticator) pipeline.Interceptor {
 	return pipeline.FuncInterceptor{
 		Unary: func(next pipeline.Handler) pipeline.Handler {
@@ -894,6 +1075,10 @@ func ServerInterceptor(auth security.Authenticator) pipeline.Interceptor {
 				id, err := auth.Authenticate(ctx, meta)
 				if err != nil {
 					return nil, err
+				}
+				if req != nil && hasUntrustedDelegationHeader(req.Meta, id) {
+					req = req.Clone()
+					req.Meta = stripHeaderClone(req.Meta, DelegationHeader)
 				}
 				return next(security.WithIdentity(ctx, id), req)
 			}
@@ -910,6 +1095,9 @@ func ServerInterceptor(auth security.Authenticator) pipeline.Interceptor {
 				}
 				idCtx := security.WithIdentity(ctx, id)
 				if s != nil {
+					if hasUntrustedDelegationHeader(meta, id) {
+						s = &sanitizedStream{Stream: s, meta: stripHeaderClone(s.Meta(), DelegationHeader)}
+					}
 					s = pipeline.WithStreamContext(s, idCtx)
 				}
 				return next(idCtx, s)
@@ -1077,7 +1265,7 @@ type jwkEntry struct {
 	Y   string `json:"y"`
 }
 
-func parseJWKS(data []byte) (map[string]any, error) {
+func parseJWKS(data []byte) (map[string]jwkKey, error) {
 	// Decode entries individually so one key with unexpected field types is skipped like any other
 	// malformed key instead of invalidating the whole document.
 	var doc struct {
@@ -1087,7 +1275,7 @@ func parseJWKS(data []byte) (map[string]any, error) {
 		return nil, errors.Wrap(errors.CodeUnavailable, "jwt: decode JWKS JSON", err).
 			WithDomain(errors.DomainProtocol)
 	}
-	out := make(map[string]any, len(doc.Keys))
+	out := make(map[string]jwkKey, len(doc.Keys))
 	for _, rawEntry := range doc.Keys {
 		var entry jwkEntry
 		if err := json.Unmarshal(rawEntry, &entry); err != nil {
@@ -1096,13 +1284,13 @@ func parseJWKS(data []byte) (map[string]any, error) {
 		if entry.Use != "" && entry.Use != "sig" {
 			continue
 		}
-		// Unsupported kty/crv (e.g. "oct", X25519, future types) or malformed key material only
-		// disqualifies that entry; the remaining keys of a mixed JWKS stay usable.
+		// Unsupported kty/crv (e.g. "oct", X25519, future types), weak RSA keys (< 2048 bits), or
+		// malformed key material only disqualifies that entry; remaining keys stay usable.
 		pub, err := decodeJWK(entry)
 		if err != nil || pub == nil {
 			continue
 		}
-		out[entry.Kid] = pub
+		out[entry.Kid] = jwkKey{pub: pub, alg: strings.TrimSpace(entry.Alg)}
 	}
 	if len(doc.Keys) > 0 && len(out) == 0 {
 		return nil, errors.Newf(errors.CodeUnavailable, "jwt: JWKS contains %d keys but none is a usable signing key", len(doc.Keys)).
@@ -1129,8 +1317,12 @@ func decodeJWK(entry jwkEntry) (any, error) {
 		if eInt < 2 || eInt > uint64(^uint(0)>>1) {
 			return nil, fmt.Errorf("invalid RSA exponent value")
 		}
+		n := new(big.Int).SetBytes(nBytes)
+		if n.BitLen() < minRSABits {
+			return nil, fmt.Errorf("RSA modulus too small (%d bits < %d)", n.BitLen(), minRSABits)
+		}
 		return &rsa.PublicKey{
-			N: new(big.Int).SetBytes(nBytes),
+			N: n,
 			E: int(eInt),
 		}, nil
 

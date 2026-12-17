@@ -15,7 +15,6 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/naming"
 	"github.com/argos-io/argos/core/pipeline"
-	"github.com/argos-io/argos/core/protocol/envelope5"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/transport"
 	connectcodec "github.com/argos-io/argos/plugin/codec/connect"
@@ -112,8 +111,12 @@ func TestConnectConformanceAndMatchAndTimeout(t *testing.T) {
 		t.Fatal("should not match application/grpc")
 	}
 
-	if _, ok := p.NewFramerForHead(transport.StreamHead{Headers: message.Metadata{"content-type": []string{"application/connect+json"}}}).(envelope5.Framer); !ok {
-		t.Fatal("expected envelope5.Framer for application/connect+json")
+	sf := p.NewFramerForHead(transport.StreamHead{Headers: message.Metadata{"content-type": []string{"application/connect+json"}}})
+	if sf.Name() != "envelope5" {
+		t.Fatalf("expected envelope5 framer for application/connect+json, got %q", sf.Name())
+	}
+	if _, ok := sf.(transport.ByteStreamFramer); !ok {
+		t.Fatal("expected Connect streaming framer to implement transport.ByteStreamFramer")
 	}
 	if p.NewFramerForHead(transport.StreamHead{Headers: message.Metadata{"content-type": []string{"application/json"}}}).Name() != "wholebody" {
 		t.Fatal("expected wholebody framer for application/json")

@@ -4,6 +4,7 @@ package pipeline
 
 import (
 	"context"
+	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -350,8 +351,12 @@ func (c *FilterChain) Specs() []FilterSpec {
 	return out
 }
 
-// Resolve returns the ordered slice of Interceptors matching info from the current snapshot cache.
+// Resolve returns a copy of the ordered slice of Interceptors matching info from the current snapshot cache.
 func (c *FilterChain) Resolve(info CallInfo) []Interceptor {
+	return slices.Clone(c.resolve(info))
+}
+
+func (c *FilterChain) resolve(info CallInfo) []Interceptor {
 	if c == nil {
 		return nil
 	}
@@ -365,9 +370,9 @@ func (c *FilterChain) Resolve(info CallInfo) []Interceptor {
 	}
 	key := filterCacheKey{
 		stage:      info.Stage,
-		protocol:   strings.ToLower(info.Protocol),
-		service:    strings.Trim(info.Service, "/"),
-		method:     strings.Trim(info.Method, "/"),
+		protocol:   strings.ToLower(strings.TrimSpace(info.Protocol)),
+		service:    strings.Trim(strings.TrimSpace(info.Service), "/"),
+		method:     strings.Trim(strings.TrimSpace(info.Method), "/"),
 		pattern:    info.Pattern,
 		sideEffect: se,
 	}
@@ -396,7 +401,7 @@ func (c *FilterChain) WrapUnary(info CallInfo, h Handler) Handler {
 	if h == nil || c == nil {
 		return h
 	}
-	ints := c.Resolve(info)
+	ints := c.resolve(info)
 	if len(ints) == 0 {
 		return h
 	}
@@ -411,7 +416,7 @@ func (c *FilterChain) WrapStream(info CallInfo, h StreamHandler) StreamHandler {
 	if c == nil {
 		return wrapStreamContext(h)
 	}
-	ints := c.Resolve(info)
+	ints := c.resolve(info)
 	if len(ints) == 0 {
 		return wrapStreamContext(h)
 	}
@@ -486,6 +491,15 @@ type hookedStream struct {
 	Stream
 	onRecv func(ctx context.Context, msg *message.Envelope, err error) (*message.Envelope, error)
 	onSend func(ctx context.Context, msg *message.Envelope) (*message.Envelope, error)
+}
+
+func (h *hookedStream) Unwrap() Stream { return h.Stream }
+
+func (h *hookedStream) Close() error {
+	if cl, ok := h.Stream.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
 }
 
 func (h *hookedStream) Recv() (*message.Envelope, error) {

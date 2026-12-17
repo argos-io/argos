@@ -7,6 +7,7 @@ import (
 	"context"
 	stderrors "errors"
 	"maps"
+	"math"
 	"sync"
 	"time"
 
@@ -205,7 +206,7 @@ func normalize(policy Policy) Policy {
 	if policy.MinRequests <= 0 {
 		policy.MinRequests = 10
 	}
-	if policy.FailureRatio <= 0 || policy.FailureRatio > 1 {
+	if math.IsNaN(policy.FailureRatio) || policy.FailureRatio <= 0 || policy.FailureRatio > 1 {
 		policy.FailureRatio = 0.5
 	}
 	if policy.OpenTimeout <= 0 {
@@ -230,9 +231,9 @@ func normalize(policy Policy) Policy {
 // Changing Scope discards tracked circuits because their keys are no longer comparable.
 func (b *Breaker) UpdatePolicy(policy Policy) {
 	policy = normalize(policy)
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 	if policy.Scope != b.policy.Scope {
 		b.entries = make(map[string]*entry)
 		b.lru = list.New()
@@ -344,9 +345,9 @@ func (b *Breaker) getOrCreateLocked(key string, now time.Time) *entry {
 
 // StateOf returns the current State for key (taking Open -> HalfOpen cooldown expiry into account).
 func (b *Breaker) StateOf(key string) State {
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 	e, ok := b.entries[key]
 	if !ok {
 		return StateClosed
@@ -383,11 +384,7 @@ func (b *Breaker) Acquire(key string) (record func(error), err error) {
 	shouldTrip := b.policy.ShouldTrip
 	b.mu.Unlock()
 	return func(callErr error) {
-		if shouldTrip(callErr) {
-			p.finish(outcomeFailure)
-		} else {
-			p.finish(outcomeSuccess)
-		}
+		p.finish(classify(nil, shouldTrip, callErr))
 	}, nil
 }
 
@@ -403,9 +400,9 @@ func (b *Breaker) acquire(key string) (*permit, error) {
 	if key == "" {
 		key = "default"
 	}
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 
 	e := b.getOrCreateLocked(key, now)
 	switch e.state {
@@ -437,9 +434,9 @@ func (b *Breaker) acquire(key string) (*permit, error) {
 }
 
 func (b *Breaker) complete(p *permit, out outcome) {
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 	e, ok := b.entries[p.key]
 	if !ok || e.gen != p.gen {
 		// Stale: the circuit transitioned (or was reset) after this call was admitted.
@@ -456,13 +453,10 @@ func (b *Breaker) Record(key string, err error) {
 	if key == "" {
 		key = "default"
 	}
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := outcomeSuccess
-	if b.policy.ShouldTrip(err) {
-		out = outcomeFailure
-	}
+	now := time.Now()
+	out := classify(nil, b.policy.ShouldTrip, err)
 	b.applyLocked(b.getOrCreateLocked(key, now), now, out)
 }
 
@@ -496,10 +490,20 @@ func (b *Breaker) applyLocked(e *entry, now time.Time, out outcome) {
 	}
 }
 
+func isCanceled(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && stderrors.Is(ctx.Err(), context.Canceled) {
+		return true
+	}
+	return stderrors.Is(err, context.Canceled) || errors.CodeOf(err) == errors.CodeCanceled
+}
+
 // classify maps a completed call to an outcome. Cancellation initiated by the caller's
-// own context is neutral: it carries no signal about backend health.
+// own context or CodeCanceled is neutral: it carries no signal about backend health.
 func classify(ctx context.Context, shouldTrip func(error) bool, err error) outcome {
-	if err != nil && stderrors.Is(ctx.Err(), context.Canceled) {
+	if isCanceled(ctx, err) {
 		return outcomeNeutral
 	}
 	if shouldTrip(err) {
@@ -576,9 +580,9 @@ func (b *Breaker) keyFrom(ctx context.Context, req *message.Envelope) string {
 
 // Inspect returns a thread-safe snapshot of all tracked circuits for /introspect/governance.
 func (b *Breaker) Inspect() any {
-	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 	b.evictLocked(now)
 	bid := b.bucketIDLocked(now)
 	out := make(map[string]CircuitSnapshot, len(b.entries))
@@ -603,12 +607,29 @@ func (b *Breaker) Inspect() any {
 	}
 }
 
+var breakerConfigSchema = []byte(`{
+  "type": "object",
+  "properties": {
+    "window": {"type": "string", "description": "Rolling statistical window duration (e.g. \"10s\")."},
+    "buckets": {"type": "integer", "default": 10, "description": "Number of sub-buckets spanning the rolling window."},
+    "min_requests": {"type": "integer", "description": "Minimum request volume before evaluating failure_ratio."},
+    "failure_ratio": {"type": "number", "description": "Failure ratio threshold in [0, 1] tripping the circuit."},
+    "open_timeout": {"type": "string", "description": "Cooldown duration in Open state before probing Half-Open (e.g. \"5s\")."},
+    "half_open_max_probes": {"type": "integer", "description": "Maximum concurrent probe requests allowed in Half-Open state."},
+    "max_keys": {"type": "integer", "default": 10000, "description": "Maximum tracked circuit keys before LRU eviction."},
+    "idle_ttl": {"type": "string", "default": "10m0s", "description": "Idle TTL after which inactive non-open circuit keys are evicted."},
+    "scope": {"type": "string", "default": "logical", "description": "Circuit tracking scope (\"logical\" or \"endpoint\")."}
+  }
+}`)
+
 // Descriptor returns the static plugin.Descriptor registering the standard breaker filter factory.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindInterceptor, Name: "breaker"},
-		Version:     "0.1.0",
-		Description: "Standard zero-dep rolling-window circuit breaker filter",
+		Ref:          plugin.Ref{Kind: plugin.KindInterceptor, Name: "breaker"},
+		Version:      "0.1.0",
+		Description:  "Standard zero-dep rolling-window circuit breaker filter",
+		ConfigPrefix: "interceptor.breaker",
+		ConfigSchema: append([]byte(nil), breakerConfigSchema...),
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			p, err := policyFromDecoder(Policy{}, cfg)
 			if err != nil {

@@ -216,30 +216,45 @@ func (e *Error) Clone() *Error {
 
 func (e *Error) WithDomain(d Domain) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	cp.Domain = d
 	return cp
 }
 
 func (e *Error) WithRetryable(retryable bool) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	cp.Retryable = retryable
 	return cp
 }
 
 func (e *Error) WithRetryAfter(d time.Duration) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	cp.RetryAfter = d
 	return cp
 }
 
 func (e *Error) WithRemediation(hint string) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	cp.Remediation = hint
 	return cp
 }
 
 func (e *Error) WithDetails(details ...Detail) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	for _, d := range details {
 		cp.Details = append(cp.Details, d.Clone())
 	}
@@ -248,6 +263,9 @@ func (e *Error) WithDetails(details ...Detail) *Error {
 
 func (e *Error) WithCause(cause error) *Error {
 	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
 	cp.Cause = cause
 	return cp
 }

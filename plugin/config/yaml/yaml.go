@@ -8,6 +8,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 
 	"github.com/argos-io/argos/core/app"
@@ -64,7 +65,10 @@ func (Parser) Parse(data []byte) (map[string]any, error) {
 	if raw == nil {
 		return map[string]any{}, nil
 	}
-	norm := normalizeValue(raw)
+	norm, err := normalizeValue(raw)
+	if err != nil {
+		return nil, err
+	}
 	root, ok := norm.(map[string]any)
 	if !ok {
 		return nil, errors.New(errors.CodeInvalidArgument, "YAML config root must be a mapping object").
@@ -111,27 +115,72 @@ func readFileLimited(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func normalizeValue(v any) any {
+func validateScalar(v any) error {
+	switch f := v.(type) {
+	case float64:
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.Newf(errors.CodeInvalidArgument, "YAML config float value %v must be finite", f).
+				WithDomain(errors.DomainFramework)
+		}
+	case float32:
+		f64 := float64(f)
+		if math.IsNaN(f64) || math.IsInf(f64, 0) {
+			return errors.Newf(errors.CodeInvalidArgument, "YAML config float value %v must be finite", f).
+				WithDomain(errors.DomainFramework)
+		}
+	}
+	return nil
+}
+
+func normalizeValue(v any) (any, error) {
 	switch tv := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
-			out[k] = normalizeValue(val)
+			nv, err := normalizeValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = nv
 		}
-		return out
+		return out, nil
 	case map[any]any:
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
-			out[fmt.Sprint(k)] = normalizeValue(val)
+			if k == nil {
+				return nil, errors.New(errors.CodeInvalidArgument, "YAML config mapping key cannot be null").
+					WithDomain(errors.DomainFramework)
+			}
+			if err := validateScalar(k); err != nil {
+				return nil, err
+			}
+			sk := fmt.Sprint(k)
+			if _, dup := out[sk]; dup {
+				return nil, errors.Newf(errors.CodeInvalidArgument,
+					"duplicate YAML config key %q after string normalization", sk).
+					WithDomain(errors.DomainFramework)
+			}
+			nv, err := normalizeValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[sk] = nv
 		}
-		return out
+		return out, nil
 	case []any:
 		out := make([]any, len(tv))
 		for i, item := range tv {
-			out[i] = normalizeValue(item)
+			nv, err := normalizeValue(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = nv
 		}
-		return out
+		return out, nil
 	default:
-		return v
+		if err := validateScalar(v); err != nil {
+			return nil, err
+		}
+		return v, nil
 	}
 }

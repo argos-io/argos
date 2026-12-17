@@ -6,18 +6,23 @@ package httptransport
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	stderrors "errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/transport"
 )
 
@@ -82,8 +87,7 @@ type ServerTransport struct {
 	closed     bool
 }
 
-// Listen binds an HTTP ServerTransport immediately to address (e.g. "127.0.0.1:0").
-func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
+func newServerTransport(opts ...ServerOption) *ServerTransport {
 	s := &ServerTransport{
 		enableH1:          true,
 		enableH2:          true,
@@ -97,9 +101,21 @@ func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
 			opt(s)
 		}
 	}
+	return s
+}
+
+func (s *ServerTransport) bind(address string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New(errors.CodeFailedPrecondition, "http ServerTransport is closed")
+	}
+	if s.listener != nil {
+		return nil
+	}
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
-		return nil, errors.Wrap(errors.CodeUnavailable, "failed to listen HTTP address", err)
+		return errors.Wrap(errors.CodeUnavailable, "failed to listen HTTP address", err)
 	}
 	if s.tlsConfig != nil {
 		// Serve() over a raw tls.Listener does not configure ALPN the way
@@ -119,25 +135,41 @@ func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
 		ln = tls.NewListener(ln, cfg)
 	}
 	s.listener = ln
+	return nil
+}
+
+// Listen binds an HTTP ServerTransport immediately to address (e.g. "127.0.0.1:0").
+func Listen(address string, opts ...ServerOption) (*ServerTransport, error) {
+	s := newServerTransport(opts...)
+	if err := s.bind(address); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *ServerTransport) Addr() string {
-	if s.listener == nil {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
 		return ""
 	}
-	return s.listener.Addr().String()
+	return ln.Addr().String()
 }
 
 func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
-	if s.listener == nil {
+	s.mu.Lock()
+	ln := s.listener
+	tlsCfg := s.tlsConfig
+	s.mu.Unlock()
+	if ln == nil {
 		return errors.New(errors.CodeFailedPrecondition, "http ServerTransport listener is nil")
 	}
 
 	var p http.Protocols
 	p.SetHTTP1(s.enableH1)
 	p.SetHTTP2(s.enableH2)
-	if s.tlsConfig == nil {
+	if tlsCfg == nil {
 		p.SetUnencryptedHTTP2(s.enableH2C)
 	}
 
@@ -189,7 +221,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	srv := &http.Server{
 		Handler:           handler,
 		Protocols:         &p,
-		TLSConfig:         s.tlsConfig,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: max(s.readHeaderTimeout, 0),
 		IdleTimeout:       max(s.idleTimeout, 0),
 		MaxHeaderBytes:    s.maxHeaderBytes,
@@ -211,7 +243,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	stopWatch := context.AfterFunc(ctx, s.forceStop)
 	defer stopWatch()
 
-	err := srv.Serve(s.listener)
+	err := srv.Serve(ln)
 	if stderrors.Is(err, http.ErrServerClosed) || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 		return nil
 	}
@@ -309,8 +341,12 @@ func (s *httpServerByteStream) WriteHead(_ context.Context, head transport.Strea
 		}
 	}
 	status := http.StatusOK
-	if raw := head.Attrs["http.status"]; raw != "" {
-		if code, err := strconv.Atoi(raw); err == nil && code >= 100 && code <= 599 {
+	rawStatus := head.Attrs["http.status"]
+	if rawStatus == "" {
+		rawStatus = head.Attrs["status"]
+	}
+	if rawStatus != "" {
+		if code, err := strconv.Atoi(rawStatus); err == nil && code >= 100 && code <= 599 {
 			status = code
 		}
 	}
@@ -485,6 +521,7 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 		respReady: make(chan struct{}),
 		owner:     c,
 	}
+	bs.reader.bs = bs
 
 	c.mu.Lock()
 	if c.closed {
@@ -556,6 +593,10 @@ func (c *ClientTransport) untrack(bs *httpClientByteStream) {
 	c.mu.Unlock()
 }
 
+var _ transport.EarlyResponseObserver = (*httpClientByteStream)(nil)
+
+const closeWriteFlushGrace = 50 * time.Millisecond
+
 type httpClientByteStream struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -563,16 +604,31 @@ type httpClientByteStream struct {
 	pr        *io.PipeReader
 	respReady chan struct{}
 	owner     *ClientTransport
+	reader    lazyRespReader
 
 	mu          sync.Mutex
 	resp        *http.Response
 	doErr       error
 	respHead    transport.StreamHead
+	outTrl      message.Metadata
 	closed      bool
 	writeClosed bool
 }
 
 func (s *httpClientByteStream) Context() context.Context { return s.ctx }
+
+// ResponseReady reports whether peer HTTP response headers have already arrived.
+func (s *httpClientByteStream) ResponseReady() bool {
+	select {
+	case <-s.respReady:
+		s.mu.Lock()
+		ok := s.resp != nil
+		s.mu.Unlock()
+		return ok
+	default:
+		return false
+	}
+}
 
 func (s *httpClientByteStream) waitResp() (*http.Response, error) {
 	<-s.respReady
@@ -594,7 +650,7 @@ func (s *httpClientByteStream) Head() transport.StreamHead {
 func (s *httpClientByteStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
 
 func (s *httpClientByteStream) Reader() io.Reader {
-	return &lazyRespReader{bs: s}
+	return &s.reader
 }
 
 func (s *httpClientByteStream) Writer() io.Writer {
@@ -604,15 +660,34 @@ func (s *httpClientByteStream) Writer() io.Writer {
 	return s.pw
 }
 
-func (s *httpClientByteStream) Flush() error                         { return nil }
-func (s *httpClientByteStream) WriteTrailers(message.Metadata) error { return nil }
+func (s *httpClientByteStream) Flush() error { return nil }
+
+func (s *httpClientByteStream) WriteTrailers(trailers message.Metadata) error {
+	s.mu.Lock()
+	s.outTrl = trailers.Clone()
+	s.mu.Unlock()
+	return nil
+}
 
 func (s *httpClientByteStream) Trailers() message.Metadata {
 	resp, err := s.waitResp()
+	s.mu.Lock()
+	extra := s.outTrl.Clone()
+	s.mu.Unlock()
 	if err != nil || resp == nil {
-		return nil
+		return extra
 	}
-	return fromHTTPHeader(resp.Trailer)
+	trl := fromHTTPHeader(resp.Trailer)
+	if len(extra) == 0 {
+		return trl
+	}
+	if trl == nil {
+		trl = make(message.Metadata, len(extra))
+	}
+	for k, vals := range extra {
+		trl[strings.ToLower(k)] = slices.Clone(vals)
+	}
+	return trl
 }
 
 func (s *httpClientByteStream) CloseWrite() error {
@@ -625,12 +700,13 @@ func (s *httpClientByteStream) CloseWrite() error {
 	return nil
 }
 
-// Close releases the stream. If the request was committed (CloseWrite was
-// called, or the request has no body) Close waits for the response headers,
-// bounded by the stream ctx, so the server is not torn down mid-delivery
-// (e.g. OneWay). Otherwise Close is an abort: the per-stream request context
-// is cancelled before waiting, so Close never blocks on an unresponsive
-// server while a stream is still open.
+// Close releases the stream. If CloseWrite was explicitly called (for example
+// PatternOneWay where core/client returns right after CloseWrite) and response
+// headers have not arrived yet, Close allows a brief bounded grace window so
+// the request completes delivery cleanly without ever blocking indefinitely on
+// an unresponsive server when s.ctx has no deadline. Otherwise Close cancels
+// the per-stream request context immediately when response headers have not
+// arrived yet.
 func (s *httpClientByteStream) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -638,16 +714,23 @@ func (s *httpClientByteStream) Close() error {
 		return nil
 	}
 	s.closed = true
-	committed := s.writeClosed || s.pw == nil
+	writeClosed := s.writeClosed
 	s.mu.Unlock()
 
 	if s.pw != nil {
 		_ = s.pw.CloseWithError(errors.New(errors.CodeCanceled, "HTTP client stream closed"))
 	}
-	if committed {
+	if writeClosed && s.ctx.Err() == nil {
 		select {
 		case <-s.respReady:
-		case <-s.ctx.Done():
+		default:
+			timer := time.NewTimer(closeWriteFlushGrace)
+			select {
+			case <-s.respReady:
+			case <-s.ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
 		}
 	}
 	select {
@@ -722,3 +805,341 @@ func fromHTTPHeader(h http.Header) message.Metadata {
 	}
 	return out
 }
+
+var httpConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"listen_addr": {
+			"type": "string",
+			"default": "127.0.0.1:0",
+			"x-mutability": "static",
+			"description": "TCP listen address for the HTTP server transport (e.g. \":8080\" or \"127.0.0.1:0\")."
+		},
+		"read_header_timeout": {
+			"type": "string",
+			"default": "10s",
+			"x-mutability": "static",
+			"description": "Maximum duration allowed to read HTTP request headers (e.g. \"10s\", or \"0\" to disable)."
+		},
+		"idle_timeout": {
+			"type": "string",
+			"default": "2m0s",
+			"x-mutability": "static",
+			"description": "Maximum idle keep-alive duration between HTTP requests (e.g. \"2m\", or \"0\" to disable)."
+		},
+		"max_header_bytes": {
+			"type": "integer",
+			"default": 1048576,
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum permitted size in bytes of inbound HTTP request headers."
+		},
+		"enable_http1": {
+			"type": "boolean",
+			"default": true,
+			"x-mutability": "static",
+			"description": "Enable HTTP/1.1 protocol support."
+		},
+		"enable_http2": {
+			"type": "boolean",
+			"default": true,
+			"x-mutability": "static",
+			"description": "Enable HTTP/2 over TLS protocol support."
+		},
+		"enable_h2c": {
+			"type": "boolean",
+			"default": true,
+			"x-mutability": "static",
+			"description": "Enable cleartext HTTP/2 (h2c) server support."
+		},
+		"force_h2c": {
+			"type": "boolean",
+			"default": false,
+			"x-mutability": "static",
+			"description": "Force outbound cleartext HTTP/2 (h2c) on client requests."
+		}
+	}
+}`)
+
+// Descriptor exposes HTTP ByteStream transport registration metadata for plugin.Catalog.
+func Descriptor() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Ref:          plugin.Ref{Kind: plugin.KindTransport, Name: "http"},
+		Version:      "0.1.0",
+		Description:  "Stdlib net/http ByteStream ServerTransport and ClientTransport supporting HTTP/1.1, HTTP/2, and h2c",
+		ConfigSchema: httpConfigSchema,
+		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
+			return newManagedTransport(cfg)
+		},
+	}
+}
+
+// Transport wraps an HTTP ServerTransport and ClientTransport into a single
+// managed plugin.Instance with coordinated App lifecycle and introspection.
+type Transport struct {
+	listenAddr string
+	clientOnly bool
+	srv        *ServerTransport
+	cli        *ClientTransport
+}
+
+var (
+	_ transport.ServerTransport = (*Transport)(nil)
+	_ transport.ClientTransport = (*Transport)(nil)
+	_ plugin.Starter            = (*Transport)(nil)
+	_ plugin.ReadyChecker       = (*Transport)(nil)
+	_ plugin.Stopper            = (*Transport)(nil)
+	_ plugin.Inspector          = (*Transport)(nil)
+)
+
+func newManagedTransport(cfg config.Decoder) (*Transport, error) {
+	addr := "127.0.0.1:0"
+	clientOnly := false
+	enableH1 := true
+	enableH2 := true
+	enableH2C := true
+	forceH2C := false
+	var srvOpts []ServerOption
+
+	if cfg != nil {
+		if raw, ok := cfg.Get("listen_addr"); ok && raw != nil {
+			s, isStr := raw.(string)
+			if !isStr {
+				return nil, invalidHTTPConfig("listen_addr", "expected a string")
+			}
+			addr = strings.TrimSpace(s)
+			if addr == "" {
+				clientOnly = true
+			}
+		} else if raw, ok := cfg.Get("listen"); ok && raw != nil {
+			s, isStr := raw.(string)
+			if !isStr {
+				return nil, invalidHTTPConfig("listen", "expected a string")
+			}
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				addr = trimmed
+			}
+		}
+
+		if raw, ok := cfg.Get("read_header_timeout"); ok && raw != nil {
+			d, err := config.ParseDuration("read_header_timeout", raw)
+			if err != nil {
+				return nil, err
+			}
+			if d < 0 {
+				return nil, invalidHTTPConfig("read_header_timeout", "must not be negative")
+			}
+			srvOpts = append(srvOpts, WithReadHeaderTimeout(d))
+		}
+		if raw, ok := cfg.Get("idle_timeout"); ok && raw != nil {
+			d, err := config.ParseDuration("idle_timeout", raw)
+			if err != nil {
+				return nil, err
+			}
+			if d < 0 {
+				return nil, invalidHTTPConfig("idle_timeout", "must not be negative")
+			}
+			srvOpts = append(srvOpts, WithIdleTimeout(d))
+		}
+		if n, ok, err := decodeHTTPInt(cfg, "max_header_bytes"); err != nil {
+			return nil, err
+		} else if ok {
+			if n < 0 {
+				return nil, invalidHTTPConfig("max_header_bytes", "must not be negative")
+			}
+			srvOpts = append(srvOpts, WithMaxHeaderBytes(n))
+		}
+
+		if b, ok, err := decodeHTTPBool(cfg, "enable_http1"); err != nil {
+			return nil, err
+		} else if ok {
+			enableH1 = b
+		}
+		if b, ok, err := decodeHTTPBool(cfg, "enable_http2"); err != nil {
+			return nil, err
+		} else if ok {
+			enableH2 = b
+		}
+		if b, ok, err := decodeHTTPBool(cfg, "enable_h2c"); err != nil {
+			return nil, err
+		} else if ok {
+			enableH2C = b
+		}
+		if b, ok, err := decodeHTTPBool(cfg, "force_h2c"); err != nil {
+			return nil, err
+		} else if ok {
+			forceH2C = b
+		}
+	}
+
+	srvOpts = append(srvOpts, WithProtocols(enableH1, enableH2, enableH2C))
+	var cliOpts []ClientOption
+	if forceH2C {
+		cliOpts = append(cliOpts, WithForceH2C(true))
+	}
+	return &Transport{
+		listenAddr: addr,
+		clientOnly: clientOnly,
+		srv:        newServerTransport(srvOpts...),
+		cli:        NewClientTransport(cliOpts...),
+	}, nil
+}
+
+// Server returns the underlying HTTP ServerTransport.
+func (t *Transport) Server() *ServerTransport { return t.srv }
+
+// Client returns the underlying HTTP ClientTransport.
+func (t *Transport) Client() *ClientTransport { return t.cli }
+
+func (t *Transport) Start(context.Context) error {
+	if t.clientOnly {
+		return nil
+	}
+	return t.srv.bind(t.listenAddr)
+}
+
+func (t *Transport) Ready(context.Context) error {
+	if t.clientOnly {
+		return nil
+	}
+	if t.srv.Addr() == "" {
+		return errors.New(errors.CodeUnavailable, "HTTP listener not bound").WithRetryable(true)
+	}
+	return nil
+}
+
+func (t *Transport) Addr() string {
+	if a := t.srv.Addr(); a != "" {
+		return a
+	}
+	return t.listenAddr
+}
+
+func (t *Transport) Serve(ctx context.Context, onStream func(context.Context, transport.ByteStream)) error {
+	if !t.clientOnly {
+		if err := t.Start(ctx); err != nil {
+			return err
+		}
+	}
+	return t.srv.Serve(ctx, onStream)
+}
+
+func (t *Transport) ServePackets(ctx context.Context, onPacketStream func(context.Context, transport.PacketStream)) error {
+	return t.srv.ServePackets(ctx, onPacketStream)
+}
+
+func (t *Transport) IsSingleSession() bool { return t.cli.IsSingleSession() }
+
+func (t *Transport) OpenByteStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.ByteStream, error) {
+	return t.cli.OpenByteStream(ctx, target, head)
+}
+
+func (t *Transport) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
+	return t.cli.OpenPacketStream(ctx, target, head)
+}
+
+func (t *Transport) Close(ctx context.Context) error {
+	srvErr := t.srv.Close(ctx)
+	cliErr := t.cli.Close(ctx)
+	if srvErr != nil {
+		return srvErr
+	}
+	return cliErr
+}
+
+func (t *Transport) Stop(ctx context.Context) error {
+	return t.Close(ctx)
+}
+
+func (t *Transport) Inspect() any {
+	return map[string]any{
+		"listen_addr":         t.Addr(),
+		"read_header_timeout": t.srv.readHeaderTimeout.String(),
+		"idle_timeout":        t.srv.idleTimeout.String(),
+		"max_header_bytes":    t.srv.maxHeaderBytes,
+		"enable_http1":        t.srv.enableH1,
+		"enable_http2":        t.srv.enableH2,
+		"enable_h2c":          t.srv.enableH2C,
+		"force_h2c":           t.cli.forceH2C,
+	}
+}
+
+func (s *ServerTransport) Stop(ctx context.Context) error { return s.Close(ctx) }
+func (c *ClientTransport) Stop(ctx context.Context) error { return c.Close(ctx) }
+
+func invalidHTTPConfig(key, msg string) error {
+	return errors.Newf(errors.CodeInvalidArgument, "http transport: invalid %s: %s", key, msg).
+		WithDomain(errors.DomainFramework)
+}
+
+func decodeHTTPBool(cfg config.Decoder, key string) (bool, bool, error) {
+	raw, ok := cfg.Get(key)
+	if !ok || raw == nil {
+		return false, false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, true, nil
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true":
+			return true, true, nil
+		case "false":
+			return false, true, nil
+		}
+	}
+	return false, false, invalidHTTPConfig(key, "expected a boolean")
+}
+
+func decodeHTTPInt(cfg config.Decoder, key string) (int, bool, error) {
+	raw, ok := cfg.Get(key)
+	if !ok || raw == nil {
+		return 0, false, nil
+	}
+	switch n := raw.(type) {
+	case int:
+		return n, true, nil
+	case int8:
+		return int(n), true, nil
+	case int16:
+		return int(n), true, nil
+	case int32:
+		return int(n), true, nil
+	case int64:
+		if n >= math.MinInt && n <= math.MaxInt {
+			return int(n), true, nil
+		}
+	case uint:
+		if uint64(n) <= math.MaxInt {
+			return int(n), true, nil
+		}
+	case uint8:
+		return int(n), true, nil
+	case uint16:
+		return int(n), true, nil
+	case uint32:
+		if uint64(n) <= math.MaxInt {
+			return int(n), true, nil
+		}
+	case uint64:
+		if n <= math.MaxInt {
+			return int(n), true, nil
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && n == math.Trunc(n) && n >= math.MinInt && n < math.MaxInt {
+			return int(n), true, nil
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i >= math.MinInt && i <= math.MaxInt {
+			return int(i), true, nil
+		}
+	case string:
+		if i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 0); err == nil {
+			return int(i), true, nil
+		}
+	}
+	return 0, false, invalidHTTPConfig(key, "expected an integer")
+}
+

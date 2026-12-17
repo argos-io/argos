@@ -3,12 +3,15 @@
 package redact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"strings"
+	"time"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/security"
@@ -17,12 +20,25 @@ import (
 // Mask replaces any field or header flagged as sensitive.
 const Mask = "***REDACTED***"
 
+// maxRedactDepth bounds recursion across nested structures to prevent stack exhaustion.
+const maxRedactDepth = 32
+
 var defaultSensitiveHeaders = []string{
 	"authorization",
 	"x-api-key",
 	"cookie",
 	"set-cookie",
 	"proxy-authorization",
+}
+
+var (
+	timeType   = reflect.TypeFor[time.Time]()
+	rawMsgType = reflect.TypeFor[json.RawMessage]()
+)
+
+type visitKey struct {
+	ptr uintptr
+	typ reflect.Type
 }
 
 // Redactor implements security.Redactor for DSL sensitive fields and secret headers.
@@ -63,33 +79,7 @@ func (r *Redactor) Redact(sensitiveFields []string, v any) any {
 	if len(set) == 0 {
 		return v
 	}
-
-	if isContainer(v) {
-		return redactValue(set, v)
-	}
-	switch tv := v.(type) {
-	case []byte:
-		var generic any
-		if json.Unmarshal(tv, &generic) == nil {
-			red := redactValue(set, generic)
-			if b, err := json.Marshal(red); err == nil {
-				return b
-			}
-		}
-		return tv
-	default:
-		// Convert Go structs cleanly via JSON into an independent generic tree so
-		// original struct pointers remain unmutated.
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return v
-		}
-		var generic any
-		if err := json.Unmarshal(raw, &generic); err != nil {
-			return v
-		}
-		return redactValue(set, generic)
-	}
+	return redactAny(set, v, 0, make(map[visitKey]struct{}))
 }
 
 // RedactMeta masks default auth headers plus any caller-provided sensitive keys without mutating meta.
@@ -120,29 +110,77 @@ func (r *Redactor) ScrubError(err error, sensitiveFields []string) error {
 	}
 	ae := errors.From(err).Clone()
 	set := r.fieldSet(sensitiveFields)
+	if len(set) == 0 {
+		return ae
+	}
 	for i := range ae.Details {
 		if len(ae.Details[i].Debug) > 0 {
-			if m, ok := redactValue(set, ae.Details[i].Debug).(map[string]any); ok {
+			if m, ok := redactAny(set, ae.Details[i].Debug, 0, make(map[visitKey]struct{})).(map[string]any); ok {
 				ae.Details[i].Debug = m
+			}
+		}
+		if len(ae.Details[i].Value) > 0 {
+			if b, ok := redactJSONBytesToBytes(set, ae.Details[i].Value, 0, make(map[visitKey]struct{})); ok {
+				ae.Details[i].Value = b
 			}
 		}
 	}
 	return ae
 }
 
-func redactValue(set map[string]struct{}, v any) any {
+func redactAny(set map[string]struct{}, v any, depth int, active map[visitKey]struct{}) any {
+	if v == nil {
+		return nil
+	}
+	if depth > maxRedactDepth {
+		return Mask
+	}
+
 	switch tv := v.(type) {
+	case string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64, json.Number, time.Time:
+		return v
+
+	case []byte:
+		if b, ok := redactJSONBytesToBytes(set, tv, depth, active); ok {
+			return b
+		}
+		return tv
+
+	case json.RawMessage:
+		if b, ok := redactJSONBytesToBytes(set, []byte(tv), depth, active); ok {
+			return json.RawMessage(b)
+		}
+		return tv
+
 	case map[string]any:
+		if tv == nil {
+			return (map[string]any)(nil)
+		}
+		rv := reflect.ValueOf(tv)
+		vk := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if _, seen := active[vk]; seen {
+			return Mask
+		}
+		active[vk] = struct{}{}
+		defer delete(active, vk)
+
 		cp := make(map[string]any, len(tv))
 		for k, val := range tv {
 			if _, hit := set[normalizeKey(k)]; hit {
 				cp[k] = Mask
 			} else {
-				cp[k] = redactValue(set, val)
+				cp[k] = redactAny(set, val, depth+1, active)
 			}
 		}
 		return cp
+
 	case map[string]string:
+		if tv == nil {
+			return (map[string]string)(nil)
+		}
 		cp := make(map[string]string, len(tv))
 		for k, val := range tv {
 			if _, hit := set[normalizeKey(k)]; hit {
@@ -152,7 +190,11 @@ func redactValue(set map[string]struct{}, v any) any {
 			}
 		}
 		return cp
+
 	case map[string][]string:
+		if tv == nil {
+			return (map[string][]string)(nil)
+		}
 		cp := make(map[string][]string, len(tv))
 		for k, vals := range tv {
 			if _, hit := set[normalizeKey(k)]; hit {
@@ -162,42 +204,258 @@ func redactValue(set map[string]struct{}, v any) any {
 			}
 		}
 		return cp
+
 	case []any:
+		if tv == nil {
+			return ([]any)(nil)
+		}
+		if len(tv) > 0 {
+			rv := reflect.ValueOf(tv)
+			vk := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if _, seen := active[vk]; seen {
+				return Mask
+			}
+			active[vk] = struct{}{}
+			defer delete(active, vk)
+		}
 		cp := make([]any, len(tv))
 		for i, item := range tv {
-			cp[i] = redactValue(set, item)
+			cp[i] = redactAny(set, item, depth+1, active)
 		}
 		return cp
+
 	case []map[string]any:
+		if tv == nil {
+			return ([]map[string]any)(nil)
+		}
 		cp := make([]map[string]any, len(tv))
 		for i, item := range tv {
 			if item == nil {
 				continue
 			}
-			cp[i], _ = redactValue(set, item).(map[string]any)
+			if m, ok := redactAny(set, item, depth+1, active).(map[string]any); ok {
+				cp[i] = m
+			}
 		}
 		return cp
+
 	case []map[string]string:
+		if tv == nil {
+			return ([]map[string]string)(nil)
+		}
 		cp := make([]map[string]string, len(tv))
 		for i, item := range tv {
 			if item == nil {
 				continue
 			}
-			cp[i], _ = redactValue(set, item).(map[string]string)
+			if m, ok := redactAny(set, item, depth+1, active).(map[string]string); ok {
+				cp[i] = m
+			}
 		}
 		return cp
+	}
+
+	return redactReflect(set, reflect.ValueOf(v), depth, active)
+}
+
+func redactJSONBytesToBytes(set map[string]struct{}, raw []byte, depth int, active map[visitKey]struct{}) ([]byte, bool) {
+	generic, ok := parseJSONContainer(raw)
+	if !ok {
+		return nil, false
+	}
+	red := redactAny(set, generic, depth+1, active)
+	out, err := json.Marshal(red)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func parseJSONContainer(raw []byte) (any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil, false
+	}
+	var generic any
+	if err := json.Unmarshal(trimmed, &generic); err != nil {
+		return nil, false
+	}
+	return generic, true
+}
+
+func redactReflect(set map[string]struct{}, rv reflect.Value, depth int, active map[visitKey]struct{}) any {
+	if !rv.IsValid() {
+		return nil
+	}
+	if depth > maxRedactDepth {
+		return Mask
+	}
+
+	rt := rv.Type()
+	switch rt.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return nil
+		}
+		return redactAny(set, rv.Elem().Interface(), depth+1, active)
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil
+		}
+		vk := visitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := active[vk]; seen {
+			return Mask
+		}
+		active[vk] = struct{}{}
+		defer delete(active, vk)
+		return redactReflect(set, rv.Elem(), depth+1, active)
+
+	case reflect.Struct:
+		if rt == timeType {
+			return rv.Interface()
+		}
+		out := make(map[string]any)
+		redactStructFields(set, rv, out, depth, active)
+		return out
+
+	case reflect.Slice:
+		if rv.IsNil() {
+			return nil
+		}
+		if rt.Elem().Kind() == reflect.Uint8 {
+			b := rv.Bytes()
+			if redBytes, ok := redactJSONBytesToBytes(set, b, depth, active); ok {
+				if rt == rawMsgType {
+					return json.RawMessage(redBytes)
+				}
+				return redBytes
+			}
+			return rv.Interface()
+		}
+		if rv.Len() > 0 {
+			vk := visitKey{ptr: rv.Pointer(), typ: rt}
+			if _, seen := active[vk]; seen {
+				return Mask
+			}
+			active[vk] = struct{}{}
+			defer delete(active, vk)
+		}
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = redactReflect(set, rv.Index(i), depth+1, active)
+		}
+		return out
+
+	case reflect.Array:
+		if rt.Elem().Kind() == reflect.Uint8 {
+			return rv.Interface()
+		}
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = redactReflect(set, rv.Index(i), depth+1, active)
+		}
+		return out
+
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		vk := visitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := active[vk]; seen {
+			return Mask
+		}
+		active[vk] = struct{}{}
+		defer delete(active, vk)
+
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			kStr := fmt.Sprint(iter.Key().Interface())
+			if _, hit := set[normalizeKey(kStr)]; hit {
+				out[kStr] = Mask
+			} else {
+				out[kStr] = redactReflect(set, iter.Value(), depth+1, active)
+			}
+		}
+		return out
+
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return nil
+
 	default:
-		return v
+		return rv.Interface()
 	}
 }
 
-// isContainer reports whether redactValue knows how to walk v natively.
-func isContainer(v any) bool {
-	switch v.(type) {
-	case map[string]any, map[string]string, map[string][]string, []any, []map[string]any, []map[string]string:
-		return true
+func redactStructFields(set map[string]struct{}, rv reflect.Value, out map[string]any, depth int, active map[visitKey]struct{}) {
+	rt := rv.Type()
+	for i := 0; i < rt.NumField(); i++ {
+		sf := rt.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		jsonTag := sf.Tag.Get("json")
+		tagName, tagOpts, _ := strings.Cut(jsonTag, ",")
+		if tagName == "-" && tagOpts == "" {
+			continue
+		}
+		fv := rv.Field(i)
+		if sf.Anonymous && tagName == "" {
+			inner := fv
+			if inner.Kind() == reflect.Pointer {
+				if inner.IsNil() {
+					continue
+				}
+				vk := visitKey{ptr: inner.Pointer(), typ: inner.Type()}
+				if _, seen := active[vk]; seen {
+					continue
+				}
+				inner = inner.Elem()
+			}
+			if inner.Kind() == reflect.Struct && inner.Type() != timeType {
+				redactStructFields(set, inner, out, depth+1, active)
+				continue
+			}
+		}
+		keyName := sf.Name
+		if tagName != "" && tagName != "-" {
+			keyName = tagName
+		}
+		_, hitKey := set[normalizeKey(keyName)]
+		_, hitField := set[normalizeKey(sf.Name)]
+		if strings.Contains(tagOpts, "omitempty") && fv.IsZero() {
+			continue
+		}
+		if hitKey || hitField {
+			out[keyName] = Mask
+		} else {
+			out[keyName] = redactReflect(set, fv, depth+1, active)
+		}
 	}
-	return false
+}
+
+func isStructuredValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	for rv.IsValid() && rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return false
+	}
+	switch rv.Kind() {
+	case reflect.Struct:
+		return rv.Type() != timeType
+	case reflect.Map:
+		return true
+	case reflect.Slice, reflect.Array:
+		return rv.Type().Elem().Kind() != reflect.Uint8
+	default:
+		return false
+	}
 }
 
 func normalizeKey(k string) string {
@@ -215,7 +473,7 @@ func normalizeKey(k string) string {
 	return b.String()
 }
 
-// WrapSlogHandler wraps inner so matching slog attributes and nested groups/maps
+// WrapSlogHandler wraps inner so matching slog attributes and nested groups/maps/structs
 // are automatically replaced with Mask before emission.
 func WrapSlogHandler(inner slog.Handler, sensitiveKeys ...string) slog.Handler {
 	if inner == nil {
@@ -278,24 +536,30 @@ func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
 		if val == nil {
 			return a
 		}
-		if isContainer(val) {
-			return slog.Any(a.Key, redactValue(h.set, val))
-		}
-		switch tv := val.(type) {
-		case error:
+		if errVal, ok := val.(error); ok {
 			// json.Marshal renders most errors as {}; keep the message text.
-			return slog.String(a.Key, tv.Error())
-		case fmt.Stringer:
-			return slog.String(a.Key, tv.String())
+			return slog.String(a.Key, errVal.Error())
+		}
+		// Redact []byte / json.RawMessage JSON objects/arrays before slog formats them.
+		switch bv := val.(type) {
 		case []byte:
+			if generic, ok := parseJSONContainer(bv); ok {
+				return slog.Any(a.Key, redactAny(h.set, generic, 0, make(map[visitKey]struct{})))
+			}
+			return a
+		case json.RawMessage:
+			if generic, ok := parseJSONContainer([]byte(bv)); ok {
+				return slog.Any(a.Key, redactAny(h.set, generic, 0, make(map[visitKey]struct{})))
+			}
 			return a
 		}
-		raw, err := json.Marshal(val)
-		if err == nil {
-			var generic any
-			if json.Unmarshal(raw, &generic) == nil {
-				return slog.Any(a.Key, redactValue(h.set, generic))
-			}
+		// Redact structs (including proto.Message / fmt.Stringer structs), maps, and slices
+		// BEFORE fmt.Stringer can dump unredacted fields via String().
+		if isStructuredValue(val) {
+			return slog.Any(a.Key, redactAny(h.set, val, 0, make(map[visitKey]struct{})))
+		}
+		if s, ok := val.(fmt.Stringer); ok {
+			return slog.String(a.Key, s.String())
 		}
 	}
 	return a

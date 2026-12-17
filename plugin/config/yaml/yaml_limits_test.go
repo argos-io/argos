@@ -92,3 +92,33 @@ func TestYAMLReloadFileRejectsOversizedFileWithoutReadingAll(t *testing.T) {
 		t.Fatalf("expected NOT_FOUND for missing config file, got %v", err)
 	}
 }
+
+func TestYAMLParserRejectsNullKeysDuplicateNormalizedKeysAndNonFiniteFloats(t *testing.T) {
+	t.Parallel()
+
+	badInputs := map[string]string{
+		"null_key_tilde":             "~: 1\n",
+		"null_key_literal":           "null: 1\n",
+		"null_key_explicit":          "?\n: 1\n",
+		"nested_null_key":            "section:\n  null: secret\n",
+		"dup_int_and_string_key":     "1: a\n\"1\": b\n",
+		"dup_bool_and_string_key":    "true: 1\n\"true\": 2\n",
+		"nested_dup_normalized_key":  "routes:\n  42: first\n  \"42\": second\n",
+		"nan_scalar":                 "ratio: .nan\n",
+		"pos_inf_scalar":             "limit: .inf\n",
+		"neg_inf_scalar":             "floor: -.inf\n",
+		"nan_in_sequence":            "thresholds:\n  - 0.5\n  - .nan\n",
+		"inf_as_map_key":             ".inf: 1\n",
+	}
+
+	for name, input := range badInputs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, err := yamlconfig.Parser{}.Parse([]byte(input))
+			if errors.CodeOf(err) != errors.CodeInvalidArgument {
+				t.Fatalf("expected CodeInvalidArgument for %s, got out=%+v err=%v", name, out, err)
+			}
+		})
+	}
+}
+

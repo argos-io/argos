@@ -98,6 +98,23 @@ func (n *Negotiator) MatchByteStream(bs transport.ByteStream, maxPeek int) (Prot
 	}
 	head := bs.Head()
 	if head.Method == "" && len(head.PeekedBytes) == 0 {
+		n.mu.RLock()
+		var direct Protocol
+		if head.Scheme == "stdio" {
+			for _, p := range n.protocols {
+				if p.Match(head) {
+					direct = p
+					break
+				}
+			}
+		} else if len(n.protocols) == 1 && n.protocols[0].Match(head) {
+			direct = n.protocols[0]
+		}
+		n.mu.RUnlock()
+		if direct != nil {
+			return direct, bs, nil
+		}
+
 		var err error
 		bs, _, err = transport.PeekByteStream(bs, maxPeek)
 		if err != nil {

@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/naming"
 	"github.com/argos-io/argos/plugin/naming/etcd"
 )
@@ -232,3 +234,125 @@ func TestEtcdWatchResumesFromLastRevisionAndRelistsOnCompaction(t *testing.T) {
 		}
 	})
 }
+
+func TestEtcdWatchProgressNotifyWatchdogAndResponseLimitsSynctest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var watchCalls int
+		var sawProgressNotify bool
+		var mode string
+
+		hc := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			curMode := mode
+			mu.Unlock()
+			switch curMode {
+			case "oversize":
+				big := bytes.Repeat([]byte("a"), (16<<20)+16)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(big))}, nil
+			case "huge_err":
+				errBody := bytes.Repeat([]byte("X"), 16<<10) // 16 KiB > 4 KiB cap
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(bytes.NewReader(errBody))}, nil
+			case "hang":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+
+			body, _ := io.ReadAll(r.Body)
+			if r.URL.Path == "/v3/watch" {
+				var req struct {
+					Create struct {
+						ProgressNotify bool `json:"progress_notify"`
+					} `json:"create_request"`
+				}
+				_ = json.Unmarshal(body, &req)
+				mu.Lock()
+				watchCalls++
+				if req.Create.ProgressNotify {
+					sawProgressNotify = true
+				}
+				mu.Unlock()
+				// Stalled stream: 200 OK headers, then zero bytes until watchdog cancels r.Context().
+				return &http.Response{StatusCode: http.StatusOK, Body: &ctxBody{r: bytes.NewReader(nil), ctx: r.Context()}}, nil
+			}
+			return jsonResp(map[string]any{
+				"header": map[string]any{"revision": "1"},
+				"kvs":    []any{},
+			}), nil
+		})}
+
+		reg, err := etcd.New(
+			etcd.WithEndpoints("http://etcd.invalid"),
+			etcd.WithHTTPClient(hc),
+			etcd.WithRequestTimeout(2*time.Second),
+			etcd.WithWatchIdleTimeout(5*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer reg.Stop(context.Background())
+
+		// >16 MiB response returns CodeResourceExhausted.
+		mu.Lock()
+		mode = "oversize"
+		mu.Unlock()
+		if _, err := reg.Resolve(context.Background(), "svc"); errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("expected CodeResourceExhausted for >16 MiB response, got %v", err)
+		}
+
+		// >4 KiB error response snippet is capped to 4 KiB.
+		mu.Lock()
+		mode = "huge_err"
+		mu.Unlock()
+		_, err = reg.Resolve(context.Background(), "svc")
+		if errors.CodeOf(err) != errors.CodeInvalidArgument {
+			t.Fatalf("expected CodeInvalidArgument, got %v", err)
+		}
+		if strings.Count(err.Error(), "X") > 4<<10 {
+			t.Fatalf("expected error snippet capped to 4 KiB, got %d bytes", strings.Count(err.Error(), "X"))
+		}
+
+		// Unary request timeout aborts hung call even with context.Background().
+		mu.Lock()
+		mode = "hang"
+		mu.Unlock()
+		start := time.Now()
+		_, err = reg.Resolve(context.Background(), "svc")
+		if errors.CodeOf(err) != errors.CodeUnavailable || time.Since(start) != 2*time.Second {
+			t.Fatalf("expected 2s unary timeout CodeUnavailable, got err=%v elapsed=%v", err, time.Since(start))
+		}
+
+		// Watch sets progress_notify: true and reconnects stalled streams via watchdog.
+		mu.Lock()
+		mode = ""
+		mu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ch, err := reg.Watch(ctx, "svc")
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		<-ch
+		synctest.Wait()
+		mu.Lock()
+		if watchCalls != 1 || !sawProgressNotify {
+			mu.Unlock()
+			t.Fatalf("expected 1 watch call with progress_notify=true, got calls=%d progress=%v", watchCalls, sawProgressNotify)
+		}
+		mu.Unlock()
+
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		mu.Lock()
+		gotWatchCalls := watchCalls
+		mu.Unlock()
+		if gotWatchCalls < 2 {
+			t.Fatalf("expected stalled watch stream to reconnect via watchdog, got %d watch calls", gotWatchCalls)
+		}
+		cancel()
+		for range ch {
+		}
+	})
+}
+

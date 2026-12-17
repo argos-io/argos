@@ -4,9 +4,11 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -20,6 +22,9 @@ import (
 
 	"github.com/argos-io/argos/core/errors"
 )
+
+// MaxConfigFileSize bounds optional configuration files read from disk (16 MiB).
+const MaxConfigFileSize = 16 << 20
 
 // SourceKind orders configuration precedence from lowest to highest:
 // SourceDefault < SourceFile < SourceFlag < SourceOverride.
@@ -105,7 +110,7 @@ func NewMapDecoder(data map[string]any) Decoder {
 		for k, v := range flat {
 			p := normalizePath(k)
 			if p != "" {
-				s.defaults[p] = layerValue{value: v, source: SourceDefault, location: "map"}
+				s.defaults[p] = layerValue{value: cloneConfigValue(v), source: SourceDefault, location: "map"}
 			}
 		}
 	}
@@ -159,17 +164,35 @@ func NewStore() *Store {
 	}
 }
 
+func cloneLayerMap(src map[string]layerValue) map[string]layerValue {
+	out := make(map[string]layerValue, len(src))
+	for k, lv := range src {
+		lv.value = cloneConfigValue(lv.value)
+		out[k] = lv
+	}
+	return out
+}
+
+func cloneSchemaMap(src map[string]FieldMeta) map[string]FieldMeta {
+	out := make(map[string]FieldMeta, len(src))
+	for k, fm := range src {
+		fm.Default = cloneConfigValue(fm.Default)
+		out[k] = fm
+	}
+	return out
+}
+
 // Clone returns an independent deep snapshot of the Store.
 func (s *Store) Clone() *Store {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	cp := &Store{
-		schema:    maps.Clone(s.schema),
-		defaults:  maps.Clone(s.defaults),
-		file:      maps.Clone(s.file),
-		flags:     maps.Clone(s.flags),
-		override:  maps.Clone(s.override),
+		schema:    cloneSchemaMap(s.schema),
+		defaults:  cloneLayerMap(s.defaults),
+		file:      cloneLayerMap(s.file),
+		flags:     cloneLayerMap(s.flags),
+		override:  cloneLayerMap(s.override),
 		flagDefs:  maps.Clone(s.flagDefs),
 		sensitive: maps.Clone(s.sensitive),
 	}
@@ -208,6 +231,26 @@ func (s *Store) isMarkedSensitiveLocked(path string) bool {
 	return false
 }
 
+// isSchemaSensitiveLocked reports whether path or one of its ancestors has
+// Sensitive: true in s.schema. Callers must hold s.mu.
+func (s *Store) isSchemaSensitiveLocked(path string) bool {
+	for p := path; p != ""; {
+		if meta, ok := s.schema[p]; ok && meta.Sensitive {
+			return true
+		}
+		i := strings.LastIndexByte(p, '.')
+		if i < 0 {
+			break
+		}
+		p = p[:i]
+	}
+	return false
+}
+
+func (s *Store) isPathSensitiveLocked(path string) bool {
+	return s.isSchemaSensitiveLocked(path) || IsSensitiveName(path) || s.isMarkedSensitiveLocked(path)
+}
+
 // RegisterFlagAlias binds a top-level CLI flag name (without leading "--") to a dotted path.
 func (s *Store) RegisterFlagAlias(flagName, path string) {
 	s.mu.Lock()
@@ -228,9 +271,10 @@ func (s *Store) RegisterSchema(fields ...FieldMeta) {
 		if f.Mutability == "" {
 			f.Mutability = MutabilityStatic
 		}
+		f.Default = cloneConfigValue(f.Default)
 		s.schema[p] = f
 		if f.Default != nil {
-			s.defaults[p] = layerValue{value: f.Default, source: SourceDefault, location: "code_default"}
+			s.defaults[p] = layerValue{value: cloneConfigValue(f.Default), source: SourceDefault, location: "code_default"}
 		}
 	}
 }
@@ -240,7 +284,7 @@ func (s *Store) SetDefault(path string, val any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := normalizePath(path)
-	s.defaults[p] = layerValue{value: val, source: SourceDefault, location: "code_default"}
+	s.defaults[p] = layerValue{value: cloneConfigValue(val), source: SourceDefault, location: "code_default"}
 }
 
 // SetOverride sets a highest-precedence explicit Go override for path.
@@ -248,7 +292,7 @@ func (s *Store) SetOverride(path string, val any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := normalizePath(path)
-	s.override[p] = layerValue{value: val, source: SourceOverride, location: "code_override"}
+	s.override[p] = layerValue{value: cloneConfigValue(val), source: SourceOverride, location: "code_override"}
 }
 
 // LoadBytes parses optional config bytes using parser and populates the file layer.
@@ -256,6 +300,11 @@ func (s *Store) LoadBytes(parser Parser, data []byte, location string) error {
 	if parser == nil {
 		return errors.New(errors.CodeInvalidArgument, "config parser is nil").
 			WithRemediation("Provide a valid Parser (e.g. plugin/config/yaml) or pass runtime flags via --set.")
+	}
+	if len(data) > MaxConfigFileSize {
+		return errors.Newf(errors.CodeResourceExhausted,
+			"config payload %q (%d bytes) exceeds maximum size of %d bytes", location, len(data), MaxConfigFileSize).
+			WithRemediation("Keep configuration files under 16 MiB.")
 	}
 	raw, err := parser.Parse(data)
 	if err != nil {
@@ -270,17 +319,28 @@ func (s *Store) LoadBytes(parser Parser, data []byte, location string) error {
 	s.file = make(map[string]layerValue, len(flat))
 	for k, v := range flat {
 		p := normalizePath(k)
-		s.file[p] = layerValue{value: v, source: SourceFile, location: location}
+		s.file[p] = layerValue{value: cloneConfigValue(v), source: SourceFile, location: location}
 	}
 	return nil
 }
 
-// LoadFile loads an optional configuration file from disk via parser.
+// LoadFile loads an optional configuration file from disk via parser (bounded to 16 MiB).
 func (s *Store) LoadFile(parser Parser, path string) error {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return errors.Wrap(errors.CodeNotFound, fmt.Sprintf("unable to read config file %q", path), err).
 			WithRemediation("Omit --config to run with zero-config defaults and --set flags, or supply a readable YAML path.")
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxConfigFileSize+1))
+	if err != nil {
+		return errors.Wrap(errors.CodeNotFound, fmt.Sprintf("unable to read config file %q", path), err).
+			WithRemediation("Omit --config to run with zero-config defaults and --set flags, or supply a readable YAML path.")
+	}
+	if len(data) > MaxConfigFileSize {
+		return errors.Newf(errors.CodeResourceExhausted,
+			"config file %q exceeds maximum size of %d bytes", path, MaxConfigFileSize).
+			WithRemediation("Keep configuration files under 16 MiB.")
 	}
 	return s.LoadBytes(parser, data, path)
 }
@@ -348,7 +408,7 @@ func (s *Store) LoadFlags(args []string) (configPath string, err error) {
 	return configPath, nil
 }
 
-// Get retrieves the effective value for path according to precedence rules.
+// Get retrieves a defensive copy of the effective value for path according to precedence rules.
 func (s *Store) Get(path string) (any, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -356,10 +416,10 @@ func (s *Store) Get(path string) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	return lv.value, true
+	return cloneConfigValue(lv.value), true
 }
 
-// LookupSource retrieves the effective value and winning SourceKind for path.
+// LookupSource retrieves a defensive copy of the effective value and winning SourceKind for path.
 func (s *Store) LookupSource(path string) (any, SourceKind, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -367,7 +427,7 @@ func (s *Store) LookupSource(path string) (any, SourceKind, bool) {
 	if !ok {
 		return nil, 0, false
 	}
-	return lv.value, lv.source, true
+	return cloneConfigValue(lv.value), lv.source, true
 }
 
 // Sub returns a scoped Decoder for prefix (e.g. "governance.retry").
@@ -387,15 +447,29 @@ func (s *Store) Decode(target any) error {
 // when no schema marks them Sensitive.
 var sensitiveNameParts = [...]string{"token", "password", "passwd", "secret", "credential", "private_key", "privatekey", "api_key", "apikey", "access_key", "hmac"}
 
-// IsSensitiveName reports whether the last segment of a config path looks like
-// a secret (token/password/secret/credential/…/key). Matching is
+// IsSensitiveName reports whether the last non-index segment of a config path
+// looks like a secret (token/password/secret/credential/…/key). Matching is
 // case-insensitive; a segment named exactly "key" or ending in "_key"/"-key"
 // also matches.
 func IsSensitiveName(path string) bool {
-	seg := strings.ToLower(path)
-	if i := strings.LastIndexByte(seg, '.'); i >= 0 {
-		seg = seg[i+1:]
+	cur := strings.ToLower(strings.TrimSpace(path))
+	for cur != "" {
+		seg := cur
+		if i := strings.LastIndexByte(cur, '.'); i >= 0 {
+			seg = cur[i+1:]
+			cur = cur[:i]
+		} else {
+			cur = ""
+		}
+		if isCanonicalUint(seg) {
+			continue
+		}
+		return isSensitiveSegment(seg)
 	}
+	return false
+}
+
+func isSensitiveSegment(seg string) bool {
 	if seg == "key" || strings.HasSuffix(seg, "_key") || strings.HasSuffix(seg, "-key") {
 		return true
 	}
@@ -408,8 +482,9 @@ func IsSensitiveName(path string) bool {
 }
 
 // Explain returns a sorted provenance report of all effective fields with
-// Sensitive values redacted. A field is redacted when its schema marks it
-// Sensitive, its name matches IsSensitiveName, or it was marked via MarkSensitive.
+// Sensitive values redacted. A field (including nested map/array subfields) is
+// redacted when its schema marks it Sensitive, its name matches IsSensitiveName,
+// or it was marked via MarkSensitive.
 func (s *Store) Explain() []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -426,10 +501,12 @@ func (s *Store) Explain() []Entry {
 		if mut == "" {
 			mut = MutabilityStatic
 		}
-		val := lv.value
-		sensitive := meta.Sensitive || IsSensitiveName(p) || s.isMarkedSensitiveLocked(p)
+		val := cloneConfigValue(lv.value)
+		sensitive := s.isPathSensitiveLocked(p)
 		if sensitive {
 			val = "***REDACTED***"
+		} else {
+			val = s.redactNestedLocked(p, p, val)
 		}
 		entries = append(entries, Entry{
 			Path:       p,
@@ -442,6 +519,58 @@ func (s *Store) Explain() []Entry {
 		})
 	}
 	return entries
+}
+
+// redactNestedLocked recursively redacts sensitive subkeys inside already-cloned
+// nested maps and slices (such as YAML rule lists or API key entry lists).
+func (s *Store) redactNestedLocked(unindexedPath, indexedPath string, val any) any {
+	switch tv := val.(type) {
+	case map[string]any:
+		for k, subVal := range tv {
+			nk := normalizePath(k)
+			uSub := nk
+			if unindexedPath != "" {
+				uSub = unindexedPath + "." + nk
+			}
+			iSub := nk
+			if indexedPath != "" {
+				iSub = indexedPath + "." + nk
+			}
+			if s.isPathSensitiveLocked(uSub) || s.isPathSensitiveLocked(iSub) || IsSensitiveName(k) {
+				tv[k] = "***REDACTED***"
+			} else {
+				tv[k] = s.redactNestedLocked(uSub, iSub, subVal)
+			}
+		}
+		return tv
+	case []any:
+		for i, elem := range tv {
+			iSub := strconv.Itoa(i)
+			if indexedPath != "" {
+				iSub = indexedPath + "." + iSub
+			}
+			if s.isSchemaSensitiveLocked(iSub) || s.isMarkedSensitiveLocked(iSub) {
+				tv[i] = "***REDACTED***"
+			} else {
+				tv[i] = s.redactNestedLocked(unindexedPath, iSub, elem)
+			}
+		}
+		return tv
+	case []map[string]any:
+		for i, elem := range tv {
+			if elem == nil {
+				continue
+			}
+			iSub := strconv.Itoa(i)
+			if indexedPath != "" {
+				iSub = indexedPath + "." + iSub
+			}
+			tv[i] = s.redactNestedLocked(unindexedPath, iSub, elem).(map[string]any)
+		}
+		return tv
+	default:
+		return val
+	}
 }
 
 // JSONSchema exports a Draft 2020-12 JSON Schema representing all registered configuration paths.
@@ -475,6 +604,14 @@ func (s *Store) JSONSchema() ([]byte, error) {
 					"type":         t,
 					"x-mutability": string(f.Mutability),
 				}
+				if existing, ok := props[part].(map[string]any); ok {
+					if ep, ok := existing["properties"].(map[string]any); ok {
+						node["properties"] = ep
+					}
+				}
+				if t == "object" && node["properties"] == nil {
+					node["properties"] = map[string]any{}
+				}
 				if f.Description != "" {
 					node["description"] = f.Description
 				}
@@ -482,7 +619,7 @@ func (s *Store) JSONSchema() ([]byte, error) {
 					node["writeOnly"] = true
 				}
 				if f.Default != nil {
-					node["default"] = f.Default
+					node["default"] = cloneConfigValue(f.Default)
 				}
 				props[part] = node
 			} else {
@@ -494,7 +631,12 @@ func (s *Store) JSONSchema() ([]byte, error) {
 					}
 					props[part] = child
 				}
-				props = child["properties"].(map[string]any)
+				childProps, ok := child["properties"].(map[string]any)
+				if !ok || childProps == nil {
+					childProps = map[string]any{}
+					child["properties"] = childProps
+				}
+				props = childProps
 			}
 		}
 	}
@@ -772,23 +914,45 @@ func (d *storeDecoder) Int(key string, def int) int {
 	case int32:
 		return int(n)
 	case int64:
+		if n < int64(math.MinInt) || n > int64(math.MaxInt) {
+			return def
+		}
 		return int(n)
 	case uint:
+		if n > uint(math.MaxInt) {
+			return def
+		}
 		return int(n)
 	case uint8:
 		return int(n)
 	case uint16:
 		return int(n)
 	case uint32:
+		if uint64(n) > uint64(math.MaxInt) {
+			return def
+		}
 		return int(n)
 	case uint64:
+		if n > uint64(math.MaxInt) {
+			return def
+		}
 		return int(n)
 	case float32:
-		return int(n)
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
+			return def
+		}
+		return int(f)
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < float64(math.MinInt) || n > float64(math.MaxInt) {
+			return def
+		}
 		return int(n)
 	case json.Number:
 		if parsed, err := n.Int64(); err == nil {
+			if parsed < int64(math.MinInt) || parsed > int64(math.MaxInt) {
+				return def
+			}
 			return int(parsed)
 		}
 	case string:
@@ -814,6 +978,10 @@ func (d *storeDecoder) Bool(key string, def bool) bool {
 	case float64:
 		if b == 0 || b == 1 {
 			return b == 1
+		}
+	case json.Number:
+		if parsed, err := b.Int64(); err == nil {
+			return intToBool(parsed, def)
 		}
 	case string:
 		// Accepts true/false (any case) plus 1/0/t/f as produced by strconv.FormatBool & shells.
@@ -987,17 +1155,15 @@ func (d *storeDecoder) Decode(target any) error {
 	}
 	st := d.activeStore()
 	st.mu.RLock()
-	b := &nestedBuilder{listSrc: make(map[string]SourceKind)}
-	var root any = map[string]any{}
+	b := &nestedBuilder{nodeSrc: make(map[string]SourceKind)}
+	var root any
 	prefixDot := ""
 	if d.prefix != "" {
 		prefixDot = d.prefix + "."
-		// A scoped decoder may point directly at a list value (e.g. Sub("filters.server")).
+		// A scoped decoder may point directly at a scalar or list value (e.g. Sub("filters.server")).
 		if lv, ok := st.resolveLocked(d.prefix); ok {
-			if _, isList := lv.value.([]any); isList {
-				root = cloneConfigValue(lv.value)
-				b.listSrc[""] = lv.source
-			}
+			root = cloneConfigValue(lv.value)
+			b.nodeSrc[""] = lv.source
 		}
 	}
 	var buildErr error
@@ -1014,8 +1180,8 @@ func (d *storeDecoder) Decode(target any) error {
 		if !ok {
 			continue
 		}
-		// allPathsLocked is sorted, so a list-valued parent is always inserted before its
-		// numeric-indexed children and they can be merged into it.
+		// allPathsLocked is sorted, so a parent value is always inserted before its
+		// children and precedence rules can be enforced cleanly.
 		root, buildErr = b.set(root, "", strings.Split(rel, "."), lv.value, lv.source)
 		if buildErr != nil {
 			break
@@ -1025,12 +1191,17 @@ func (d *storeDecoder) Decode(target any) error {
 	if buildErr != nil {
 		return buildErr
 	}
+	if root == nil && d.prefix == "" {
+		root = map[string]any{}
+	}
 
 	raw, err := json.Marshal(root)
 	if err != nil {
 		return errors.Wrap(errors.CodeInternal, "failed to encode config snapshot", err)
 	}
-	if err := json.Unmarshal(raw, target); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(target); err != nil {
 		return errors.Wrap(errors.CodeInvalidArgument, "failed to decode config into target struct", err)
 	}
 	return nil
@@ -1040,19 +1211,36 @@ func (d *storeDecoder) Decode(target any) error {
 // into list values, preventing a single override from allocating an arbitrarily large slice.
 const MaxListIndex = 1024
 
+// isCanonicalUint reports whether raw is a canonical non-negative base-10 integer ("0", "1", "42"; not "007", "-1", "+1").
+func isCanonicalUint(raw string) bool {
+	if raw == "" || len(raw) > 19 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return !(len(raw) > 1 && raw[0] == '0')
+}
+
 // nestedBuilder assembles a JSON-compatible tree from flattened dotted paths.
 type nestedBuilder struct {
-	// listSrc records the winning SourceKind of each list-valued relative path so that
-	// lower-precedence indexed children cannot override a higher-precedence list.
-	listSrc map[string]SourceKind
+	// nodeSrc records the winning SourceKind of each directly assigned relative path so
+	// lower-precedence children cannot clobber a higher-precedence scalar/list/object parent.
+	nodeSrc map[string]SourceKind
 }
 
 func (b *nestedBuilder) set(node any, path string, parts []string, val any, src SourceKind) (any, error) {
 	if len(parts) == 0 {
-		if _, isList := val.([]any); isList {
-			b.listSrc[path] = src
+		if prevSrc, ok := b.nodeSrc[path]; ok && src < prevSrc {
+			return node, nil
 		}
+		b.nodeSrc[path] = src
 		return cloneConfigValue(val), nil
+	}
+	if parentSrc, ok := b.nodeSrc[path]; ok && src < parentSrc {
+		return node, nil
 	}
 	part := parts[0]
 	childPath := part
@@ -1061,9 +1249,7 @@ func (b *nestedBuilder) set(node any, path string, parts []string, val any, src 
 	}
 	switch n := node.(type) {
 	case []any:
-		idx, err := strconv.Atoi(part)
-		if err != nil || idx < 0 {
-			// Non-index key on a list: fall back to an object (previous behavior).
+		if !isCanonicalUint(part) {
 			m := map[string]any{}
 			child, err := b.set(nil, childPath, parts[1:], val, src)
 			if err != nil {
@@ -1072,13 +1258,11 @@ func (b *nestedBuilder) set(node any, path string, parts []string, val any, src 
 			m[part] = child
 			return m, nil
 		}
-		if idx > MaxListIndex {
+		idx, err := strconv.Atoi(part)
+		if err != nil || idx < 0 || idx > MaxListIndex {
 			return nil, errors.Newf(errors.CodeInvalidArgument,
-				"config list index %d at %q exceeds maximum %d", idx, childPath, MaxListIndex).
+				"config list index %q at %q exceeds maximum %d", part, childPath, MaxListIndex).
 				WithRemediation("Use list indexes within the existing list bounds.")
-		}
-		if listSrc, ok := b.listSrc[path]; ok && src < listSrc {
-			return n, nil // lower-precedence indexed override loses to the list itself
 		}
 		for len(n) <= idx {
 			n = append(n, nil)
@@ -1089,6 +1273,14 @@ func (b *nestedBuilder) set(node any, path string, parts []string, val any, src 
 		}
 		n[idx] = child
 		return n, nil
+	case []map[string]any:
+		arr := make([]any, len(n))
+		for i, elem := range n {
+			if elem != nil {
+				arr[i] = cloneConfigValue(elem)
+			}
+		}
+		return b.set(arr, path, parts, val, src)
 	case map[string]any:
 		child, err := b.set(n[part], childPath, parts[1:], val, src)
 		if err != nil {
@@ -1097,6 +1289,21 @@ func (b *nestedBuilder) set(node any, path string, parts []string, val any, src 
 		n[part] = child
 		return n, nil
 	default:
+		if isCanonicalUint(part) {
+			idx, err := strconv.Atoi(part)
+			if err != nil || idx < 0 || idx > MaxListIndex {
+				return nil, errors.Newf(errors.CodeInvalidArgument,
+					"config list index %q at %q exceeds maximum %d", part, childPath, MaxListIndex).
+					WithRemediation("Use contiguous list indexes starting at 0.")
+			}
+			arr := make([]any, idx+1)
+			child, err := b.set(nil, childPath, parts[1:], val, src)
+			if err != nil {
+				return nil, err
+			}
+			arr[idx] = child
+			return arr, nil
+		}
 		m := map[string]any{}
 		child, err := b.set(nil, childPath, parts[1:], val, src)
 		if err != nil {
@@ -1107,7 +1314,7 @@ func (b *nestedBuilder) set(node any, path string, parts []string, val any, src 
 	}
 }
 
-// cloneConfigValue deep-copies generic maps/lists so Decode never mutates values held by the Store.
+// cloneConfigValue deep-copies maps and slices so Decode, Get, and Explain never share mutable references with Store layers.
 func cloneConfigValue(v any) any {
 	switch tv := v.(type) {
 	case map[string]any:
@@ -1122,6 +1329,28 @@ func cloneConfigValue(v any) any {
 			out[i] = cloneConfigValue(val)
 		}
 		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(tv))
+		for i, m := range tv {
+			if m != nil {
+				out[i] = cloneConfigValue(m).(map[string]any)
+			}
+		}
+		return out
+	case map[string]string:
+		return maps.Clone(tv)
+	case []string:
+		return slices.Clone(tv)
+	case []int:
+		return slices.Clone(tv)
+	case []int64:
+		return slices.Clone(tv)
+	case []float64:
+		return slices.Clone(tv)
+	case []bool:
+		return slices.Clone(tv)
+	case []byte:
+		return slices.Clone(tv)
 	default:
 		return v
 	}

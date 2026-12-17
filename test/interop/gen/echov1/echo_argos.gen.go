@@ -35,7 +35,7 @@ func (m *EchoRequest) BindParam(_ contract.ParamSource, name string, values []st
 	case "count":
 		v, err := strconv.ParseInt(values[0], 10, 64)
 		if err != nil {
-			return err
+			return errors.Wrap(errors.CodeInvalidArgument, "invalid parameter "+name, err)
 		}
 		m.Count = v
 	}
@@ -61,7 +61,7 @@ func (m *EchoResponse) BindParam(_ contract.ParamSource, name string, values []s
 	case "count":
 		v, err := strconv.ParseInt(values[0], 10, 64)
 		if err != nil {
-			return err
+			return errors.Wrap(errors.CodeInvalidArgument, "invalid parameter "+name, err)
 		}
 		m.Count = v
 	}

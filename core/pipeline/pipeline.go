@@ -4,6 +4,7 @@ package pipeline
 
 import (
 	"context"
+	"io"
 
 	"github.com/argos-io/argos/core/message"
 )
@@ -70,6 +71,14 @@ type ctxStream struct {
 }
 
 func (c *ctxStream) Context() context.Context { return c.ctx }
+func (c *ctxStream) Unwrap() Stream           { return c.Stream }
+
+func (c *ctxStream) Close() error {
+	if cl, ok := c.Stream.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
 
 func wrapStreamContext(next StreamHandler) StreamHandler {
 	if next == nil {

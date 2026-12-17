@@ -4,6 +4,7 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -116,6 +117,44 @@ type Framer interface {
 	WritePacket(w io.Writer, pkt *Packet, maxBytes int) error
 }
 
+// ByteStreamFramer is an optional Framer extension that inspects the underlying
+// ByteStream (for example HTTP response status/Content-Type headers) before framing.
+type ByteStreamFramer interface {
+	Framer
+	ReadByteStreamPacket(bs ByteStream, maxBytes int) (*Packet, error)
+}
+
+// EarlyResponseObserver is optionally implemented by client ByteStreams or PacketStreams
+// (such as HTTP) that can report whether peer response headers arrived before request
+// body transmission completed.
+type EarlyResponseObserver interface {
+	ResponseReady() bool
+}
+
+// HasEarlyResponse unwraps core PacketStream wrappers and reports whether the underlying
+// stream has already received an early response from the peer.
+func HasEarlyResponse(ps PacketStream) bool {
+	for ps != nil {
+		if ero, ok := ps.(EarlyResponseObserver); ok {
+			return ero.ResponseReady()
+		}
+		switch s := ps.(type) {
+		case *recvLimitedStream:
+			ps = s.PacketStream
+		case *filteredPacketStream:
+			ps = s.PacketStream
+		case *framedPacketStream:
+			if ero, ok := s.bs.(EarlyResponseObserver); ok {
+				return ero.ResponseReady()
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // Frame adapts a ByteStream into a PacketStream using the protocol's Framer.
 func Frame(bs ByteStream, framer Framer, maxRecvBytes, maxSendBytes int) PacketStream {
 	if maxRecvBytes <= 0 {
@@ -139,6 +178,43 @@ type framedPacketStream struct {
 	maxSendBytes int
 	readMu       sync.Mutex
 	writeMu      sync.Mutex
+	bufReader    io.Reader
+}
+
+type lockedByteStream interface {
+	WithLockedReader(func(io.Reader) (*Packet, error)) (*Packet, error)
+}
+
+type bufferedByteStream struct {
+	ByteStream
+	fps *framedPacketStream
+}
+
+func (b *bufferedByteStream) Reader() io.Reader {
+	return b.fps.readerLocked()
+}
+
+func (b *bufferedByteStream) ResponseReady() bool {
+	if ero, ok := b.ByteStream.(EarlyResponseObserver); ok {
+		return ero.ResponseReady()
+	}
+	return false
+}
+
+func (f *framedPacketStream) readerLocked() io.Reader {
+	if f.bufReader != nil {
+		return f.bufReader
+	}
+	raw := f.bs.Reader()
+	if raw == nil {
+		return nil
+	}
+	if _, ok := raw.(io.ByteReader); ok {
+		f.bufReader = raw
+	} else {
+		f.bufReader = bufio.NewReaderSize(raw, 8<<10)
+	}
+	return f.bufReader
 }
 
 func (f *framedPacketStream) Context() context.Context { return f.bs.Context() }
@@ -165,7 +241,19 @@ func (f *framedPacketStream) ReadPacket(ctx context.Context) (*Packet, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.From(err)
 	}
-	pkt, err := f.framer.ReadPacket(f.bs.Reader(), f.maxRecvBytes)
+	var (
+		pkt *Packet
+		err error
+	)
+	if bsf, ok := f.framer.(ByteStreamFramer); ok {
+		targetBS := f.bs
+		if _, hasLocked := f.bs.(lockedByteStream); !hasLocked {
+			targetBS = &bufferedByteStream{ByteStream: f.bs, fps: f}
+		}
+		pkt, err = bsf.ReadByteStreamPacket(targetBS, f.maxRecvBytes)
+	} else {
+		pkt, err = f.framer.ReadPacket(f.readerLocked(), f.maxRecvBytes)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +313,7 @@ type peekedByteStream struct {
 	reader io.Reader
 }
 
-func (p *peekedByteStream) Head() StreamHead  { return p.head }
+func (p *peekedByteStream) Head() StreamHead  { return p.head.Clone() }
 func (p *peekedByteStream) Reader() io.Reader { return p.reader }
 
 // Target identifies a dial destination for a ClientTransport.

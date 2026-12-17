@@ -42,6 +42,19 @@ func TestBinaryCodecConformance(t *testing.T) {
 		&message.Envelope{Service: "demo.Bin", Method: "Echo", Pattern: message.PatternUnary, Body: &echoReq{Seq: 1, Text: "hi"}},
 		&message.Envelope{Service: "demo.Bin", Method: "Echo", Pattern: message.PatternUnary, Body: &echoResp{Seq: 1, Text: "HI"}},
 	)
+	argostest.VerifyFramer(t, proto.NewFramer())
+	argostest.VerifyByteTransport(t, func(t *testing.T) (transport.ServerTransport, transport.ClientTransport, transport.Target, func()) {
+		s, err := tcptransport.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		muxSrv := binary.WrapMuxServerTransport(s)
+		c := tcptransport.NewClientTransport("tcp")
+		return muxSrv, c, transport.Target{Network: "tcp", Address: muxSrv.Addr()}, func() {
+			_ = c.Close(context.Background())
+			_ = muxSrv.Close(context.Background())
+		}
+	})
 }
 
 func TestBinaryMux100ConcurrentAndPingIsolation(t *testing.T) {

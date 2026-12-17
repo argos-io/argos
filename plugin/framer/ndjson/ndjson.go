@@ -22,13 +22,28 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	if maxBytes <= 0 {
 		maxBytes = transport.DefaultMaxRecvMsgSize
 	}
-	var buf []byte
-	var one [1]byte
+	var (
+		buf           []byte
+		one           [1]byte
+		br, hasByteRd = r.(io.ByteReader)
+	)
 
 	for {
-		n, err := r.Read(one[:])
+		var (
+			b    byte
+			n    int
+			err  error
+		)
+		if hasByteRd {
+			b, err = br.ReadByte()
+			if err == nil {
+				n = 1
+			}
+		} else {
+			n, err = r.Read(one[:])
+			b = one[0]
+		}
 		if n > 0 {
-			b := one[0]
 			if b == '\n' {
 				if len(buf) > 0 && buf[len(buf)-1] == '\r' {
 					buf = buf[:len(buf)-1]
@@ -56,6 +71,19 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	}
 }
 
+// ReadByteStreamPacket locks single-session ByteStreams across the entire line
+// read when supported so concurrent streams cannot interleave bytes.
+func (f Framer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	if lr, ok := bs.(interface {
+		WithLockedReader(func(io.Reader) (*transport.Packet, error)) (*transport.Packet, error)
+	}); ok {
+		return lr.WithLockedReader(func(r io.Reader) (*transport.Packet, error) {
+			return f.ReadPacket(r, maxBytes)
+		})
+	}
+	return f.ReadPacket(bs.Reader(), maxBytes)
+}
+
 // WritePacket writes one line. maxBytes <= 0 selects
 // transport.DefaultMaxSendMsgSize.
 func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
@@ -70,15 +98,15 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 			"ndjson outgoing payload %d exceeds max size %d", len(pkt.Payload), maxBytes).
 			WithDomain(errors.DomainProtocol)
 	}
-	if bytes.IndexByte(pkt.Payload, '\n') >= 0 {
-		return errors.New(errors.CodeInvalidArgument, "ndjson payload must not contain embedded newlines").
+	if bytes.IndexAny(pkt.Payload, "\r\n") >= 0 {
+		return errors.New(errors.CodeInvalidArgument, "ndjson payload must not contain embedded CR or LF").
 			WithDomain(errors.DomainProtocol)
 	}
-	if err := writeAll(w, pkt.Payload); err != nil {
+	frame := make([]byte, len(pkt.Payload)+1)
+	copy(frame, pkt.Payload)
+	frame[len(pkt.Payload)] = '\n'
+	if err := writeAll(w, frame); err != nil {
 		return errors.Wrap(errors.CodeUnavailable, "ndjson payload write failed", err).WithDomain(errors.DomainProtocol)
-	}
-	if err := writeAll(w, []byte{'\n'}); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "ndjson delimiter write failed", err).WithDomain(errors.DomainProtocol)
 	}
 	return nil
 }

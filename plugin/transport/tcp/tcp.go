@@ -4,13 +4,17 @@ package tcptransport
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 
+	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/transport"
 )
 
@@ -28,27 +32,50 @@ type ServerTransport struct {
 	cancelConns context.CancelFunc
 }
 
-// Listen creates a ServerTransport immediately bound to network ("tcp", "unix", etc.) and address.
-func Listen(network, address string) (*ServerTransport, error) {
+func newServerTransport(network string) *ServerTransport {
 	if network == "" {
 		network = "tcp"
 	}
-	ln, err := net.Listen(network, address)
-	if err != nil {
-		return nil, errors.Wrap(errors.CodeUnavailable, "failed to bind listener", err)
-	}
 	return &ServerTransport{
-		network:  network,
-		listener: ln,
-		conns:    make(map[net.Conn]chan struct{}),
-	}, nil
+		network: network,
+		conns:   make(map[net.Conn]chan struct{}),
+	}
+}
+
+func (s *ServerTransport) bind(address string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New(errors.CodeFailedPrecondition, "tcp ServerTransport is closed")
+	}
+	if s.listener != nil {
+		return nil
+	}
+	ln, err := net.Listen(s.network, address)
+	if err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "failed to bind listener", err)
+	}
+	s.listener = ln
+	return nil
+}
+
+// Listen creates a ServerTransport immediately bound to network ("tcp", "unix", etc.) and address.
+func Listen(network, address string) (*ServerTransport, error) {
+	s := newServerTransport(network)
+	if err := s.bind(address); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *ServerTransport) Addr() string {
-	if s.listener == nil {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
 		return ""
 	}
-	return s.listener.Addr().String()
+	return ln.Addr().String()
 }
 
 // Serve accepts connections until ctx is cancelled or Close is called.
@@ -56,7 +83,10 @@ func (s *ServerTransport) Addr() string {
 // closed immediately. Graceful draining is performed via Close(ctx).
 // Serve returns only after every connection handler has returned.
 func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
-	if s.listener == nil {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
 		return errors.New(errors.CodeFailedPrecondition, "tcp ServerTransport listener is nil")
 	}
 
@@ -80,7 +110,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	defer wg.Wait()
 
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closed := s.closed
@@ -143,6 +173,7 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 		return nil
 	}
 	s.closed = true
+	ln := s.listener
 	pending := make([]chan struct{}, 0, len(s.conns))
 	for _, done := range s.conns {
 		pending = append(pending, done)
@@ -150,8 +181,8 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 	s.mu.Unlock()
 
 	var closeErr error
-	if s.listener != nil {
-		if err := s.listener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+	if ln != nil {
+		if err := ln.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
 			closeErr = errors.Wrap(errors.CodeInternal, "failed to close tcp listener", err)
 		}
 	}
@@ -175,6 +206,7 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 func (s *ServerTransport) forceStop() {
 	s.mu.Lock()
 	s.closed = true
+	ln := s.listener
 	cancel := s.cancelConns
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
@@ -182,8 +214,8 @@ func (s *ServerTransport) forceStop() {
 	}
 	s.mu.Unlock()
 
-	if s.listener != nil {
-		_ = s.listener.Close()
+	if ln != nil {
+		_ = ln.Close()
 	}
 	if cancel != nil {
 		cancel()
@@ -306,3 +338,197 @@ func (s *connByteStream) Close() error {
 	}
 	return nil
 }
+
+var tcpConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"network": {
+			"type": "string",
+			"enum": ["tcp", "unix"],
+			"default": "tcp",
+			"x-mutability": "static",
+			"description": "Socket network family (\"tcp\" or \"unix\")."
+		},
+		"listen_addr": {
+			"type": "string",
+			"default": "127.0.0.1:0",
+			"x-mutability": "static",
+			"description": "TCP listen address or Unix Domain Socket filesystem path."
+		}
+	}
+}`)
+
+// Descriptor exposes TCP / Unix Domain Socket ByteStream transport registration metadata for plugin.Catalog.
+func Descriptor() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Ref:          plugin.Ref{Kind: plugin.KindTransport, Name: "tcp"},
+		Version:      "0.1.0",
+		Description:  "Stdlib net.Conn ByteStream ServerTransport and ClientTransport for TCP and Unix Domain Sockets",
+		ConfigSchema: tcpConfigSchema,
+		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
+			return newManagedTransport(cfg)
+		},
+	}
+}
+
+// Transport wraps a TCP/UDS ServerTransport and ClientTransport into a single
+// managed plugin.Instance with coordinated App lifecycle and introspection.
+type Transport struct {
+	network    string
+	listenAddr string
+	clientOnly bool
+	srv        *ServerTransport
+	cli        *ClientTransport
+}
+
+var (
+	_ transport.ServerTransport = (*Transport)(nil)
+	_ transport.ClientTransport = (*Transport)(nil)
+	_ plugin.Starter            = (*Transport)(nil)
+	_ plugin.ReadyChecker       = (*Transport)(nil)
+	_ plugin.Stopper            = (*Transport)(nil)
+	_ plugin.Inspector          = (*Transport)(nil)
+)
+
+func newManagedTransport(cfg config.Decoder) (*Transport, error) {
+	network := "tcp"
+	var (
+		addr      string
+		hasListen bool
+	)
+	if cfg != nil {
+		if raw, ok := cfg.Get("network"); ok && raw != nil {
+			s, isStr := raw.(string)
+			if !isStr {
+				return nil, errors.New(errors.CodeInvalidArgument, "tcp transport: network must be a string").
+					WithDomain(errors.DomainFramework)
+			}
+			n := strings.ToLower(strings.TrimSpace(s))
+			switch n {
+			case "", "tcp":
+				network = "tcp"
+			case "unix":
+				network = "unix"
+			default:
+				return nil, errors.Newf(errors.CodeInvalidArgument, "tcp transport: unsupported network %q (expected \"tcp\" or \"unix\")", s).
+					WithDomain(errors.DomainFramework)
+			}
+		}
+		if raw, ok := cfg.Get("listen_addr"); ok && raw != nil {
+			s, isStr := raw.(string)
+			if !isStr {
+				return nil, errors.New(errors.CodeInvalidArgument, "tcp transport: listen_addr must be a string").
+					WithDomain(errors.DomainFramework)
+			}
+			hasListen = true
+			addr = strings.TrimSpace(s)
+		} else if raw, ok := cfg.Get("listen"); ok && raw != nil {
+			s, isStr := raw.(string)
+			if !isStr {
+				return nil, errors.New(errors.CodeInvalidArgument, "tcp transport: listen must be a string").
+					WithDomain(errors.DomainFramework)
+			}
+			hasListen = true
+			addr = strings.TrimSpace(s)
+		}
+	}
+
+	clientOnly := false
+	if !hasListen {
+		if network == "tcp" {
+			addr = "127.0.0.1:0"
+		} else {
+			clientOnly = true
+		}
+	} else if addr == "" {
+		clientOnly = true
+	}
+
+	return &Transport{
+		network:    network,
+		listenAddr: addr,
+		clientOnly: clientOnly,
+		srv:        newServerTransport(network),
+		cli:        NewClientTransport(network),
+	}, nil
+}
+
+// Server returns the underlying TCP/UDS ServerTransport.
+func (t *Transport) Server() *ServerTransport { return t.srv }
+
+// Client returns the underlying TCP/UDS ClientTransport.
+func (t *Transport) Client() *ClientTransport { return t.cli }
+
+func (t *Transport) Start(context.Context) error {
+	if t.clientOnly {
+		return nil
+	}
+	return t.srv.bind(t.listenAddr)
+}
+
+func (t *Transport) Ready(context.Context) error {
+	if t.clientOnly {
+		return nil
+	}
+	if t.srv.Addr() == "" {
+		return errors.New(errors.CodeUnavailable, "TCP listener not bound").WithRetryable(true)
+	}
+	return nil
+}
+
+func (t *Transport) Addr() string {
+	if a := t.srv.Addr(); a != "" {
+		return a
+	}
+	return t.listenAddr
+}
+
+func (t *Transport) Serve(ctx context.Context, onStream func(context.Context, transport.ByteStream)) error {
+	if !t.clientOnly {
+		if err := t.Start(ctx); err != nil {
+			return err
+		}
+	}
+	return t.srv.Serve(ctx, onStream)
+}
+
+func (t *Transport) ServePackets(ctx context.Context, onPacketStream func(context.Context, transport.PacketStream)) error {
+	return t.srv.ServePackets(ctx, onPacketStream)
+}
+
+func (t *Transport) IsSingleSession() bool { return t.cli.IsSingleSession() }
+
+func (t *Transport) OpenByteStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.ByteStream, error) {
+	return t.cli.OpenByteStream(ctx, target, head)
+}
+
+func (t *Transport) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
+	return t.cli.OpenPacketStream(ctx, target, head)
+}
+
+func (t *Transport) Close(ctx context.Context) error {
+	srvErr := t.srv.Close(ctx)
+	cliErr := t.cli.Close(ctx)
+	if srvErr != nil {
+		return srvErr
+	}
+	return cliErr
+}
+
+func (t *Transport) Stop(ctx context.Context) error {
+	return t.Close(ctx)
+}
+
+func (t *Transport) Inspect() any {
+	return map[string]any{
+		"network":     t.network,
+		"addr":        t.Addr(),
+		"listen_addr": t.listenAddr,
+	}
+}
+
+func (s *ServerTransport) Stop(ctx context.Context) error { return s.Close(ctx) }
+func (c *ClientTransport) Stop(ctx context.Context) error { return c.Close(ctx) }
+

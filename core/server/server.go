@@ -9,8 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"runtime/debug"
-	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,7 +41,11 @@ func WithContracts(reg *contract.Registry) Option {
 // WithTransports attaches ServerTransports to serve.
 func WithTransports(trs ...transport.ServerTransport) Option {
 	return func(s *Server) {
-		s.transports = append(s.transports, trs...)
+		for _, tr := range trs {
+			if tr != nil {
+				s.transports = append(s.transports, tr)
+			}
+		}
 	}
 }
 
@@ -95,7 +99,9 @@ func WithFilterChain(chain *pipeline.FilterChain) Option {
 // WithPacketFilters attaches optional low-level PacketFilterSpecs applied before decode / after encode.
 func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
 	return func(s *Server) {
-		s.localPacketSpecs = append(s.localPacketSpecs, specs...)
+		for _, sp := range specs {
+			s.localPacketSpecs = append(s.localPacketSpecs, sp.Clone())
+		}
 	}
 }
 
@@ -182,7 +188,8 @@ type Server struct {
 	unaryHandlers  map[string]pipeline.Handler
 	streamHandlers map[string]pipeline.StreamHandler
 
-	admitMu  sync.Mutex // serializes in-flight admission with the draining flip
+	admitMu  sync.Mutex // serializes in-flight admission with the draining flip and Serve state
+	serving  bool
 	draining atomic.Bool
 	inFlight sync.WaitGroup
 	serveWg  sync.WaitGroup
@@ -259,7 +266,11 @@ func (s *Server) PacketFilterChain() *transport.PacketFilterChain { return s.pac
 
 // LocalPacketFilters returns a copy of PacketFilters registered directly via Server options.
 func (s *Server) LocalPacketFilters() []transport.PacketFilterSpec {
-	return slices.Clone(s.localPacketSpecs)
+	out := make([]transport.PacketFilterSpec, len(s.localPacketSpecs))
+	for i, sp := range s.localPacketSpecs {
+		out[i] = sp.Clone()
+	}
+	return out
 }
 
 // RegisterTypedUnary registers a zero-reflection strongly-typed Unary or OneWay handler.
@@ -273,11 +284,12 @@ func RegisterTypedUnary[Req, Resp any](s *Server, op *contract.Operation, fn fun
 	if fn == nil {
 		return errors.New(errors.CodeInvalidArgument, "handler function cannot be nil")
 	}
-	if op.Pattern == "" {
-		op.Pattern = contract.PatternUnary
+	opCopy := op.Clone()
+	if opCopy.Pattern == "" {
+		opCopy.Pattern = contract.PatternUnary
 	}
 	spec := &contract.OperationSpec{
-		Operation:   op,
+		Operation:   opCopy,
 		NewRequest:  func() any { return new(Req) },
 		NewResponse: func() any { return new(Resp) },
 	}
@@ -291,15 +303,15 @@ func RegisterTypedUnary[Req, Resp any](s *Server, op *contract.Operation, fn fun
 		case nil:
 			typedReq = new(Req)
 		default:
-			return nil, errors.Newf(errors.CodeInvalidArgument, "unexpected request body type %T for %s", env.Body, op.FullMethod())
+			return nil, errors.Newf(errors.CodeInvalidArgument, "unexpected request body type %T for %s", env.Body, opCopy.FullMethod())
 		}
 		resp, err := fn(ctx, typedReq)
 		if err != nil {
 			return nil, err
 		}
 		return &message.Envelope{
-			Service: op.Service,
-			Method:  op.Name,
+			Service: opCopy.Service,
+			Method:  opCopy.Name,
 			Pattern: env.Pattern,
 			Meta:    make(message.Metadata),
 			Body:    resp,
@@ -341,16 +353,14 @@ func (s *Server) RegisterStream(spec *contract.OperationSpec, h pipeline.StreamH
 // error is returned. When ctx is cancelled or a transport fails, every live
 // connection is cancelled and force-closed and the Server cannot Serve again.
 func (s *Server) Serve(ctx context.Context) error {
-	if len(s.transports) == 0 {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	s.admitMu.Lock()
 	if s.draining.Load() {
 		s.admitMu.Unlock()
 		return errors.New(errors.CodeFailedPrecondition, "server is draining; Serve refused")
+	}
+	if s.serving {
+		s.admitMu.Unlock()
+		return errors.New(errors.CodeFailedPrecondition, "server is already serving; concurrent Serve refused")
 	}
 	s.connMu.Lock()
 	shut := s.connsShut
@@ -359,8 +369,21 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.admitMu.Unlock()
 		return errors.New(errors.CodeFailedPrecondition, "server is shut down; Serve refused")
 	}
+	if len(s.transports) == 0 {
+		s.admitMu.Unlock()
+		return nil
+	}
+	s.serving = true
 	s.serveWg.Add(2 * len(s.transports))
 	s.admitMu.Unlock()
+	defer func() {
+		s.admitMu.Lock()
+		s.serving = false
+		s.admitMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stopForce := context.AfterFunc(ctx, s.forceCloseConns)
 	defer stopForce()
 
@@ -528,7 +551,7 @@ func (s *Server) handleByteStream(ctx context.Context, bs transport.ByteStream) 
 	proto, peekedBS, err := s.negotiator.MatchByteStream(bs, 64)
 	if err != nil {
 		if handshakeDone() {
-			_ = bs.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{"status": "501"}})
+			_ = bs.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{"http.status": "501"}})
 		}
 		return
 	}
@@ -569,11 +592,37 @@ func (s *Server) handlePacketStreamEntry(ctx context.Context, ps transport.Packe
 	s.servePacketStream(ctx, proto, ps, handshakeDone)
 }
 
+type lockedWritePacketStream struct {
+	transport.PacketStream
+	mu *sync.Mutex
+}
+
+func (s *lockedWritePacketStream) WriteHead(ctx context.Context, head transport.StreamHead) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteHead(ctx, head)
+}
+
+func (s *lockedWritePacketStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WritePacket(ctx, pkt)
+}
+
+func (s *lockedWritePacketStream) WriteTrailers(trailers message.Metadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteTrailers(trailers)
+}
+
 func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol, ps transport.PacketStream, handshakeDone func() bool) {
 	headPeer, headLocal := headAddrs(ps.Head())
 	ps = s.packetFilters.WrapPacketStream(ps, proto.Name(), headPeer, headLocal)
 	ps = transport.LimitRecv(ps, proto.CodecRegistry().EffectiveMaxRecvSize())
 	ctx = transport.WithStreamHead(ctx, ps.Head())
+
+	var writeMu sync.Mutex
+	ctrlStream := &lockedWritePacketStream{PacketStream: ps, mu: &writeMu}
 
 	var session message.SessionView
 	if hs := proto.Handshaker(); hs != nil {
@@ -582,7 +631,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			hsCtx, hsCancel = context.WithTimeout(ctx, s.handshakeTimeout)
 		}
 		var err error
-		session, err = hs.ServerHandshake(hsCtx, ps)
+		session, err = hs.ServerHandshake(hsCtx, ctrlStream)
 		hsCancel()
 		if err != nil {
 			handshakeDone()
@@ -601,7 +650,6 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	defer cancelHandlers()
 
 	var connWg sync.WaitGroup
-	var writeMu sync.Mutex
 	var connSem chan struct{}
 	if s.maxConnConcurrency > 0 {
 		connSem = make(chan struct{}, s.maxConnConcurrency)
@@ -614,9 +662,14 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			return nil, rawErr
 		}
 		wrapped := s.filterChain.WrapUnary(info, term)
-		respEnv, outErr := wrapped(errCtx, reqEnv)
+		respEnv, outErr := s.callUnary(errCtx, wrapped, reqEnv, info)
 		if outErr == nil && respEnv == nil {
 			outErr = rawErr
+		}
+		if reqEnv != nil {
+			if td, ok := reqEnv.Delivery.(*trackedDelivery); ok {
+				autoSettleDelivery(errCtx, td, outErr)
+			}
 		}
 		if cid != "" {
 			if respEnv == nil {
@@ -633,7 +686,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			encTarget = reqEnv
 		}
 		respPkt, encErr := proto.Codec().EncodeResponse(errCtx, encTarget, s.wireErr(outErr, info), reqSpec, reg)
-		if encErr == nil {
+		if encErr == nil && respPkt != nil {
 			if cid != "" {
 				if respPkt.Headers == nil {
 					respPkt.Headers = make(message.Metadata)
@@ -662,7 +715,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		}
 		if streamErr != nil {
 			respPkt, encErr := proto.Codec().EncodeResponse(streamCtx, reqEnv, s.wireErr(streamErr, callInfoOf(streamCtx)), reqSpec, reg)
-			if encErr == nil {
+			if encErr == nil && respPkt != nil {
 				writeMu.Lock()
 				_ = writeResponsePacket(streamCtx, ps, respPkt, &headWritten)
 				writeMu.Unlock()
@@ -675,6 +728,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	if shr, ok := proto.Codec().(codec.StreamHeadResolver); ok {
 		reg := proto.CodecRegistry()
 		headEnv, headSpec, headErr := shr.ResolveStreamHead(ctx, ps, s.contracts, reg)
+		ctx = transport.WithStreamHead(ctx, ps.Head())
 		if headEnv == nil {
 			headEnv = &message.Envelope{Meta: ps.Head().Headers.Clone()}
 			if headSpec != nil && headSpec.Operation != nil {
@@ -722,9 +776,12 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				headWritten: &headWritten,
 				control:     proto.ControlHandler(),
 			}
-			wrapped := s.filterChain.WrapStream(callInfo, streamH)
+			wrapped := s.filterChain.WrapStream(callInfo, func(hCtx context.Context, sw pipeline.Stream) error {
+				st.setContext(hCtx)
+				return streamH(hCtx, sw)
+			})
 			streamErr := s.callStream(callCtx, wrapped, st, callInfo)
-			finalizeStream(callCtx, streamErr, headEnv, headSpec, reg)
+			finalizeStream(st.Context(), streamErr, headEnv, headSpec, reg)
 			s.inFlight.Done()
 			return
 		}
@@ -735,6 +792,11 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	// true when the connection loop must stop.
 	var dispatchPacket func(pkt *transport.Packet, inStream bool) bool
 	dispatchPacket = func(pkt *transport.Packet, inStream bool) bool {
+		var td *trackedDelivery
+		if pkt != nil && pkt.Delivery != nil {
+			td = wrapTrackedDelivery(pkt.Delivery)
+			pkt.Delivery = td
+		}
 		reg := proto.CodecRegistry()
 		env, spec, decodeErr := proto.Codec().DecodeRequest(ctx, ps, pkt, s.contracts, reg)
 		if env == nil {
@@ -747,6 +809,11 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				env.Method = spec.Operation.Name
 				env.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
 			}
+		}
+		if env.Delivery == nil && td != nil {
+			env.Delivery = td
+		} else if env.Delivery != nil {
+			env.Delivery = wrapTrackedDelivery(env.Delivery)
 		}
 		env.Session = session
 		callInfo := buildServerCallInfo(proto.Name(), env, spec, session, ps)
@@ -762,7 +829,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			return false
 		}
 
-		fullMethod := env.Service + "/" + env.Method
+		fullMethod := strings.Trim(strings.TrimSpace(env.Service), "/") + "/" + strings.Trim(strings.TrimSpace(env.Method), "/")
 		s.mu.RLock()
 		unaryH, isUnary := s.unaryHandlers[fullMethod]
 		streamH, isStream := s.streamHandlers[fullMethod]
@@ -801,9 +868,12 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				corrID:      corrID,
 				demux:       func(p *transport.Packet) bool { return dispatchPacket(p, true) },
 			}
-			wrapped := s.filterChain.WrapStream(callInfo, streamH)
+			wrapped := s.filterChain.WrapStream(callInfo, func(hCtx context.Context, sw pipeline.Stream) error {
+				st.setContext(hCtx)
+				return streamH(hCtx, sw)
+			})
 			streamErr := s.callStream(streamCtx, wrapped, st, callInfo)
-			finalizeStream(streamCtx, streamErr, env, spec, reg)
+			finalizeStream(st.Context(), streamErr, env, spec, reg)
 			cancelDl()
 			s.inFlight.Done()
 			return true
@@ -844,6 +914,9 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			wrapped := s.filterChain.WrapUnary(info, h)
 			respEnv, respErr := s.callUnary(dlCtx, wrapped, reqEnv, info)
 			if reqEnv.Pattern == message.PatternOneWay {
+				if td, ok := reqEnv.Delivery.(*trackedDelivery); ok {
+					autoSettleDelivery(dlCtx, td, respErr)
+				}
 				return
 			}
 			if cid != "" {
@@ -857,7 +930,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				}
 			}
 			respPkt, encErr := proto.Codec().EncodeResponse(dlCtx, respEnv, s.wireErr(respErr, info), reqSpec, reg)
-			if encErr != nil {
+			if encErr != nil || respPkt == nil {
 				return
 			}
 			if cid != "" {
@@ -884,13 +957,13 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				cancelHandlers()
 			}
 			var ae *errors.Error
-			if err != io.EOF && !stderrors.Is(err, context.Canceled) && stderrors.As(err, &ae) && ae.Code != errors.CodeCanceled && ae.Code != errors.CodeUnavailable {
+			if err != io.EOF && !stderrors.Is(err, context.Canceled) && stderrors.As(err, &ae) && ae != nil && ae.Code != errors.CodeCanceled && ae.Code != errors.CodeUnavailable {
 				reqEnv := &message.Envelope{
 					Service: ps.Head().Path,
 					Meta:    ps.Head().Headers.Clone(),
 				}
 				respPkt, encErr := proto.Codec().EncodeResponse(ctx, reqEnv, s.wireErr(ae, pipeline.CallInfo{}), nil, proto.CodecRegistry())
-				if encErr == nil {
+				if encErr == nil && respPkt != nil {
 					writeMu.Lock()
 					_ = writeResponsePacket(ctx, ps, respPkt, &headWritten)
 					writeMu.Unlock()
@@ -902,7 +975,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			continue
 		}
 		if ch := proto.ControlHandler(); ch != nil {
-			handled, err := ch.HandleControl(ctx, ps, pkt)
+			handled, err := ch.HandleControl(ctx, ctrlStream, pkt)
 			if err != nil {
 				return
 			}
@@ -1025,6 +1098,7 @@ func isStreamingPattern(p contract.Pattern) bool {
 }
 
 type serverPipelineStream struct {
+	ctxMu       sync.RWMutex
 	ctx         context.Context
 	ps          transport.PacketStream
 	codec       codec.EnvelopeCodec
@@ -1043,7 +1117,20 @@ type serverPipelineStream struct {
 	demux  func(*transport.Packet) bool
 }
 
-func (s *serverPipelineStream) Context() context.Context     { return s.ctx }
+func (s *serverPipelineStream) setContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	s.ctxMu.Lock()
+	s.ctx = ctx
+	s.ctxMu.Unlock()
+}
+
+func (s *serverPipelineStream) Context() context.Context {
+	s.ctxMu.RLock()
+	defer s.ctxMu.RUnlock()
+	return s.ctx
+}
 func (s *serverPipelineStream) Meta() message.Metadata       { return s.ps.Head().Headers }
 func (s *serverPipelineStream) Session() message.SessionView { return s.session }
 func (s *serverPipelineStream) CloseSend() error             { return s.ps.CloseWrite() }
@@ -1054,9 +1141,11 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 		s.first = nil
 		return env, nil
 	}
+	curCtx := s.Context()
+	ctrlStream := &lockedWritePacketStream{PacketStream: s.ps, mu: s.writeMu}
 	var pkt *transport.Packet
 	for {
-		p, err := s.ps.ReadPacket(s.ctx)
+		p, err := s.ps.ReadPacket(curCtx)
 		if err != nil {
 			if err == io.EOF {
 				return nil, io.EOF
@@ -1067,7 +1156,7 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 			continue
 		}
 		if s.control != nil {
-			handled, cerr := s.control.HandleControl(s.ctx, s.ps, p)
+			handled, cerr := s.control.HandleControl(curCtx, ctrlStream, p)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -1086,7 +1175,7 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 		pkt = p
 		break
 	}
-	env, _, err := s.codec.DecodeRequest(s.ctx, s.ps, pkt, s.contracts, s.reg)
+	env, _, err := s.codec.DecodeRequest(curCtx, s.ps, pkt, s.contracts, s.reg)
 	if err != nil {
 		return nil, err
 	}
@@ -1095,13 +1184,14 @@ func (s *serverPipelineStream) Recv() (*message.Envelope, error) {
 }
 
 func (s *serverPipelineStream) Send(msg *message.Envelope) error {
-	pkt, err := s.codec.EncodeResponse(s.ctx, msg, nil, s.spec, s.reg)
+	curCtx := s.Context()
+	pkt, err := s.codec.EncodeResponse(curCtx, msg, nil, s.spec, s.reg)
 	if err != nil {
 		return err
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return writeResponsePacket(s.ctx, s.ps, pkt, s.headWritten)
+	return writeResponsePacket(curCtx, s.ps, pkt, s.headWritten)
 }
 
 // registerError maps contract.Registry sentinel errors onto canonical codes.
@@ -1160,4 +1250,68 @@ func (s *Server) wireErr(err error, info pipeline.CallInfo) error {
 func callInfoOf(ctx context.Context) pipeline.CallInfo {
 	ci, _ := pipeline.CallInfoFromContext(ctx)
 	return ci
+}
+
+type trackedDelivery struct {
+	inner   message.Delivery
+	settled atomic.Bool
+}
+
+func wrapTrackedDelivery(d message.Delivery) *trackedDelivery {
+	if d == nil {
+		return nil
+	}
+	if td, ok := d.(*trackedDelivery); ok {
+		return td
+	}
+	return &trackedDelivery{inner: d}
+}
+
+func (t *trackedDelivery) Ack(ctx context.Context) error {
+	t.settled.Store(true)
+	if err := t.inner.Ack(ctx); err != nil {
+		t.settled.Store(false)
+		return err
+	}
+	return nil
+}
+
+func (t *trackedDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
+	t.settled.Store(true)
+	if err := t.inner.Nack(ctx, opts); err != nil {
+		t.settled.Store(false)
+		return err
+	}
+	return nil
+}
+
+func (t *trackedDelivery) Extend(ctx context.Context, seconds int64) error {
+	return t.inner.Extend(ctx, seconds)
+}
+
+func (t *trackedDelivery) DeadLetter(ctx context.Context, reason error) error {
+	t.settled.Store(true)
+	if err := t.inner.DeadLetter(ctx, reason); err != nil {
+		t.settled.Store(false)
+		return err
+	}
+	return nil
+}
+
+func autoSettleDelivery(ctx context.Context, td *trackedDelivery, callErr error) {
+	if td == nil || td.settled.Load() {
+		return
+	}
+	settleCtx := context.WithoutCancel(ctx)
+	if callErr == nil {
+		_ = td.Ack(settleCtx)
+		return
+	}
+	if errors.IsRetryable(callErr) {
+		_ = td.Nack(settleCtx, message.NackOptions{Requeue: true, Reason: callErr})
+		return
+	}
+	if dlErr := td.DeadLetter(settleCtx, callErr); dlErr != nil {
+		_ = td.Nack(settleCtx, message.NackOptions{Requeue: false, Reason: callErr})
+	}
 }

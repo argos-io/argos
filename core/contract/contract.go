@@ -3,9 +3,11 @@
 package contract
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +39,60 @@ func (s ParamSource) String() string {
 	default:
 		return "unspecified"
 	}
+}
+
+// MarshalJSON encodes ParamSource as its canonical lowercase wire name.
+func (s ParamSource) MarshalJSON() ([]byte, error) {
+	switch s {
+	case 0:
+		return []byte(`""`), nil
+	case ParamPath, ParamQuery, ParamHeader, ParamCookie, ParamBody:
+		return json.Marshal(s.String())
+	default:
+		return nil, fmt.Errorf("contract: invalid ParamSource(%d)", uint8(s))
+	}
+}
+
+// UnmarshalJSON decodes ParamSource from either a canonical string ("path", "query",
+// "header", "cookie", "body") or a legacy uint8 enum code (0..5).
+func (s *ParamSource) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		switch strings.ToLower(strings.TrimSpace(str)) {
+		case "", "unspecified":
+			*s = 0
+		case "path":
+			*s = ParamPath
+		case "query":
+			*s = ParamQuery
+		case "header":
+			*s = ParamHeader
+		case "cookie":
+			*s = ParamCookie
+		case "body":
+			*s = ParamBody
+		default:
+			return fmt.Errorf("contract: unknown ParamSource %q", str)
+		}
+		return nil
+	}
+	var code uint8
+	if err := json.Unmarshal(trimmed, &code); err != nil {
+		return fmt.Errorf("contract: invalid ParamSource %s: %w", string(trimmed), err)
+	}
+	if ParamSource(code) > ParamBody {
+		return fmt.Errorf("contract: ParamSource code %d out of range", code)
+	}
+	*s = ParamSource(code)
+	return nil
 }
 
 // SideEffect classifies operation side effects for Retry, AuthZ, and MCP annotations.
@@ -113,7 +169,33 @@ func (o *Operation) FullMethod() string {
 	if o == nil {
 		return ""
 	}
-	return strings.TrimPrefix(o.Service, "/") + "/" + strings.TrimPrefix(o.Name, "/")
+	return opKey(o.Service, o.Name)
+}
+
+// Clone returns a deep copy of o.
+func (o *Operation) Clone() *Operation {
+	if o == nil {
+		return nil
+	}
+	cp := *o
+	cp.Examples = slices.Clone(o.Examples)
+	cp.SensitiveFields = slices.Clone(o.SensitiveFields)
+	if o.HTTP != nil {
+		h := *o.HTTP
+		h.Params = slices.Clone(o.HTTP.Params)
+		cp.HTTP = &h
+	}
+	if o.MQ != nil {
+		m := *o.MQ
+		cp.MQ = &m
+	}
+	if o.Tool.Exposed != nil {
+		b := *o.Tool.Exposed
+		cp.Tool.Exposed = &b
+	}
+	cp.InputSchema = slices.Clone(o.InputSchema)
+	cp.OutputSchema = slices.Clone(o.OutputSchema)
+	return &cp
 }
 
 // IsToolExposed applies the Argos default MCP/Agent exposure rules:
@@ -215,21 +297,37 @@ func (r *Registry) Register(spec *OperationSpec) error {
 	if spec == nil || spec.Operation == nil {
 		return fmt.Errorf("%w: cannot register nil operation spec", ErrInvalidSpec)
 	}
-	if spec.Operation.Service == "" || spec.Operation.Name == "" {
-		return fmt.Errorf("%w: operation service and name must be non-empty", ErrInvalidSpec)
+	svc := strings.Trim(strings.TrimSpace(spec.Operation.Service), "/")
+	name := strings.Trim(strings.TrimSpace(spec.Operation.Name), "/")
+	if svc == "" || name == "" || strings.Contains(svc, "/") || strings.Contains(name, "//") ||
+		strings.ContainsAny(svc, " \t\r\n") || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("%w: operation service and name must be valid non-empty identifiers", ErrInvalidSpec)
 	}
-	key := opKey(spec.Operation.Service, spec.Operation.Name)
+	key := opKey(svc, name)
 
 	var route *httpRoute
 	if spec.Operation.HTTP != nil && spec.Operation.HTTP.Path != "" {
-		method := strings.ToUpper(spec.Operation.HTTP.Method)
+		method := strings.ToUpper(strings.TrimSpace(spec.Operation.HTTP.Method))
 		if method == "" {
 			method = "POST"
 		}
 		segs := splitPath(spec.Operation.HTTP.Path)
 		literals := 0
+		seenParams := make(map[string]struct{})
 		for _, s := range segs {
-			if !isParamSegment(s) {
+			if strings.ContainsAny(s, "{}") {
+				if !isParamSegment(s) {
+					return fmt.Errorf("%w: malformed route parameter segment %q in %q", ErrInvalidSpec, s, spec.Operation.HTTP.Path)
+				}
+				paramName := s[1 : len(s)-1]
+				if strings.TrimSpace(paramName) == "" || strings.TrimSpace(paramName) != paramName || strings.ContainsAny(paramName, "{}") {
+					return fmt.Errorf("%w: invalid route parameter name %q in %q", ErrInvalidSpec, s, spec.Operation.HTTP.Path)
+				}
+				if _, dup := seenParams[paramName]; dup {
+					return fmt.Errorf("%w: duplicate route parameter %q in %q", ErrInvalidSpec, paramName, spec.Operation.HTTP.Path)
+				}
+				seenParams[paramName] = struct{}{}
+			} else {
 				literals++
 			}
 		}
@@ -306,7 +404,7 @@ func (r *Registry) MatchHTTPRoute(httpMethod, path string) (*OperationSpec, map[
 	if r == nil {
 		return nil, nil, false
 	}
-	method := strings.ToUpper(httpMethod)
+	method := strings.ToUpper(strings.TrimSpace(httpMethod))
 	pathSegs := splitPath(path)
 
 	r.mu.RLock()
@@ -345,7 +443,7 @@ func (r *Registry) Document(version string) *Document {
 	byService := make(map[string]*Service)
 	var names []string
 	for _, spec := range specs {
-		svcName := spec.Operation.Service
+		svcName := strings.Trim(strings.TrimSpace(spec.Operation.Service), "/")
 		svc, ok := byService[svcName]
 		if !ok {
 			svc = &Service{Name: svcName}
@@ -363,7 +461,7 @@ func (r *Registry) Document(version string) *Document {
 }
 
 func opKey(service, method string) string {
-	return strings.TrimPrefix(service, "/") + "/" + strings.TrimPrefix(method, "/")
+	return strings.Trim(strings.TrimSpace(service), "/") + "/" + strings.Trim(strings.TrimSpace(method), "/")
 }
 
 func splitPath(p string) []string {
@@ -375,7 +473,7 @@ func splitPath(p string) []string {
 }
 
 func isParamSegment(seg string) bool {
-	return len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}'
+	return len(seg) >= 3 && seg[0] == '{' && seg[len(seg)-1] == '}'
 }
 
 func matchSegments(tmpl, actual []string) (map[string]string, bool) {

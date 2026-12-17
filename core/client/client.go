@@ -9,7 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/url"
-	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -132,7 +132,9 @@ func WithAttemptFilterChain(chain *pipeline.FilterChain) Option {
 // WithPacketFilters attaches optional low-level PacketFilterSpecs to this Client.
 func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
 	return func(c *Client) {
-		c.localPacket = append(c.localPacket, specs...)
+		for _, sp := range specs {
+			c.localPacket = append(c.localPacket, sp.Clone())
+		}
 	}
 }
 
@@ -274,7 +276,11 @@ func (c *Client) LocalAttemptFilters() []pipeline.FilterSpec {
 
 // LocalPacketFilters returns a copy of PacketFilters added directly via Client options.
 func (c *Client) LocalPacketFilters() []transport.PacketFilterSpec {
-	return slices.Clone(c.localPacket)
+	out := make([]transport.PacketFilterSpec, len(c.localPacket))
+	for i, sp := range c.localPacket {
+		out[i] = sp.Clone()
+	}
+	return out
 }
 
 // Call performs a strongly-typed generic Unary RPC without reflection.
@@ -292,9 +298,8 @@ func Call[Req, Resp any](ctx context.Context, c *Client, service, method string,
 		NewResponse: func() any { return new(Resp) },
 	}
 	if c.contracts != nil {
-		if known, ok := c.contracts.LookupOperation(service, method); ok && known != nil {
-			mergedOp := *known.Operation
-			spec.Operation = &mergedOp
+		if known, ok := c.contracts.LookupOperation(service, method); ok && known != nil && known.Operation != nil {
+			spec.Operation = known.Operation.Clone()
 		}
 	}
 
@@ -355,6 +360,7 @@ func (c *Client) Invoke(ctx context.Context, env *message.Envelope, spec *contra
 	if env == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "envelope cannot be nil")
 	}
+	env = env.Clone()
 
 	cc := &callConfig{}
 	for _, opt := range opts {
@@ -393,7 +399,22 @@ func (c *Client) Invoke(ctx context.Context, env *message.Envelope, spec *contra
 	var attemptCounter atomic.Int32
 	attemptEntry := func(attemptCtx context.Context, attemptEnv *message.Envelope) (*message.Envelope, error) {
 		n := int(attemptCounter.Add(1))
-		ep, err := c.selector.Select(attemptCtx, c.target, attemptEnv.Meta)
+		attemptEnv = attemptEnv.Clone()
+		if attemptEnv != nil && attemptEnv.Meta.Get(message.MetaDeadline) != "" {
+			if dl, hasDL := attemptCtx.Deadline(); hasDL {
+				rem := time.Until(dl).Milliseconds()
+				if rem <= 0 {
+					return nil, errors.From(context.DeadlineExceeded)
+				}
+				attemptEnv.Meta = message.EnsureMetadata(attemptEnv.Meta)
+				attemptEnv.Meta.Set(message.MetaDeadline, strconv.FormatInt(rem, 10))
+			}
+		}
+		var reqMeta message.Metadata
+		if attemptEnv != nil {
+			reqMeta = attemptEnv.Meta
+		}
+		ep, err := c.selector.Select(attemptCtx, c.target, reqMeta)
 		if err != nil {
 			return nil, err
 		}
@@ -412,18 +433,58 @@ func (c *Client) Invoke(ctx context.Context, env *message.Envelope, spec *contra
 	return outerWrapped(logicalCtx, env)
 }
 
+type clientLockedWriteStream struct {
+	transport.PacketStream
+	mu *sync.Mutex
+}
+
+func (s *clientLockedWriteStream) WriteHead(ctx context.Context, head transport.StreamHead) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteHead(ctx, head)
+}
+
+func (s *clientLockedWriteStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WritePacket(ctx, pkt)
+}
+
+func (s *clientLockedWriteStream) WriteTrailers(trailers message.Metadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.WriteTrailers(trailers)
+}
+
 func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, ep naming.Endpoint) (*message.Envelope, error) {
 	start := time.Now()
+	if env != nil && env.Meta.Get(message.MetaDeadline) != "" {
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			rem := time.Until(dl).Milliseconds()
+			if rem <= 0 {
+				err := errors.From(context.DeadlineExceeded)
+				c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: err})
+				return nil, err
+			}
+			env = env.Clone()
+			env.Meta = message.EnsureMetadata(env.Meta)
+			env.Meta.Set(message.MetaDeadline, strconv.FormatInt(rem, 10))
+		}
+	}
 	reg := c.protocol.CodecRegistry()
 	reqPkt, err := c.protocol.Codec().EncodeRequest(ctx, env, spec, reg)
 	if err != nil {
 		c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: err})
 		return nil, err
 	}
+	if reqPkt == nil {
+		reqPkt = &transport.Packet{}
+	}
 
 	head := streamHeadFromPacket(env, reqPkt)
 	ps, err := c.openAttemptStreamWithHead(ctx, ep, head)
 	if err != nil {
+		err = ctxAwareErr(ctx, err)
 		c.selector.Report(naming.Feedback{
 			Endpoint:  ep,
 			Latency:   time.Since(start),
@@ -456,14 +517,16 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 
 	if reqPkt.Attrs["http.no_body"] != "true" {
 		if err := ps.WritePacket(ctx, reqPkt); err != nil {
-			err = ctxAwareErr(ctx, err)
-			c.selector.Report(naming.Feedback{
-				Endpoint:  ep,
-				Latency:   time.Since(start),
-				Err:       err,
-				Retryable: true,
-			})
-			return nil, err
+			if !(env.Pattern != message.PatternOneWay && ctx.Err() == nil && transport.HasEarlyResponse(ps)) {
+				err = ctxAwareErr(ctx, err)
+				c.selector.Report(naming.Feedback{
+					Endpoint:  ep,
+					Latency:   time.Since(start),
+					Err:       err,
+					Retryable: errors.IsRetryable(err),
+				})
+				return nil, err
+			}
 		}
 	}
 	if env.Pattern == message.PatternOneWay {
@@ -474,6 +537,9 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 	if env.Pattern == message.PatternUnary && !c.transport.IsSingleSession() && reqPkt.Attrs["argos.keep_open"] != "true" {
 		_ = ps.CloseWrite()
 	}
+
+	var writeMu sync.Mutex
+	ctrlStream := &clientLockedWriteStream{PacketStream: ps, mu: &writeMu}
 
 	for {
 		respPkt, err := ps.ReadPacket(ctx)
@@ -505,10 +571,13 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 			})
 			return nil, err
 		}
+		if respPkt == nil {
+			continue
+		}
 		if ch := c.protocol.ControlHandler(); ch != nil {
-			handled, ctrlErr := ch.HandleControl(ctx, ps, respPkt)
+			handled, ctrlErr := ch.HandleControl(ctx, ctrlStream, respPkt)
 			if ctrlErr != nil {
-				c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: ctrlErr})
+				c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start), Err: ctrlErr, Retryable: errors.IsRetryable(ctrlErr)})
 				return nil, ctrlErr
 			}
 			if handled {
@@ -702,21 +771,37 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 	logicalInfo := buildClientCallInfo(pipeline.StageClientLogical, c.protocol.Name(), env, spec, nil, 0)
 	logicalCtx := pipeline.WithCallInfo(ctx, logicalInfo)
 	lcs := &lazyClientStream{
-		ctx:  logicalCtx,
-		meta: mergedMeta,
+		fallbackCtx:  logicalCtx,
+		fallbackMeta: mergedMeta,
 	}
 
 	var attemptCounter atomic.Int32
 	logicalEntry := func(lCtx context.Context, s pipeline.Stream) error {
 		n := int(attemptCounter.Add(1))
-		ep, err := c.selector.Select(lCtx, c.target, mergedMeta)
+		attemptMeta := s.Meta().Clone()
+		if len(attemptMeta) == 0 {
+			attemptMeta = mergedMeta.Clone()
+		}
+		if attemptMeta.Get(message.MetaDeadline) != "" {
+			if dl, hasDL := lCtx.Deadline(); hasDL {
+				rem := time.Until(dl).Milliseconds()
+				if rem <= 0 {
+					return errors.From(context.DeadlineExceeded)
+				}
+				attemptMeta = message.EnsureMetadata(attemptMeta)
+				attemptMeta.Set(message.MetaDeadline, strconv.FormatInt(rem, 10))
+			}
+		}
+		ep, err := c.selector.Select(lCtx, c.target, attemptMeta)
 		if err != nil {
 			return err
 		}
 		start := time.Now()
+		attemptEnv := env.Clone()
+		attemptEnv.Meta = attemptMeta.Clone()
 		head := transport.StreamHead{
-			Path:    env.FullMethod(),
-			Headers: mergedMeta.Clone(),
+			Path:    attemptEnv.FullMethod(),
+			Headers: attemptMeta.Clone(),
 		}
 		if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
 			if spec.Operation.HTTP.Method != "" {
@@ -730,12 +815,13 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 			head.Method = "POST"
 		}
 		if shp, ok := c.protocol.Codec().(codec.StreamHeadPreparer); ok {
-			if err := shp.PrepareStreamHead(lCtx, env, spec, c.protocol.CodecRegistry(), &head); err != nil {
+			if err := shp.PrepareStreamHead(lCtx, attemptEnv, spec, c.protocol.CodecRegistry(), &head); err != nil {
 				return err
 			}
 		}
 		ps, err := c.openAttemptStreamWithHead(lCtx, ep, head)
 		if err != nil {
+			err = ctxAwareErr(lCtx, err)
 			c.selector.Report(naming.Feedback{
 				Endpoint:  ep,
 				Latency:   time.Since(start),
@@ -744,12 +830,17 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 			})
 			return err
 		}
+		stopOuterWatch := context.AfterFunc(lCtx, func() { _ = ps.Close() })
+		defer func() {
+			stopOuterWatch()
+			_ = ps.Close()
+		}()
 
 		var session message.SessionView
 		if hs := c.protocol.Handshaker(); hs != nil {
 			session, err = hs.ClientHandshake(lCtx, ps)
 			if err != nil {
-				_ = ps.Close()
+				err = ctxAwareErr(lCtx, err)
 				c.selector.Report(naming.Feedback{
 					Endpoint:  ep,
 					Latency:   time.Since(start),
@@ -761,16 +852,31 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 		}
 
 		epCopy := ep.Clone()
-		attemptInfo := buildClientCallInfo(pipeline.StageClientAttempt, c.protocol.Name(), env, spec, &epCopy, n)
+		attemptInfo := buildClientCallInfo(pipeline.StageClientAttempt, c.protocol.Name(), attemptEnv, spec, &epCopy, n)
 		attemptCtx := pipeline.WithCallInfo(lCtx, attemptInfo)
 
-		lcs.attach(attemptCtx, ps, c.protocol.Codec(), c.protocol.CodecRegistry(), spec, session)
+		attemptState := &clientAttemptStream{
+			ctx:     attemptCtx,
+			ps:      ps,
+			codec:   c.protocol.Codec(),
+			reg:     c.protocol.CodecRegistry(),
+			spec:    spec,
+			session: session,
+			control: c.protocol.ControlHandler(),
+		}
+		lcs.attach(attemptState)
 
 		attemptStream := pipeline.WithStreamContext(s, attemptCtx)
-		wrappedAttempt := c.attemptChain.WrapStream(attemptInfo, fn)
+		wrappedAttempt := c.attemptChain.WrapStream(attemptInfo, func(sCtx context.Context, sw pipeline.Stream) error {
+			attemptState.setContext(sCtx)
+			if sCtx != lCtx {
+				stopInnerWatch := context.AfterFunc(sCtx, func() { _ = ps.Close() })
+				defer stopInnerWatch()
+			}
+			return fn(sCtx, sw)
+		})
 		runErr := wrappedAttempt(attemptCtx, attemptStream)
 
-		_ = ps.Close()
 		c.selector.Report(naming.Feedback{
 			Endpoint:  ep,
 			Latency:   time.Since(start),
@@ -878,146 +984,179 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 	return transport.LimitRecv(ps, c.protocol.CodecRegistry().EffectiveMaxRecvSize()), nil
 }
 
-type lazyClientStream struct {
-	mu      sync.RWMutex
+type clientAttemptStream struct {
+	ctxMu   sync.RWMutex
 	ctx     context.Context
-	meta    message.Metadata
+	writeMu sync.Mutex
 	ps      transport.PacketStream
 	codec   codec.EnvelopeCodec
 	reg     *codec.Registry
 	spec    *contract.OperationSpec
 	session message.SessionView
+	control protocol.ControlHandler
 }
 
-func (s *lazyClientStream) attach(ctx context.Context, ps transport.PacketStream, cdc codec.EnvelopeCodec, reg *codec.Registry, spec *contract.OperationSpec, sess message.SessionView) {
-	s.mu.Lock()
-	if ctx != nil {
-		s.ctx = ctx
+func (a *clientAttemptStream) setContext(ctx context.Context) {
+	if ctx == nil {
+		return
 	}
-	s.ps = ps
-	s.codec = cdc
-	s.reg = reg
-	s.spec = spec
-	s.session = sess
-	s.mu.Unlock()
+	a.ctxMu.Lock()
+	a.ctx = ctx
+	a.ctxMu.Unlock()
+}
+
+func (a *clientAttemptStream) currentCtx() context.Context {
+	a.ctxMu.RLock()
+	defer a.ctxMu.RUnlock()
+	return a.ctx
+}
+
+type lazyClientStream struct {
+	active       atomic.Pointer[clientAttemptStream]
+	fallbackCtx  context.Context
+	fallbackMeta message.Metadata
+}
+
+func (s *lazyClientStream) attach(st *clientAttemptStream) {
+	s.active.Store(st)
 }
 
 func (s *lazyClientStream) Context() context.Context {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.ctx
+	if st := s.active.Load(); st != nil {
+		return st.currentCtx()
+	}
+	return s.fallbackCtx
 }
 
 func (s *lazyClientStream) Meta() message.Metadata {
-	s.mu.RLock()
-	ps := s.ps
-	meta := s.meta
-	s.mu.RUnlock()
-	if ps != nil {
-		return ps.Head().Headers
+	if st := s.active.Load(); st != nil && st.ps != nil {
+		return st.ps.Head().Headers
 	}
-	return meta
+	return s.fallbackMeta
 }
 
 func (s *lazyClientStream) Session() message.SessionView {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.session
+	if st := s.active.Load(); st != nil {
+		return st.session
+	}
+	return nil
 }
 
 func (s *lazyClientStream) CloseSend() error {
-	s.mu.RLock()
-	ps := s.ps
-	s.mu.RUnlock()
-	if ps == nil {
+	st := s.active.Load()
+	if st == nil || st.ps == nil {
 		return errors.New(errors.CodeFailedPrecondition, "stream is not connected")
 	}
-	return ps.CloseWrite()
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	return st.ps.CloseWrite()
 }
 
 func (s *lazyClientStream) Send(msg *message.Envelope) error {
-	s.mu.RLock()
-	ctx := s.ctx
-	ps := s.ps
-	cdc := s.codec
-	reg := s.reg
-	spec := s.spec
-	s.mu.RUnlock()
-	if ps == nil {
+	st := s.active.Load()
+	if st == nil || st.ps == nil {
 		return errors.New(errors.CodeFailedPrecondition, "stream is not connected")
 	}
+	ctx := st.currentCtx()
 	if msg == nil {
 		msg = &message.Envelope{}
 	}
-	if msg.Service == "" && spec != nil && spec.Operation != nil {
+	if msg.Service == "" && st.spec != nil && st.spec.Operation != nil {
 		cp := msg.Clone()
-		cp.Service = spec.Operation.Service
-		cp.Method = spec.Operation.Name
+		cp.Service = st.spec.Operation.Service
+		cp.Method = st.spec.Operation.Name
 		if cp.Pattern == 0 {
-			cp.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
+			cp.Pattern = pipeline.MessagePattern(st.spec.Operation.Pattern)
 		}
 		msg = cp
 	}
-	pkt, err := cdc.EncodeRequest(ctx, msg, spec, reg)
+	pkt, err := st.codec.EncodeRequest(ctx, msg, st.spec, st.reg)
 	if err != nil {
 		return err
 	}
-	return ps.WritePacket(ctx, pkt)
+	if pkt == nil {
+		return nil
+	}
+	st.writeMu.Lock()
+	err = st.ps.WritePacket(ctx, pkt)
+	st.writeMu.Unlock()
+	return ctxAwareErr(ctx, err)
 }
 
 func (s *lazyClientStream) Recv() (*message.Envelope, error) {
-	s.mu.RLock()
-	ctx := s.ctx
-	ps := s.ps
-	cdc := s.codec
-	reg := s.reg
-	spec := s.spec
-	sess := s.session
-	s.mu.RUnlock()
-	if ps == nil {
+	st := s.active.Load()
+	if st == nil || st.ps == nil {
 		return nil, errors.New(errors.CodeFailedPrecondition, "stream is not connected")
 	}
-	pkt, err := ps.ReadPacket(ctx)
-	if err != nil {
-		if err == io.EOF {
-			if eofH, ok := cdc.(codec.StreamEOFHandler); ok {
-				env, eofErr := eofH.HandleEOF(ctx, ps, spec, reg)
-				if eofErr != nil {
-					return nil, eofErr
-				}
-				if env != nil {
-					env.Session = sess
-					return env, nil
-				}
+	ctx := st.currentCtx()
+	ctrlStream := &clientLockedWriteStream{PacketStream: st.ps, mu: &st.writeMu}
+	for {
+		pkt, err := st.ps.ReadPacket(ctx)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, errors.From(ctxErr)
 			}
-			return nil, io.EOF
+			if err == io.EOF {
+				if eofH, ok := st.codec.(codec.StreamEOFHandler); ok {
+					env, eofErr := eofH.HandleEOF(ctx, st.ps, st.spec, st.reg)
+					if eofErr != nil {
+						return nil, eofErr
+					}
+					if env != nil {
+						env.Session = st.session
+						return env, nil
+					}
+				}
+				return nil, io.EOF
+			}
+			return nil, ctxAwareErr(ctx, err)
 		}
-		return nil, err
+		if pkt == nil {
+			continue
+		}
+		if st.control != nil {
+			handled, cerr := st.control.HandleControl(ctx, ctrlStream, pkt)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if handled {
+				continue
+			}
+		}
+		env, err := st.codec.DecodeResponse(ctx, st.ps, pkt, st.spec, st.reg)
+		if err != nil {
+			return nil, err
+		}
+		if env != nil {
+			env.Session = st.session
+		}
+		return env, nil
 	}
-	env, err := cdc.DecodeResponse(ctx, ps, pkt, spec, reg)
-	if err != nil {
-		return nil, err
-	}
-	if env != nil {
-		env.Session = sess
-	}
-	return env, nil
 }
 
 // ctxAwareErr normalizes attempt I/O failures into canonical *errors.Error:
-// a cancelled/expired ctx wins over the secondary I/O error it caused, and a
-// bare EOF (peer closed before responding) becomes retryable Unavailable.
+// a cancelled/expired ctx wins over the secondary I/O error it caused, a
+// bare EOF (peer closed before responding) becomes retryable Unavailable, and
+// raw non-Argos I/O errors are wrapped into canonical retryable Unavailable.
 func ctxAwareErr(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return errors.From(ctxErr)
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.From(ctxErr)
+		}
 	}
 	if stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) {
 		return errors.Wrap(errors.CodeUnavailable, "connection closed before response", err).
 			WithDomain(errors.DomainFramework).
 			WithRetryable(true)
 	}
-	return err
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return err
+	}
+	return errors.Wrap(errors.CodeUnavailable, "transport I/O error", err).
+		WithDomain(errors.DomainFramework).
+		WithRetryable(true)
 }

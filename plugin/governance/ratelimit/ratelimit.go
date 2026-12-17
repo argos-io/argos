@@ -5,6 +5,7 @@ package ratelimit
 import (
 	"container/list"
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/core/transport"
 	"github.com/argos-io/argos/plugin/governance/internal/cfgval"
 )
 
@@ -60,8 +62,17 @@ type Limiter struct {
 }
 
 func normalizePolicy(policy Policy) Policy {
+	if math.IsNaN(policy.Rate) || math.IsInf(policy.Rate, 0) || policy.Rate <= 0 {
+		policy.Rate = 0
+	}
+	if policy.Burst < 0 {
+		policy.Burst = 0
+	}
 	if policy.Rate > 0 && policy.Burst <= 0 {
 		policy.Burst = 1
+	}
+	if policy.MaxConcurrent < 0 {
+		policy.MaxConcurrent = 0
 	}
 	if policy.MaxKeys <= 0 {
 		policy.MaxKeys = DefaultMaxKeys
@@ -91,8 +102,8 @@ func New(policy Policy) *Limiter {
 // UpdatePolicy hot-swaps the rate and concurrency parameters without losing current bucket headroom.
 func (l *Limiter) UpdatePolicy(policy Policy) {
 	policy = normalizePolicy(policy)
-	now := time.Now()
 	l.mu.Lock()
+	now := time.Now()
 	prevRate := l.policy.Rate
 	if policy.KeyFunc == nil {
 		policy.KeyFunc = l.policy.KeyFunc
@@ -207,9 +218,9 @@ func (l *Limiter) Allow() (release func(), retryAfter time.Duration, ok bool) {
 // the shared default bucket). Per-key state is bounded by Policy.MaxKeys and Policy.IdleTTL.
 // When permitted, callers MUST invoke the returned release function upon completion.
 func (l *Limiter) AllowKey(key string) (release func(), retryAfter time.Duration, ok bool) {
-	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
 
 	var b *bucketState
 	if key == "" {
@@ -247,10 +258,14 @@ func (l *Limiter) AllowKey(key string) (release func(), retryAfter time.Duration
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
+			now := time.Now()
 			if b.inFlight > 0 {
 				b.inFlight--
 			}
-			b.lastAccess = time.Now()
+			b.lastAccess = now
+			if b.lruElem != nil && l.entries[b.key] == b {
+				l.lru.MoveToFront(b.lruElem)
+			}
 			l.mu.Unlock()
 		})
 	}, 0, true
@@ -264,6 +279,48 @@ func (l *Limiter) keyFor(ctx context.Context, req *message.Envelope) string {
 		return ""
 	}
 	return fn(ctx, req)
+}
+
+func (l *Limiter) streamKeyFor(ctx context.Context, s pipeline.Stream) string {
+	l.mu.Lock()
+	fn := l.policy.KeyFunc
+	l.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	var meta message.Metadata
+	if head, ok := transport.StreamHeadFromContext(ctx); ok && len(head.Headers) > 0 {
+		meta = head.Headers.Clone()
+	}
+	if s != nil {
+		if sm := s.Meta(); len(sm) > 0 {
+			if meta == nil {
+				meta = sm.Clone()
+			} else {
+				for k, vals := range sm {
+					meta.Set(k, vals...)
+				}
+			}
+		}
+	}
+	env := &message.Envelope{
+		Pattern: message.PatternBidiStream,
+		Meta:    message.EnsureMetadata(meta),
+	}
+	if ci, ok := pipeline.CallInfoFromContext(ctx); ok {
+		env.Service = ci.Service
+		env.Method = ci.Method
+		if ci.Pattern != 0 {
+			env.Pattern = ci.Pattern
+		}
+		if ci.Session != nil {
+			env.Session = ci.Session
+		}
+	}
+	if env.Session == nil && s != nil {
+		env.Session = s.Session()
+	}
+	return fn(ctx, env)
 }
 
 // Interceptor returns a pipeline.Interceptor enforcing this Limiter on Unary and Stream calls.
@@ -285,7 +342,7 @@ func (l *Limiter) Interceptor() pipeline.Interceptor {
 		},
 		Stream: func(next pipeline.StreamHandler) pipeline.StreamHandler {
 			return func(ctx context.Context, s pipeline.Stream) error {
-				release, wait, ok := l.AllowKey(l.keyFor(ctx, nil))
+				release, wait, ok := l.AllowKey(l.streamKeyFor(ctx, s))
 				if !ok {
 					return errors.New(errors.CodeResourceExhausted, "concurrency/rate limit exceeded").
 						WithDomain(errors.DomainFramework).
@@ -302,9 +359,9 @@ func (l *Limiter) Interceptor() pipeline.Interceptor {
 
 // Inspect exports current limiter configuration and counters for /introspect/governance.
 func (l *Limiter) Inspect() any {
-	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
 	l.evictLocked(now)
 	l.refillBucketLocked(&l.def, now)
 	return map[string]any{
@@ -319,12 +376,25 @@ func (l *Limiter) Inspect() any {
 	}
 }
 
+var ratelimitConfigSchema = []byte(`{
+  "type": "object",
+  "properties": {
+    "rate": {"type": "number", "description": "Replenished tokens per second (0 disables the token bucket)."},
+    "burst": {"type": "integer", "description": "Maximum token bucket burst capacity."},
+    "max_concurrent": {"type": "integer", "description": "Maximum active concurrent calls (0 disables the concurrency cap)."},
+    "max_keys": {"type": "integer", "default": 10000, "description": "Maximum tracked per-key buckets before LRU eviction."},
+    "idle_ttl": {"type": "string", "default": "10m0s", "description": "Idle TTL after which inactive per-key buckets are evicted."}
+  }
+}`)
+
 // Descriptor returns the static plugin.Descriptor registering the standard ratelimit filter factory.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindInterceptor, Name: "ratelimit"},
-		Version:     "0.1.0",
-		Description: "Standard zero-dep token bucket and concurrency rate limiter",
+		Ref:          plugin.Ref{Kind: plugin.KindInterceptor, Name: "ratelimit"},
+		Version:      "0.1.0",
+		Description:  "Standard zero-dep token bucket and concurrency rate limiter",
+		ConfigPrefix: "interceptor.ratelimit",
+		ConfigSchema: append([]byte(nil), ratelimitConfigSchema...),
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			p, err := policyFromDecoder(Policy{}, cfg)
 			if err != nil {

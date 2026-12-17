@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -76,6 +77,17 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 		}
 		if string(got) != "ARGOS-BYTE-STREAM-PAYLOAD" {
 			t.Fatalf("echo mismatch: got %q", string(got))
+		}
+		respHead := bs.Head()
+		if gotHead := respHead.Headers.Get("x-srv-head"); gotHead != "" && gotHead != "ok" {
+			t.Fatalf("response header x-srv-head mismatch: got %q want %q", gotHead, "ok")
+		} else if (respHead.Scheme == "mem" || respHead.Scheme == "http" || respHead.Scheme == "https") && gotHead != "ok" {
+			t.Fatalf("expected x-srv-head=ok on %s transport, got %q", respHead.Scheme, gotHead)
+		}
+		if gotTrl := bs.Trailers().Get("x-srv-trailer"); gotTrl != "" && gotTrl != "done" {
+			t.Fatalf("response trailer x-srv-trailer mismatch: got %q want %q", gotTrl, "done")
+		} else if respHead.Scheme == "mem" && gotTrl != "done" {
+			t.Fatalf("expected x-srv-trailer=done on mem transport, got %q", gotTrl)
 		}
 		cancel()
 		_ = srv.Close(context.Background())
@@ -293,6 +305,88 @@ func VerifyCodec(t *testing.T, proto protocol.Protocol, spec *contract.Operation
 	if errors.CodeOf(decErr) != errors.CodeInvalidArgument {
 		t.Fatalf("expected CodeInvalidArgument, got %v", decErr)
 	}
+}
+
+// VerifySerializer runs round-trip and metadata conformance assertions against a codec.Serializer.
+func VerifySerializer(t *testing.T, ser codec.Serializer, sample any, newTarget func() any, assertDecoded ...func(t *testing.T, got any)) {
+	t.Helper()
+
+	if ser.Name() == "" {
+		t.Fatalf("Serializer.Name() must be non-empty")
+	}
+	if ser.ContentType() == "" {
+		t.Fatalf("Serializer.ContentType() must be non-empty")
+	}
+
+	t.Run("MarshalUnmarshalRoundTrip", func(t *testing.T) {
+		raw, err := ser.Marshal(sample)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		dst := newTarget()
+		if err := ser.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		for _, fn := range assertDecoded {
+			if fn != nil {
+				fn(t, dst)
+			}
+		}
+		raw2, err := ser.Marshal(dst)
+		if err != nil {
+			t.Fatalf("re-Marshal failed: %v", err)
+		}
+		dst2 := newTarget()
+		if err := ser.Unmarshal(raw2, dst2); err != nil {
+			t.Fatalf("re-Unmarshal failed: %v", err)
+		}
+		for _, fn := range assertDecoded {
+			if fn != nil {
+				fn(t, dst2)
+			}
+		}
+	})
+}
+
+// VerifyCompressor runs round-trip and MaxDecompressedSize ResourceExhausted assertions against a codec.Compressor.
+func VerifyCompressor(t *testing.T, comp codec.Compressor) {
+	t.Helper()
+
+	if comp.Name() == "" {
+		t.Fatalf("Compressor.Name() must be non-empty")
+	}
+
+	t.Run("RoundTrip", func(t *testing.T) {
+		for _, orig := range [][]byte{
+			{},
+			[]byte("hello-argos-compressor"),
+			bytes.Repeat([]byte("argos-conformance-frame-"), 256),
+		} {
+			compressed, err := comp.Compress(orig)
+			if err != nil {
+				t.Fatalf("Compress(len=%d) failed: %v", len(orig), err)
+			}
+			got, err := comp.Decompress(compressed, 1<<20)
+			if err != nil {
+				t.Fatalf("Decompress(len=%d) failed: %v", len(orig), err)
+			}
+			if !bytes.Equal(got, orig) {
+				t.Fatalf("Decompress mismatch: got len=%d want len=%d", len(got), len(orig))
+			}
+		}
+	})
+
+	t.Run("EnforcesMaxDecompressedSize", func(t *testing.T) {
+		orig := bytes.Repeat([]byte("compressible-payload-"), 64)
+		compressed, err := comp.Compress(orig)
+		if err != nil {
+			t.Fatalf("Compress setup failed: %v", err)
+		}
+		_, err = comp.Decompress(compressed, 64)
+		if errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("expected CodeResourceExhausted when exceeding maxDecompressedBytes, got %v", err)
+		}
+	})
 }
 
 type oneByteStepReader struct {

@@ -3,15 +3,19 @@ package otelplugin_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/argos-io/argos/core/client"
 	"github.com/argos-io/argos/core/contract"
+	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/naming"
+	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/core/telemetry"
 	"github.com/argos-io/argos/plugin/codec/binary"
@@ -20,6 +24,7 @@ import (
 	otelplugin "github.com/argos-io/argos/plugin/telemetry/otel"
 	httptransport "github.com/argos-io/argos/plugin/transport/http"
 	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -257,3 +262,200 @@ func TestTwoHopCrossProtocolTraceMetricsAndPIIRedaction(t *testing.T) {
 		}
 	}
 }
+
+type fakeStream struct {
+	ctx  context.Context
+	meta message.Metadata
+}
+
+func (f *fakeStream) Context() context.Context       { return f.ctx }
+func (f *fakeStream) Meta() message.Metadata         { return f.meta }
+func (f *fakeStream) Session() message.SessionView   { return nil }
+func (f *fakeStream) Send(*message.Envelope) error   { return nil }
+func (f *fakeStream) Recv() (*message.Envelope, error) { return nil, nil }
+func (f *fakeStream) CloseSend() error               { return nil }
+
+func attrKeysOfSet(set attribute.Set) []string {
+	kv := set.ToSlice()
+	keys := make([]string, len(kv))
+	for i, a := range kv {
+		keys[i] = string(a.Key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func TestProviderIdempotentShutdownRedactorWiringAndConsistentMetricKeys(t *testing.T) {
+	t.Parallel()
+
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	var logBuf syncBuffer
+	debugLogger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	red := redact.NewRedactor("card_token", "x-tenant-pin")
+
+	tp := otelplugin.NewProvider(otelplugin.Options{
+		ServiceName:   "otel-hardening-svc",
+		SpanProcessor: sdktrace.NewSimpleSpanProcessor(spanExp),
+		MetricReader:  metricReader,
+		Logger:        debugLogger,
+		Redactor:      red,
+	})
+
+	// 1. Options.Redactor scrubs span attributes and strips error Cause before RecordError.
+	_, directSpan := tp.Tracer().Start(t.Context(), "direct.op", telemetry.SpanKindInternal,
+		telemetry.Attr{Key: "payload.card_token", Value: "card_secret_111"},
+		telemetry.Attr{Key: "safe_attr", Value: "ok_val"},
+	)
+	directSpan.SetAttributes(telemetry.Attr{Key: "authorization", Value: "Bearer secret_bearer_222"})
+	leakingErr := errors.Wrap(errors.CodeInternal, "db query failed",
+		fmt.Errorf("dial postgres://admin:db_pw_333@10.0.0.5:5432/prod")).
+		WithDetails(errors.Detail{Type: "debug", Debug: map[string]any{"card_token": "card_secret_444"}})
+	directSpan.End(leakingErr)
+
+	// 2. ServerInterceptor & ClientInterceptor inherit Options.Redactor when redactor arg is nil,
+	// apply RedactMeta even when len(sensitiveFields) == 0, and use consistent metric attribute keys
+	// across Unary, Stream, and Retry-Attempt stages.
+	srvInt := otelplugin.ServerInterceptor(tp, nil)
+	cliInt := otelplugin.ClientInterceptor(tp, nil)
+
+	srvCtx := pipeline.WithCallInfo(t.Context(), pipeline.CallInfo{
+		Stage:    pipeline.StageServer,
+		Protocol: "httpjson",
+		Service:  "pay.v1.Billing",
+		Method:   "Charge",
+	})
+	_, _ = srvInt.WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
+		return &message.Envelope{}, leakingErr
+	})(srvCtx, &message.Envelope{
+		Meta: message.Metadata{"x-tenant-pin": {"pin_secret_555"}, "x-public": {"pub_ok"}},
+	})
+	_ = srvInt.WrapStream(func(context.Context, pipeline.Stream) error {
+		return nil
+	})(srvCtx, &fakeStream{
+		ctx:  srvCtx,
+		meta: message.Metadata{"x-tenant-pin": {"pin_secret_666"}},
+	})
+
+	cliLogicalCtx := pipeline.WithCallInfo(t.Context(), pipeline.CallInfo{
+		Stage:    pipeline.StageClientLogical,
+		Protocol: "httpjson",
+		Service:  "pay.v1.Billing",
+		Method:   "Charge",
+	})
+	cliAttemptCtx := pipeline.WithCallInfo(t.Context(), pipeline.CallInfo{
+		Stage:    pipeline.StageClientAttempt,
+		Protocol: "httpjson",
+		Service:  "pay.v1.Billing",
+		Method:   "Charge",
+		Attempt:  2,
+	})
+	_, _ = cliInt.WrapUnary(func(_ context.Context, r *message.Envelope) (*message.Envelope, error) {
+		// Wire metadata must NOT be mutated in-place (auth/custom headers still delivered downstream).
+		if r.Meta.Get("x-tenant-pin") != "pin_secret_777" {
+			t.Errorf("ClientInterceptor must not overwrite wire metadata, got %q", r.Meta.Get("x-tenant-pin"))
+		}
+		return &message.Envelope{}, nil
+	})(cliLogicalCtx, &message.Envelope{
+		Meta: message.Metadata{"x-tenant-pin": {"pin_secret_777"}},
+	})
+	_, _ = cliInt.WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
+		return nil, errors.New(errors.CodeUnavailable, "retryable").WithRetryable(true)
+	})(cliAttemptCtx, &message.Envelope{
+		Meta: message.Metadata{"x-tenant-pin": {"pin_secret_888"}},
+	})
+	_ = cliInt.WrapStream(func(context.Context, pipeline.Stream) error {
+		return nil
+	})(cliLogicalCtx, &fakeStream{
+		ctx:  cliLogicalCtx,
+		meta: message.Metadata{"x-tenant-pin": {"pin_secret_999"}},
+	})
+
+	// Verify zero secrets in spans or span exception events.
+	for _, sp := range spanExp.GetSpans() {
+		for _, a := range sp.Attributes {
+			val := a.Value.Emit()
+			for _, secret := range []string{"card_secret_111", "secret_bearer_222", "db_pw_333", "card_secret_444"} {
+				if strings.Contains(val, secret) {
+					t.Fatalf("secret %q leaked in span %s attr %s=%s", secret, sp.Name, a.Key, val)
+				}
+			}
+		}
+		for _, ev := range sp.Events {
+			for _, a := range ev.Attributes {
+				val := a.Value.Emit()
+				for _, secret := range []string{"db_pw_333", "postgres://", "card_secret_444"} {
+					if strings.Contains(val, secret) {
+						t.Fatalf("internal Cause/secret %q leaked in span %s event %s attr %s=%s", secret, sp.Name, ev.Name, a.Key, val)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify zero secrets in Debug logs across both ServerInterceptor & ClientInterceptor (Unary & Stream).
+	logs := logBuf.String()
+	for _, secret := range []string{"pin_secret_555", "pin_secret_666", "pin_secret_777", "pin_secret_888", "pin_secret_999"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("custom sensitive metadata %q leaked into Debug logs:\n%s", secret, logs)
+		}
+	}
+	if !strings.Contains(logs, "argos.client.request") || !strings.Contains(logs, "argos.server.request") {
+		t.Fatalf("expected both client and server debug request logs, got:\n%s", logs)
+	}
+
+	// 3. Verify every data point within each metric instrument uses the exact same attribute key set.
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	wantMetricKeys := map[string][]string{
+		"argos.server.inflight":    {"argos.protocol", "rpc.method", "rpc.service"},
+		"argos.server.requests":    {"argos.protocol", "rpc.method", "rpc.service", "rpc.status_code"},
+		"argos.server.duration_ms": {"argos.protocol", "rpc.method", "rpc.service", "rpc.status_code"},
+		"argos.client.requests":    {"argos.protocol", "argos.stage", "rpc.method", "rpc.service", "rpc.status_code"},
+		"argos.client.duration_ms": {"argos.protocol", "argos.stage", "rpc.method", "rpc.service", "rpc.status_code"},
+	}
+	seenMetrics := make(map[string]int)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			wantKeys, ok := wantMetricKeys[m.Name]
+			if !ok {
+				continue
+			}
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					seenMetrics[m.Name]++
+					if got := attrKeysOfSet(dp.Attributes); !slices.Equal(got, wantKeys) {
+						t.Fatalf("metric %s inconsistent keys: got %v want %v", m.Name, got, wantKeys)
+					}
+				}
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					seenMetrics[m.Name]++
+					if got := attrKeysOfSet(dp.Attributes); !slices.Equal(got, wantKeys) {
+						t.Fatalf("metric %s inconsistent keys: got %v want %v", m.Name, got, wantKeys)
+					}
+				}
+			}
+		}
+	}
+	for name := range wantMetricKeys {
+		if seenMetrics[name] == 0 {
+			t.Fatalf("expected data points recorded for metric %s", name)
+		}
+	}
+
+	// 4. Verify Shutdown is idempotent and Flush after Shutdown is a clean no-op.
+	if err := tp.Shutdown(t.Context()); err != nil {
+		t.Fatalf("first Shutdown failed: %v", err)
+	}
+	if err := tp.Shutdown(t.Context()); err != nil {
+		t.Fatalf("second Shutdown must be idempotent nil, got %v", err)
+	}
+	if err := tp.Flush(t.Context()); err != nil {
+		t.Fatalf("Flush after Shutdown must be clean no-op nil, got %v", err)
+	}
+}
+

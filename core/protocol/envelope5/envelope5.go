@@ -93,13 +93,16 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 		return errors.New(errors.CodeInvalidArgument, "envelope5 cannot write nil packet").
 			WithDomain(errors.DomainProtocol)
 	}
+	if maxBytes <= 0 {
+		maxBytes = transport.DefaultMaxSendMsgSize
+	}
 	n := len(pkt.Payload)
-	if maxBytes > 0 && n > maxBytes {
+	if n > maxBytes {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"envelope5 outgoing frame size %d exceeds max allowed %d", n, maxBytes).
 			WithDomain(errors.DomainProtocol)
 	}
-	if uint64(n) > math.MaxUint32 {
+	if uint64(n) > math.MaxUint32 || n > math.MaxInt-5 {
 		return errors.Newf(errors.CodeResourceExhausted,
 			"envelope5 frame size %d exceeds uint32 limit", n).
 			WithDomain(errors.DomainProtocol)

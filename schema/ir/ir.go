@@ -19,6 +19,8 @@ type ValidateRule struct {
 	Pattern  string   `json:"pattern,omitempty"`
 	Min      *float64 `json:"min,omitempty"`
 	Max      *float64 `json:"max,omitempty"`
+	MinInt   *int64   `json:"-"`
+	MaxInt   *int64   `json:"-"`
 	Enum     []string `json:"enum,omitempty"`
 }
 
@@ -33,6 +35,9 @@ type EnumType struct {
 	Name        string      `json:"name"`
 	Description string      `json:"description,omitempty"`
 	Values      []EnumValue `json:"values"`
+	Package     string      `json:"package,omitempty"`
+	GoPackage   string      `json:"go_package,omitempty"`
+	Imported    bool        `json:"imported,omitempty"`
 }
 
 // Field describes a message field in the schema.
@@ -57,6 +62,9 @@ type MessageType struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description,omitempty"`
 	Fields      []*Field `json:"fields"`
+	Package     string   `json:"package,omitempty"`
+	GoPackage   string   `json:"go_package,omitempty"`
+	Imported    bool     `json:"imported,omitempty"`
 }
 
 // MethodDef describes an RPC/stream/event method inside a service.
@@ -89,34 +97,63 @@ type Schema struct {
 	Syntax    string         `json:"syntax,omitempty"`
 	Package   string         `json:"package,omitempty"`
 	GoPackage string         `json:"go_package,omitempty"`
+	Imports   []string       `json:"imports,omitempty"`
 	Enums     []*EnumType    `json:"enums,omitempty"`
 	Messages  []*MessageType `json:"messages,omitempty"`
 	Services  []*ServiceDef  `json:"services,omitempty"`
 }
 
-// FindMessage looks up a MessageType by simple or qualified name.
+// FindMessage looks up a MessageType by simple, nested, or qualified name.
 func (s *Schema) FindMessage(name string) *MessageType {
-	if s == nil {
+	if s == nil || name == "" {
 		return nil
 	}
-	trimmed := strings.TrimPrefix(name, s.Package+".")
+	rawNoDot := strings.TrimPrefix(name, ".")
+	trimmed := rawNoDot
+	if s.Package != "" {
+		trimmed = strings.TrimPrefix(trimmed, s.Package+".")
+	}
+	underscored := strings.ReplaceAll(trimmed, ".", "_")
 	for _, m := range s.Messages {
-		if m.Name == name || m.Name == trimmed {
+		if m == nil {
+			continue
+		}
+		if m.Name == name || m.Name == rawNoDot || m.Name == trimmed || m.Name == underscored {
 			return m
+		}
+		if m.Package != "" && strings.HasPrefix(rawNoDot, m.Package+".") {
+			rest := strings.TrimPrefix(rawNoDot, m.Package+".")
+			if m.Name == m.Package+"."+strings.ReplaceAll(rest, ".", "_") {
+				return m
+			}
 		}
 	}
 	return nil
 }
 
-// FindEnum looks up an EnumType by simple or qualified name.
+// FindEnum looks up an EnumType by simple, nested, or qualified name.
 func (s *Schema) FindEnum(name string) *EnumType {
-	if s == nil {
+	if s == nil || name == "" {
 		return nil
 	}
-	trimmed := strings.TrimPrefix(name, s.Package+".")
+	rawNoDot := strings.TrimPrefix(name, ".")
+	trimmed := rawNoDot
+	if s.Package != "" {
+		trimmed = strings.TrimPrefix(trimmed, s.Package+".")
+	}
+	underscored := strings.ReplaceAll(trimmed, ".", "_")
 	for _, e := range s.Enums {
-		if e.Name == name || e.Name == trimmed {
+		if e == nil {
+			continue
+		}
+		if e.Name == name || e.Name == rawNoDot || e.Name == trimmed || e.Name == underscored {
 			return e
+		}
+		if e.Package != "" && strings.HasPrefix(rawNoDot, e.Package+".") {
+			rest := strings.TrimPrefix(rawNoDot, e.Package+".")
+			if e.Name == e.Package+"."+strings.ReplaceAll(rest, ".", "_") {
+				return e
+			}
 		}
 	}
 	return nil
@@ -127,11 +164,17 @@ func (s *Schema) ToContractDocument(version string) *contract.Document {
 	if version == "" {
 		version = "1.0.0"
 	}
-	doc := &contract.Document{Version: version}
+	doc := &contract.Document{
+		Version:  version,
+		Services: []*contract.Service{},
+	}
 	if s == nil {
 		return doc
 	}
 	for _, svc := range s.Services {
+		if svc == nil {
+			continue
+		}
 		fullSvc := svc.FullName
 		if fullSvc == "" {
 			if s.Package != "" {
@@ -144,8 +187,12 @@ func (s *Schema) ToContractDocument(version string) *contract.Document {
 			Name:        fullSvc,
 			Description: svc.Description,
 			Version:     version,
+			Operations:  []*contract.Operation{},
 		}
 		for _, m := range svc.Methods {
+			if m == nil {
+				continue
+			}
 			pat := contract.PatternUnary
 			switch {
 			case m.OneWay:
@@ -180,14 +227,26 @@ func (s *Schema) ToContractDocument(version string) *contract.Document {
 				HTTP:            httpBinding,
 				MQ:              m.MQ,
 				Tool:            m.Tool,
-				InputSchema:     s.MessageJSONSchema(inMsg),
-				OutputSchema:    s.MessageJSONSchema(outMsg),
+				InputSchema:     s.typeJSONSchema(m.InputType, inMsg),
+				OutputSchema:    s.typeJSONSchema(m.OutputType, outMsg),
 			}
 			cs.Operations = append(cs.Operations, op)
 		}
 		doc.Services = append(doc.Services, cs)
 	}
 	return doc
+}
+
+func (s *Schema) typeJSONSchema(typeName string, msg *MessageType) json.RawMessage {
+	if msg != nil {
+		return s.MessageJSONSchema(msg)
+	}
+	if wktMap, ok := WKTJSONSchemaMap(typeName); ok {
+		wktMap["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+		b, _ := json.Marshal(wktMap)
+		return b
+	}
+	return s.MessageJSONSchema(nil)
 }
 
 // MessageJSONSchema exports a Draft 2020-12 JSON Schema for msg.
@@ -204,6 +263,9 @@ func (s *Schema) messageSchemaMap(msg *MessageType, visiting map[string]bool) ma
 	if msg != nil && !visiting[msg.Name] {
 		visiting[msg.Name] = true
 		for _, f := range msg.Fields {
+			if f == nil {
+				continue
+			}
 			jName := f.EffectiveJSONName()
 			props[jName] = s.fieldSchema(f, visiting)
 			if f.Validate != nil && f.Validate.Required {
@@ -297,6 +359,9 @@ func (s *Schema) scalarOrMessageSchema(t string, visiting map[string]bool) map[s
 		if m := s.FindMessage(t); m != nil {
 			return s.messageSchemaMap(m, visiting)
 		}
+		if wktMap, ok := WKTJSONSchemaMap(t); ok {
+			return wktMap
+		}
 		return map[string]any{"type": "object"}
 	}
 }
@@ -331,39 +396,48 @@ type ToolsManifest struct {
 
 // GenerateToolsManifest projects doc into deterministic MCP/Agent tool descriptors.
 func GenerateToolsManifest(doc *contract.Document) ([]byte, error) {
+	docVersion := ""
+	if doc != nil {
+		docVersion = doc.Version
+	}
 	manifest := ToolsManifest{
 		SchemaVersion: "argos.tools/v1",
-		DocVersion:    doc.Version,
+		DocVersion:    docVersion,
 		Tools:         []ToolManifestEntry{},
 	}
-	for _, svc := range doc.Services {
-		for _, op := range svc.Operations {
-			if op == nil || !op.IsToolExposed() {
+	if doc != nil {
+		for _, svc := range doc.Services {
+			if svc == nil {
 				continue
 			}
-			name := op.Tool.Name
-			if name == "" {
-				name = strings.ReplaceAll(op.FullMethod(), "/", ".")
+			for _, op := range svc.Operations {
+				if op == nil || !op.IsToolExposed() {
+					continue
+				}
+				name := op.Tool.Name
+				if name == "" {
+					name = strings.ReplaceAll(op.FullMethod(), "/", ".")
+				}
+				inSchema := op.InputSchema
+				if len(inSchema) == 0 {
+					inSchema = json.RawMessage(`{"type":"object"}`)
+				}
+				manifest.Tools = append(manifest.Tools, ToolManifestEntry{
+					Name:         name,
+					Service:      op.Service,
+					Method:       op.Name,
+					Title:        op.Tool.Title,
+					Description:  op.Description,
+					Examples:     op.Examples,
+					InputSchema:  inSchema,
+					OutputSchema: op.OutputSchema,
+					Annotations: map[string]bool{
+						"readOnlyHint":    op.SideEffect == contract.SideEffectReadOnly,
+						"destructiveHint": op.IsPotentiallyDestructiveForAgent(),
+						"idempotentHint":  op.Idempotent,
+					},
+				})
 			}
-			inSchema := op.InputSchema
-			if len(inSchema) == 0 {
-				inSchema = json.RawMessage(`{"type":"object"}`)
-			}
-			manifest.Tools = append(manifest.Tools, ToolManifestEntry{
-				Name:         name,
-				Service:      op.Service,
-				Method:       op.Name,
-				Title:        op.Tool.Title,
-				Description:  op.Description,
-				Examples:     op.Examples,
-				InputSchema:  inSchema,
-				OutputSchema: op.OutputSchema,
-				Annotations: map[string]bool{
-					"readOnlyHint":    op.SideEffect == contract.SideEffectReadOnly,
-					"destructiveHint": op.IsPotentiallyDestructiveForAgent(),
-					"idempotentHint":  op.Idempotent,
-				},
-			})
 		}
 	}
 	sort.Slice(manifest.Tools, func(i, j int) bool {
@@ -385,6 +459,9 @@ func deriveHTTPParams(hb *contract.HTTPBinding, inMsg *MessageType) []contract.P
 			fieldName := name
 			if inMsg != nil {
 				for _, f := range inMsg.Fields {
+					if f == nil {
+						continue
+					}
 					if f.EffectiveJSONName() == name || f.Name == name {
 						fieldName = f.Name
 						break
@@ -401,6 +478,9 @@ func deriveHTTPParams(hb *contract.HTTPBinding, inMsg *MessageType) []contract.P
 	}
 	if inMsg != nil {
 		for _, f := range inMsg.Fields {
+			if f == nil {
+				continue
+			}
 			jname := f.EffectiveJSONName()
 			if pathVars[jname] || pathVars[f.Name] {
 				continue
@@ -429,23 +509,32 @@ func deriveHTTPParams(hb *contract.HTTPBinding, inMsg *MessageType) []contract.P
 
 func collectSensitiveFields(s *Schema, msgs ...*MessageType) []string {
 	seen := make(map[string]struct{})
-	var walk func(m *MessageType, visited map[string]bool)
-	walk = func(m *MessageType, visited map[string]bool) {
+	visited := make(map[string]bool)
+	var walk func(m *MessageType)
+	walk = func(m *MessageType) {
 		if m == nil || visited[m.Name] {
 			return
 		}
 		visited[m.Name] = true
 		for _, f := range m.Fields {
+			if f == nil {
+				continue
+			}
 			if f.Sensitive {
 				seen[f.EffectiveJSONName()] = struct{}{}
 			}
 			if nested := s.FindMessage(f.Type); nested != nil {
-				walk(nested, visited)
+				walk(nested)
+			}
+			if f.MapValueType != "" {
+				if nested := s.FindMessage(f.MapValueType); nested != nil {
+					walk(nested)
+				}
 			}
 		}
 	}
 	for _, m := range msgs {
-		walk(m, make(map[string]bool))
+		walk(m)
 	}
 	out := make([]string, 0, len(seen))
 	for k := range seen {

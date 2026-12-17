@@ -3,14 +3,22 @@
 package protoparser
 
 import (
-	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/schema/ir"
+)
+
+const (
+	minProtoFieldNumber      = 1
+	maxProtoFieldNumber      = 536870911 // 2^29 - 1
+	reservedProtoFieldMin    = 19000
+	reservedProtoFieldMax    = 19999
 )
 
 type tokKind int
@@ -30,28 +38,58 @@ type token struct {
 	doc  string
 }
 
-// Parse parses Proto3 source text into an ir.Schema.
+type importDecl struct {
+	path   string
+	public bool
+	weak   bool
+	line   int
+}
+
+// Parse parses single-file Proto3 source text into an ir.Schema without filesystem import loading.
 func Parse(src string) (*ir.Schema, error) {
+	p, err := parseSingleRaw(src)
+	if err != nil {
+		return nil, err
+	}
+	p.resolveTypeRefs()
+	return p.schema, nil
+}
+
+func parseSingleRaw(src string) (*parser, error) {
 	tokens, err := tokenize(src)
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{tokens: tokens, schema: &ir.Schema{Syntax: "proto3"}}
+	p := &parser{
+		tokens:     tokens,
+		schema:     &ir.Schema{Syntax: "proto3"},
+		msgScopes:  make(map[*ir.MessageType][]string),
+		enumScopes: make(map[*ir.EnumType][]string),
+		defNames:   make(map[string]string),
+	}
 	if err := p.parseFile(); err != nil {
 		return nil, err
 	}
-	return p.schema, nil
+	return p, nil
 }
 
 type parser struct {
-	tokens []token
-	pos    int
-	schema *ir.Schema
+	tokens     []token
+	pos        int
+	schema     *ir.Schema
+	imports    []importDecl
+	msgScopes  map[*ir.MessageType][]string
+	enumScopes map[*ir.EnumType][]string
+	defNames   map[string]string // canonical "Outer.Inner" or "Outer_Inner" -> IR Name ("Outer_Inner")
 }
 
 func (p *parser) peek() token {
 	if p.pos >= len(p.tokens) {
-		return token{kind: tokEOF}
+		line := 1
+		if len(p.tokens) > 0 {
+			line = p.tokens[len(p.tokens)-1].line
+		}
+		return token{kind: tokEOF, line: line}
 	}
 	return p.tokens[p.pos]
 }
@@ -72,11 +110,32 @@ func (p *parser) expectSym(sym string) error {
 	return nil
 }
 
+// readString consumes one or more adjacent string literal tokens and concatenates them.
+func (p *parser) readString() (string, error) {
+	t := p.next()
+	if t.kind != tokString {
+		return "", errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected string literal, got %q", t.line, t.val)
+	}
+	if p.peek().kind != tokString {
+		return t.val, nil
+	}
+	var sb strings.Builder
+	sb.WriteString(t.val)
+	for p.peek().kind == tokString {
+		sb.WriteString(p.next().val)
+	}
+	return sb.String(), nil
+}
+
 func (p *parser) parseFile() error {
 	for {
 		t := p.peek()
 		if t.kind == tokEOF {
 			return nil
+		}
+		if t.kind == tokSym && t.val == ";" {
+			p.next()
+			continue
 		}
 		if t.kind != tokIdent {
 			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unexpected token %q", t.line, t.val)
@@ -87,14 +146,17 @@ func (p *parser) parseFile() error {
 			if err := p.expectSym("="); err != nil {
 				return err
 			}
-			val := p.next()
-			p.schema.Syntax = val.val
+			val, err := p.readString()
+			if err != nil {
+				return err
+			}
+			p.schema.Syntax = val
 			if err := p.expectSym(";"); err != nil {
 				return err
 			}
 		case "package":
 			p.next()
-			q, err := p.readQualifiedIdent()
+			q, err := p.readQualifiedIdent(false)
 			if err != nil {
 				return err
 			}
@@ -103,14 +165,30 @@ func (p *parser) parseFile() error {
 				return err
 			}
 		case "import":
-			p.next()
-			if p.peek().val == "public" || p.peek().val == "weak" {
-				p.next()
+			impTok := p.next()
+			var isPub, isWeak bool
+			if p.peek().kind == tokIdent && (p.peek().val == "public" || p.peek().val == "weak") {
+				mod := p.next().val
+				isPub = mod == "public"
+				isWeak = mod == "weak"
 			}
-			_ = p.next()
+			impPath, err := p.readString()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(impPath) == "" {
+				return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: empty import path", impTok.line)
+			}
 			if err := p.expectSym(";"); err != nil {
 				return err
 			}
+			p.imports = append(p.imports, importDecl{
+				path:   impPath,
+				public: isPub,
+				weak:   isWeak,
+				line:   impTok.line,
+			})
+			p.schema.Imports = append(p.schema.Imports, impPath)
 		case "option":
 			p.next()
 			name, val, err := p.readOption()
@@ -123,11 +201,11 @@ func (p *parser) parseFile() error {
 				}
 			}
 		case "enum":
-			if err := p.parseEnum(""); err != nil {
+			if err := p.parseEnum(nil); err != nil {
 				return err
 			}
 		case "message":
-			if err := p.parseMessage(""); err != nil {
+			if err := p.parseMessage(nil); err != nil {
 				return err
 			}
 		case "service":
@@ -140,35 +218,62 @@ func (p *parser) parseFile() error {
 	}
 }
 
-func (p *parser) parseEnum(prefix string) error {
+func (p *parser) registerTypeScope(scope []string, irName string) {
+	dotName := strings.Join(scope, ".")
+	p.defNames[dotName] = irName
+	p.defNames[irName] = irName
+}
+
+func (p *parser) parseEnum(parentScope []string) error {
 	kw := p.next() // enum
 	nameTok := p.next()
-	name := nameTok.val
-	if prefix != "" {
-		name = prefix + "_" + name
+	if nameTok.kind != tokIdent {
+		return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected enum name, got %q", nameTok.line, nameTok.val)
 	}
+	scope := append(append([]string(nil), parentScope...), nameTok.val)
+	irName := strings.Join(scope, "_")
 	if err := p.expectSym("{"); err != nil {
 		return err
 	}
 	en := &ir.EnumType{
-		Name:        name,
+		Name:        irName,
 		Description: kw.doc,
+		Values:      []ir.EnumValue{},
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
-		if p.peek().val == "option" {
+		t := p.peek()
+		if t.kind == tokSym && t.val == ";" {
 			p.next()
-			_, _, err := p.readOption()
-			if err != nil {
+			continue
+		}
+		if t.kind == tokIdent && t.val == "option" {
+			p.next()
+			if _, _, err := p.readOption(); err != nil {
 				return err
 			}
 			continue
 		}
-		vName := p.next().val
+		if t.kind == tokIdent && t.val == "reserved" {
+			if err := p.parseReserved(); err != nil {
+				return err
+			}
+			continue
+		}
+		vTok := p.next()
+		if vTok.kind != tokIdent {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected enum value name, got %q", vTok.line, vTok.val)
+		}
 		if err := p.expectSym("="); err != nil {
 			return err
 		}
 		numTok := p.next()
-		num, _ := strconv.ParseInt(numTok.val, 10, 32)
+		if numTok.kind != tokNumber {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected enum number, got %q", numTok.line, numTok.val)
+		}
+		num, err := strconv.ParseInt(numTok.val, 0, 32)
+		if err != nil {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid enum number %q", numTok.line, numTok.val)
+		}
 		if p.peek().kind == tokSym && p.peek().val == "[" {
 			if _, err := p.readBracketOptions(); err != nil {
 				return err
@@ -177,55 +282,70 @@ func (p *parser) parseEnum(prefix string) error {
 		if err := p.expectSym(";"); err != nil {
 			return err
 		}
-		en.Values = append(en.Values, ir.EnumValue{Name: vName, Number: int32(num)})
+		en.Values = append(en.Values, ir.EnumValue{Name: vTok.val, Number: int32(num)})
 	}
 	if err := p.expectSym("}"); err != nil {
 		return err
 	}
+	p.registerTypeScope(scope, irName)
+	p.enumScopes[en] = scope
 	p.schema.Enums = append(p.schema.Enums, en)
 	return nil
 }
 
-func (p *parser) parseMessage(prefix string) error {
+func (p *parser) parseMessage(parentScope []string) error {
 	kw := p.next() // message
 	nameTok := p.next()
-	name := nameTok.val
-	if prefix != "" {
-		name = prefix + "_" + name
+	if nameTok.kind != tokIdent {
+		return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected message name, got %q", nameTok.line, nameTok.val)
 	}
+	scope := append(append([]string(nil), parentScope...), nameTok.val)
+	irName := strings.Join(scope, "_")
 	if err := p.expectSym("{"); err != nil {
 		return err
 	}
 	msg := &ir.MessageType{
-		Name:        name,
+		Name:        irName,
 		Description: kw.doc,
+		Fields:      []*ir.Field{},
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 		t := p.peek()
-		if t.val == "message" {
-			if err := p.parseMessage(name); err != nil {
-				return err
-			}
-			continue
-		}
-		if t.val == "enum" {
-			if err := p.parseEnum(name); err != nil {
-				return err
-			}
-			continue
-		}
-		if t.val == "option" {
+		if t.kind == tokSym && t.val == ";" {
 			p.next()
-			if _, _, err := p.readOption(); err != nil {
-				return err
+			continue
+		}
+		if t.kind == tokIdent {
+			switch t.val {
+			case "message":
+				if err := p.parseMessage(scope); err != nil {
+					return err
+				}
+				continue
+			case "enum":
+				if err := p.parseEnum(scope); err != nil {
+					return err
+				}
+				continue
+			case "option":
+				p.next()
+				if _, _, err := p.readOption(); err != nil {
+					return err
+				}
+				continue
+			case "reserved":
+				if err := p.parseReserved(); err != nil {
+					return err
+				}
+				continue
+			case "oneof":
+				if err := p.parseOneof(msg); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
 		}
-		if t.val == "reserved" {
-			p.skipUntil(";")
-			continue
-		}
-		f, err := p.parseField()
+		f, err := p.parseField(false)
 		if err != nil {
 			return err
 		}
@@ -234,42 +354,131 @@ func (p *parser) parseMessage(prefix string) error {
 	if err := p.expectSym("}"); err != nil {
 		return err
 	}
+	p.registerTypeScope(scope, irName)
+	p.msgScopes[msg] = scope
 	p.schema.Messages = append(p.schema.Messages, msg)
 	return nil
 }
 
-func (p *parser) parseField() (*ir.Field, error) {
+func (p *parser) parseOneof(msg *ir.MessageType) error {
+	p.next() // oneof
+	nameTok := p.next()
+	if nameTok.kind != tokIdent {
+		return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected oneof name, got %q", nameTok.line, nameTok.val)
+	}
+	if err := p.expectSym("{"); err != nil {
+		return err
+	}
+	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
+		t := p.peek()
+		if t.kind == tokSym && t.val == ";" {
+			p.next()
+			continue
+		}
+		if t.kind == tokIdent && t.val == "option" {
+			p.next()
+			if _, _, err := p.readOption(); err != nil {
+				return err
+			}
+			continue
+		}
+		f, err := p.parseField(true)
+		if err != nil {
+			return err
+		}
+		msg.Fields = append(msg.Fields, f)
+	}
+	return p.expectSym("}")
+}
+
+func (p *parser) parseReserved() error {
+	kw := p.next() // reserved
+	if p.peek().kind == tokSym && p.peek().val == ";" {
+		return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: empty reserved statement", kw.line)
+	}
+	if p.peek().kind == tokString {
+		for {
+			if _, err := p.readString(); err != nil {
+				return err
+			}
+			if p.peek().kind == tokSym && p.peek().val == "," {
+				p.next()
+				continue
+			}
+			break
+		}
+		return p.expectSym(";")
+	}
+	for {
+		lo := p.next()
+		if lo.kind != tokNumber {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected number or string in reserved statement, got %q", lo.line, lo.val)
+		}
+		if _, err := strconv.ParseInt(lo.val, 0, 64); err != nil {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid reserved number %q", lo.line, lo.val)
+		}
+		if p.peek().kind == tokIdent && p.peek().val == "to" {
+			p.next()
+			hi := p.next()
+			if !(hi.kind == tokIdent && hi.val == "max") {
+				if hi.kind != tokNumber {
+					return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected upper range bound or 'max', got %q", hi.line, hi.val)
+				}
+				if _, err := strconv.ParseInt(hi.val, 0, 64); err != nil {
+					return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid reserved upper bound %q", hi.line, hi.val)
+				}
+			}
+		}
+		if p.peek().kind == tokSym && p.peek().val == "," {
+			p.next()
+			continue
+		}
+		break
+	}
+	return p.expectSym(";")
+}
+
+func (p *parser) parseField(inOneof bool) (*ir.Field, error) {
 	first := p.next()
 	f := &ir.Field{
 		Description: first.doc,
 	}
 
-	switch first.val {
-	case "repeated":
+	switch {
+	case first.kind == tokIdent && first.val == "repeated":
+		if inOneof {
+			return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: oneof field cannot be repeated", first.line)
+		}
 		f.Repeated = true
-		typ, err := p.readQualifiedIdent()
+		typ, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
 		}
 		f.Type = typ
-	case "optional":
-		typ, err := p.readQualifiedIdent()
+	case first.kind == tokIdent && first.val == "optional":
+		if inOneof {
+			return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: oneof field cannot be marked optional", first.line)
+		}
+		typ, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
 		}
 		f.Type = typ
-	case "map":
+	case first.kind == tokIdent && first.val == "map" && p.peek().kind == tokSym && p.peek().val == "<":
+		if inOneof {
+			return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: oneof field cannot be a map", first.line)
+		}
 		if err := p.expectSym("<"); err != nil {
 			return nil, err
 		}
-		kt, err := p.readQualifiedIdent()
+		kt, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
 		}
 		if err := p.expectSym(","); err != nil {
 			return nil, err
 		}
-		vt, err := p.readQualifiedIdent()
+		vt, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
 		}
@@ -280,9 +489,8 @@ func (p *parser) parseField() (*ir.Field, error) {
 		f.MapValueType = vt
 		f.Type = "map"
 	default:
-		// Put back first token and read qualified type.
 		p.pos--
-		typ, err := p.readQualifiedIdent()
+		typ, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
 		}
@@ -290,6 +498,9 @@ func (p *parser) parseField() (*ir.Field, error) {
 	}
 
 	nameTok := p.next()
+	if nameTok.kind != tokIdent {
+		return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected field name, got %q", nameTok.line, nameTok.val)
+	}
 	f.Name = nameTok.val
 	f.JSONName = snakeToLowerCamelIfNeeded(f.Name)
 
@@ -297,8 +508,11 @@ func (p *parser) parseField() (*ir.Field, error) {
 		return nil, err
 	}
 	numTok := p.next()
-	num, _ := strconv.Atoi(numTok.val)
-	f.Number = num
+	tagNum, err := parseProtoFieldTag(numTok)
+	if err != nil {
+		return nil, err
+	}
+	f.Number = tagNum
 
 	if p.peek().kind == tokSym && p.peek().val == "[" {
 		opts, err := p.readBracketOptions()
@@ -313,9 +527,31 @@ func (p *parser) parseField() (*ir.Field, error) {
 	return f, nil
 }
 
+func parseProtoFieldTag(tok token) (int, error) {
+	if tok.kind != tokNumber || strings.Contains(tok.val, ".") {
+		return 0, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid field tag number %q", tok.line, tok.val)
+	}
+	n, err := strconv.ParseInt(tok.val, 0, 64)
+	if err != nil {
+		return 0, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid field tag number %q", tok.line, tok.val)
+	}
+	if n < minProtoFieldNumber || n > maxProtoFieldNumber {
+		return 0, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: field tag number %d out of range [%d, %d]",
+			tok.line, n, minProtoFieldNumber, maxProtoFieldNumber)
+	}
+	if n >= reservedProtoFieldMin && n <= reservedProtoFieldMax {
+		return 0, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: field tag number %d is in protobuf reserved range [%d, %d]",
+			tok.line, n, reservedProtoFieldMin, reservedProtoFieldMax)
+	}
+	return int(n), nil
+}
+
 func (p *parser) parseService() error {
 	kw := p.next() // service
 	nameTok := p.next()
+	if nameTok.kind != tokIdent {
+		return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected service name, got %q", nameTok.line, nameTok.val)
+	}
 	if err := p.expectSym("{"); err != nil {
 		return err
 	}
@@ -327,17 +563,22 @@ func (p *parser) parseService() error {
 		Name:        nameTok.val,
 		FullName:    fullSvc,
 		Description: kw.doc,
+		Methods:     []*ir.MethodDef{},
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 		t := p.peek()
-		if t.val == "option" {
+		if t.kind == tokSym && t.val == ";" {
+			p.next()
+			continue
+		}
+		if t.kind == tokIdent && t.val == "option" {
 			p.next()
 			if _, _, err := p.readOption(); err != nil {
 				return err
 			}
 			continue
 		}
-		if t.val == "rpc" {
+		if t.kind == tokIdent && t.val == "rpc" {
 			m, err := p.parseRPC()
 			if err != nil {
 				return err
@@ -357,6 +598,9 @@ func (p *parser) parseService() error {
 func (p *parser) parseRPC() (*ir.MethodDef, error) {
 	kw := p.next() // rpc
 	nameTok := p.next()
+	if nameTok.kind != tokIdent {
+		return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected rpc method name, got %q", nameTok.line, nameTok.val)
+	}
 	m := &ir.MethodDef{
 		Name:        nameTok.val,
 		Description: kw.doc,
@@ -364,11 +608,11 @@ func (p *parser) parseRPC() (*ir.MethodDef, error) {
 	if err := p.expectSym("("); err != nil {
 		return nil, err
 	}
-	if p.peek().val == "stream" {
+	if p.peek().kind == tokIdent && p.peek().val == "stream" {
 		p.next()
 		m.ClientStreaming = true
 	}
-	inType, err := p.readQualifiedIdent()
+	inType, err := p.readQualifiedIdent(true)
 	if err != nil {
 		return nil, err
 	}
@@ -376,17 +620,17 @@ func (p *parser) parseRPC() (*ir.MethodDef, error) {
 	if err := p.expectSym(")"); err != nil {
 		return nil, err
 	}
-	if rt := p.next(); rt.val != "returns" {
+	if rt := p.next(); rt.kind != tokIdent || rt.val != "returns" {
 		return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected returns, got %q", rt.line, rt.val)
 	}
 	if err := p.expectSym("("); err != nil {
 		return nil, err
 	}
-	if p.peek().val == "stream" {
+	if p.peek().kind == tokIdent && p.peek().val == "stream" {
 		p.next()
 		m.ServerStreaming = true
 	}
-	outType, err := p.readQualifiedIdent()
+	outType, err := p.readQualifiedIdent(true)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +642,11 @@ func (p *parser) parseRPC() (*ir.MethodDef, error) {
 	if p.peek().kind == tokSym && p.peek().val == "{" {
 		p.next()
 		for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
-			if p.peek().val == "option" {
+			if p.peek().kind == tokSym && p.peek().val == ";" {
+				p.next()
+				continue
+			}
+			if p.peek().kind == tokIdent && p.peek().val == "option" {
 				p.next()
 				optName, optVal, err := p.readOption()
 				if err != nil {
@@ -406,7 +654,8 @@ func (p *parser) parseRPC() (*ir.MethodDef, error) {
 				}
 				applyMethodOption(m, optName, optVal)
 			} else {
-				p.next()
+				tok := p.peek()
+				return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unexpected token %q in rpc option block", tok.line, tok.val)
 			}
 		}
 		if err := p.expectSym("}"); err != nil {
@@ -420,16 +669,17 @@ func (p *parser) parseRPC() (*ir.MethodDef, error) {
 	return m, nil
 }
 
-func (p *parser) readQualifiedIdent() (string, error) {
-	var parts []string
+func (p *parser) readQualifiedIdent(preserveLeadingDot bool) (string, error) {
+	leadingDot := false
 	if p.peek().kind == tokSym && p.peek().val == "." {
 		p.next()
+		leadingDot = preserveLeadingDot
 	}
 	t := p.next()
 	if t.kind != tokIdent {
 		return "", errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected identifier, got %q", t.line, t.val)
 	}
-	parts = append(parts, t.val)
+	parts := []string{t.val}
 	for p.peek().kind == tokSym && p.peek().val == "." {
 		p.next()
 		sub := p.next()
@@ -438,7 +688,95 @@ func (p *parser) readQualifiedIdent() (string, error) {
 		}
 		parts = append(parts, sub.val)
 	}
-	return strings.Join(parts, "."), nil
+	joined := strings.Join(parts, ".")
+	if leadingDot {
+		return "." + joined, nil
+	}
+	return joined, nil
+}
+
+func (p *parser) resolveTypeRefs() {
+	for _, msg := range p.schema.Messages {
+		scope := p.msgScopes[msg]
+		for _, f := range msg.Fields {
+			if f.MapKeyType != "" {
+				f.MapKeyType = p.resolveSingleType(f.MapKeyType, scope)
+				f.MapValueType = p.resolveSingleType(f.MapValueType, scope)
+			} else {
+				f.Type = p.resolveSingleType(f.Type, scope)
+			}
+		}
+	}
+	for _, svc := range p.schema.Services {
+		for _, m := range svc.Methods {
+			m.InputType = p.resolveSingleType(m.InputType, nil)
+			m.OutputType = p.resolveSingleType(m.OutputType, nil)
+		}
+	}
+}
+
+func (p *parser) resolveSingleType(raw string, scope []string) string {
+	if raw == "" {
+		return ""
+	}
+	if !strings.HasPrefix(raw, ".") && isProtoBuiltinScalar(raw) {
+		return raw
+	}
+	if strings.HasPrefix(raw, ".") {
+		trimmed := strings.TrimPrefix(raw, ".")
+		if p.schema.Package != "" {
+			if withoutPkg, ok := strings.CutPrefix(trimmed, p.schema.Package+"."); ok {
+				if irName, exists := p.defNames[withoutPkg]; exists {
+					return irName
+				}
+			}
+		}
+		if irName, exists := p.defNames[trimmed]; exists {
+			return irName
+		}
+		if wkt, ok := ir.LookupWKT(trimmed); ok {
+			return wkt.CanonicalName
+		}
+		return trimmed
+	}
+
+	// Lexical lookup from innermost enclosing message scope outward to package root.
+	for k := len(scope); k >= 0; k-- {
+		cand := raw
+		if k > 0 {
+			cand = strings.Join(scope[:k], ".") + "." + raw
+		}
+		if irName, exists := p.defNames[cand]; exists {
+			return irName
+		}
+	}
+	if p.schema.Package != "" {
+		if withoutPkg, ok := strings.CutPrefix(raw, p.schema.Package+"."); ok {
+			if irName, exists := p.defNames[withoutPkg]; exists {
+				return irName
+			}
+		}
+		if wkt, ok := ir.LookupWKT(p.schema.Package + "." + raw); ok {
+			return wkt.CanonicalName
+		}
+	}
+	if wkt, ok := ir.LookupWKT(raw); ok {
+		return wkt.CanonicalName
+	}
+	return raw
+}
+
+func isProtoBuiltinScalar(t string) bool {
+	switch t {
+	case "double", "float",
+		"int32", "int64", "uint32", "uint64",
+		"sint32", "sint64",
+		"fixed32", "fixed64", "sfixed32", "sfixed64",
+		"bool", "string", "bytes":
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *parser) readOptionName() (string, error) {
@@ -449,7 +787,7 @@ func (p *parser) readOptionName() (string, error) {
 			break
 		}
 		if t.kind == tokEOF {
-			return "", errors.New(errors.CodeInvalidArgument, "unexpected EOF in option name")
+			return "", errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unexpected EOF in option name", t.line)
 		}
 		p.next()
 		if t.kind == tokSym && (t.val == "(" || t.val == ")") {
@@ -457,7 +795,11 @@ func (p *parser) readOptionName() (string, error) {
 		}
 		b.WriteString(t.val)
 	}
-	return strings.TrimSpace(b.String()), nil
+	name := strings.TrimSpace(b.String())
+	if name == "" {
+		return "", errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: empty option name", p.peek().line)
+	}
+	return name, nil
 }
 
 func (p *parser) readOption() (string, any, error) {
@@ -508,13 +850,19 @@ func (p *parser) readBracketOptions() (map[string]any, error) {
 
 func (p *parser) readOptionValue() (any, error) {
 	t := p.peek()
+	if t.kind == tokEOF {
+		return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unexpected EOF in option value", t.line)
+	}
 	if t.kind == tokSym && t.val == "{" {
 		p.next()
 		m := make(map[string]any)
 		for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 			kTok := p.next()
-			if err := p.expectSym(":"); err != nil {
-				return nil, err
+			if kTok.kind != tokIdent && kTok.kind != tokString {
+				return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: expected field key in option object, got %q", kTok.line, kTok.val)
+			}
+			if p.peek().kind == tokSym && p.peek().val == ":" {
+				p.next()
 			}
 			v, err := p.readOptionValue()
 			if err != nil {
@@ -530,16 +878,46 @@ func (p *parser) readOptionValue() (any, error) {
 		}
 		return m, nil
 	}
+	if t.kind == tokSym && t.val == "[" {
+		p.next()
+		arr := make([]any, 0)
+		for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "]") {
+			elem, err := p.readOptionValue()
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, elem)
+			if p.peek().kind == tokSym && p.peek().val == "," {
+				p.next()
+			}
+		}
+		if err := p.expectSym("]"); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	}
+	if t.kind == tokString {
+		return p.readString()
+	}
 	p.next()
 	switch t.kind {
-	case tokString:
-		return t.val, nil
 	case tokNumber:
-		if strings.Contains(t.val, ".") {
-			f, _ := strconv.ParseFloat(t.val, 64)
+		if strings.ContainsAny(t.val, ".eE") && !strings.HasPrefix(strings.ToLower(t.val), "0x") {
+			f, err := strconv.ParseFloat(t.val, 64)
+			if err != nil {
+				return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid float %q", t.line, t.val)
+			}
 			return f, nil
 		}
-		n, _ := strconv.ParseInt(t.val, 10, 64)
+		n, err := strconv.ParseInt(t.val, 0, 64)
+		if err != nil {
+			// Fall back to float64 if integer exceeds int64 (e.g. large unsigned or float literal).
+			f, ferr := strconv.ParseFloat(t.val, 64)
+			if ferr != nil {
+				return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid number %q", t.line, t.val)
+			}
+			return f, nil
+		}
 		return n, nil
 	case tokIdent:
 		if t.val == "true" {
@@ -550,91 +928,140 @@ func (p *parser) readOptionValue() (any, error) {
 		}
 		return t.val, nil
 	default:
-		return t.val, nil
+		return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unexpected option value token %q", t.line, t.val)
 	}
 }
 
-func (p *parser) skipUntil(sym string) {
-	for p.peek().kind != tokEOF {
-		t := p.next()
-		if t.kind == tokSym && t.val == sym {
-			return
+func ensureValidateRule(f *ir.Field) *ir.ValidateRule {
+	if f.Validate == nil {
+		f.Validate = &ir.ValidateRule{}
+	}
+	return f.Validate
+}
+
+func applyValidateSubOption(vr *ir.ValidateRule, key string, val any) {
+	switch key {
+	case "required":
+		if b, ok := val.(bool); ok {
+			vr.Required = b
+		}
+	case "min_len":
+		if n, ok := asInt(val); ok {
+			vr.MinLen = &n
+		}
+	case "max_len":
+		if n, ok := asInt(val); ok {
+			vr.MaxLen = &n
+		}
+	case "pattern":
+		if s, ok := val.(string); ok {
+			vr.Pattern = s
+		}
+	case "min":
+		if i64, ok := val.(int64); ok {
+			vr.MinInt = &i64
+		}
+		if n, ok := asFloat(val); ok {
+			vr.Min = &n
+		}
+	case "max":
+		if i64, ok := val.(int64); ok {
+			vr.MaxInt = &i64
+		}
+		if n, ok := asFloat(val); ok {
+			vr.Max = &n
+		}
+	case "enum":
+		if strs, ok := asStringSlice(val); ok {
+			vr.Enum = strs
 		}
 	}
 }
 
 func applyFieldOptions(f *ir.Field, opts map[string]any) {
-	for k, v := range opts {
-		switch k {
-		case "json_name":
+	keys := make([]string, 0, len(opts))
+	for k := range opts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		v := opts[k]
+		switch {
+		case k == "json_name":
 			if s, ok := v.(string); ok {
 				f.JSONName = s
 			}
-		case "argos.sensitive", "sensitive":
+		case k == "argos.sensitive" || k == "sensitive":
 			if b, ok := v.(bool); ok {
 				f.Sensitive = b
 			}
-		case "argos.description", "description":
+		case k == "argos.description" || k == "description":
 			if s, ok := v.(string); ok {
 				f.Description = s
 			}
-		case "argos.example", "example":
+		case k == "argos.example" || k == "example":
 			if s, ok := v.(string); ok {
 				f.Example = s
 			}
-		case "argos.http_source":
+		case k == "argos.http_source" || k == "http_source":
 			if s, ok := v.(string); ok {
-				switch strings.ToLower(s) {
+				switch strings.ToLower(strings.TrimSpace(s)) {
 				case "path":
 					f.HTTPSource = contract.ParamPath
 				case "query":
 					f.HTTPSource = contract.ParamQuery
 				case "header":
 					f.HTTPSource = contract.ParamHeader
+				case "cookie":
+					f.HTTPSource = contract.ParamCookie
+				case "body":
+					f.HTTPSource = contract.ParamBody
 				}
 			}
-		case "argos.validate", "validate":
+		case k == "argos.http_param" || k == "argos.http_name" || k == "http_param_name":
+			if s, ok := v.(string); ok {
+				f.HTTPParamName = s
+			}
+		case k == "argos.validate" || k == "validate":
 			if m, ok := v.(map[string]any); ok {
-				vr := &ir.ValidateRule{}
-				if b, ok := m["required"].(bool); ok {
-					vr.Required = b
+				vr := ensureValidateRule(f)
+				subKeys := make([]string, 0, len(m))
+				for sk := range m {
+					subKeys = append(subKeys, sk)
 				}
-				if n, ok := asInt(m["min_len"]); ok {
-					vr.MinLen = &n
+				sort.Strings(subKeys)
+				for _, sk := range subKeys {
+					applyValidateSubOption(vr, sk, m[sk])
 				}
-				if n, ok := asInt(m["max_len"]); ok {
-					vr.MaxLen = &n
-				}
-				if s, ok := m["pattern"].(string); ok {
-					vr.Pattern = s
-				}
-				if n, ok := asFloat(m["min"]); ok {
-					vr.Min = &n
-				}
-				if n, ok := asFloat(m["max"]); ok {
-					vr.Max = &n
-				}
-				f.Validate = vr
 			}
+		case strings.HasPrefix(k, "argos.validate."):
+			vr := ensureValidateRule(f)
+			applyValidateSubOption(vr, strings.TrimPrefix(k, "argos.validate."), v)
+		case strings.HasPrefix(k, "validate."):
+			vr := ensureValidateRule(f)
+			applyValidateSubOption(vr, strings.TrimPrefix(k, "validate."), v)
 		}
 	}
 }
 
 func applyMethodOption(m *ir.MethodDef, name string, val any) {
-	switch name {
-	case "argos.description", "description":
+	switch {
+	case name == "argos.description" || name == "description":
 		if s, ok := val.(string); ok {
 			m.Description = s
 		}
-	case "argos.example", "example":
+	case name == "argos.example" || name == "example":
 		if s, ok := val.(string); ok {
 			m.Examples = append(m.Examples, s)
+		} else if strs, ok := asStringSlice(val); ok {
+			m.Examples = append(m.Examples, strs...)
 		}
-	case "argos.idempotent", "idempotent":
+	case name == "argos.idempotent" || name == "idempotent":
 		if b, ok := val.(bool); ok {
 			m.Idempotent = b
 		}
-	case "idempotency_level":
+	case name == "idempotency_level":
 		if s, ok := val.(string); ok {
 			switch s {
 			case "NO_SIDE_EFFECTS":
@@ -644,35 +1071,35 @@ func applyMethodOption(m *ir.MethodDef, name string, val any) {
 				m.Idempotent = true
 			}
 		}
-	case "argos.side_effect", "side_effect":
+	case name == "argos.side_effect" || name == "side_effect":
 		if s, ok := val.(string); ok {
 			m.SideEffect = contract.SideEffect(s)
 		}
-	case "argos.one_way", "one_way":
+	case name == "argos.one_way" || name == "one_way":
 		if b, ok := val.(bool); ok {
 			m.OneWay = b
 		}
-	case "argos.mq_topic", "mq_topic":
+	case name == "argos.mq_topic" || name == "mq_topic":
 		if s, ok := val.(string); ok {
 			m.MQ = &contract.MQBinding{Topic: s}
 		}
-	case "argos.tool_hidden", "tool_hidden":
+	case name == "argos.tool_hidden" || name == "tool_hidden":
 		if b, ok := val.(bool); ok {
 			m.Tool.Hidden = b
 		}
-	case "argos.tool_exposed", "tool_exposed":
+	case name == "argos.tool_exposed" || name == "tool_exposed":
 		if b, ok := val.(bool); ok {
 			m.Tool.Exposed = &b
 		}
-	case "argos.tool_name", "tool_name":
+	case name == "argos.tool_name" || name == "tool_name":
 		if s, ok := val.(string); ok {
 			m.Tool.Name = s
 		}
-	case "argos.tool_title", "tool_title":
+	case name == "argos.tool_title" || name == "tool_title":
 		if s, ok := val.(string); ok {
 			m.Tool.Title = s
 		}
-	case "argos.http", "google.api.http":
+	case name == "argos.http" || name == "google.api.http":
 		if hm, ok := val.(map[string]any); ok {
 			for _, verb := range []string{"get", "post", "put", "delete", "patch"} {
 				if path, ok := hm[verb].(string); ok {
@@ -684,6 +1111,36 @@ func applyMethodOption(m *ir.MethodDef, name string, val any) {
 				}
 			}
 		}
+	case strings.HasPrefix(name, "argos.http.") || strings.HasPrefix(name, "google.api.http."):
+		verb := name[strings.LastIndex(name, ".")+1:]
+		switch verb {
+		case "get", "post", "put", "delete", "patch":
+			if path, ok := val.(string); ok {
+				m.HTTP = &contract.HTTPBinding{
+					Method: strings.ToUpper(verb),
+					Path:   path,
+				}
+			}
+		}
+	}
+}
+
+func asStringSlice(v any) ([]string, bool) {
+	switch arr := v.(type) {
+	case []string:
+		return append([]string(nil), arr...), true
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, elem := range arr {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
 	}
 }
 
@@ -720,8 +1177,12 @@ func snakeToLowerCamelIfNeeded(s string) string {
 }
 
 func tokenize(src string) ([]token, error) {
+	// Strip UTF-8 BOM if present at start of file.
+	src = strings.TrimPrefix(src, "\uFEFF")
+
 	var tokens []token
 	line := 1
+	lastTokLine := 0
 	var pendingDoc []string
 
 	flushDoc := func() string {
@@ -735,31 +1196,38 @@ func tokenize(src string) ([]token, error) {
 
 	i := 0
 	for i < len(src) {
-		ch := src[i]
-		if ch == '\n' {
+		r, width := utf8.DecodeRuneInString(src[i:])
+		if r == utf8.RuneError && width == 1 {
+			return nil, errors.Newf(errors.CodeInvalidArgument, "invalid UTF-8 byte 0x%02x at line %d", src[i], line)
+		}
+		if r == '\n' {
 			line++
 			i++
 			continue
 		}
-		if unicode.IsSpace(rune(ch)) {
-			i++
+		if unicode.IsSpace(r) {
+			i += width
 			continue
 		}
 		// Line comment
-		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
+		if r == '/' && i+1 < len(src) && src[i+1] == '/' {
+			isTrailingInline := lastTokLine == line
 			i += 2
 			start := i
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
-			txt := strings.TrimSpace(src[start:i])
-			if txt != "" {
-				pendingDoc = append(pendingDoc, txt)
+			if !isTrailingInline {
+				txt := strings.TrimSpace(src[start:i])
+				if txt != "" {
+					pendingDoc = append(pendingDoc, txt)
+				}
 			}
 			continue
 		}
 		// Block comment
-		if ch == '/' && i+1 < len(src) && src[i+1] == '*' {
+		if r == '/' && i+1 < len(src) && src[i+1] == '*' {
+			startLine := line
 			i += 2
 			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
 				if src[i] == '\n' {
@@ -768,67 +1236,177 @@ func tokenize(src string) ([]token, error) {
 				i++
 			}
 			if i+1 >= len(src) {
-				return nil, fmt.Errorf("unterminated block comment at line %d", line)
+				return nil, errors.Newf(errors.CodeInvalidArgument, "unterminated block comment at line %d", startLine)
 			}
 			i += 2
 			continue
 		}
 		// String literal
-		if ch == '"' || ch == '\'' {
-			quote := ch
+		if r == '"' || r == '\'' {
+			quote := byte(r)
+			startLine := line
 			i++
 			var sb strings.Builder
 			for i < len(src) && src[i] != quote {
-				if src[i] == '\\' && i+1 < len(src) {
-					i++
-					switch src[i] {
-					case 'n':
-						sb.WriteByte('\n')
-					case 't':
-						sb.WriteByte('\t')
-					default:
-						sb.WriteByte(src[i])
-					}
+				if src[i] == '\n' {
+					line++
+					sb.WriteByte('\n')
 					i++
 					continue
 				}
-				sb.WriteByte(src[i])
-				i++
+				if src[i] == '\\' {
+					if i+1 >= len(src) {
+						return nil, errors.Newf(errors.CodeInvalidArgument, "unterminated string literal at line %d", startLine)
+					}
+					i++
+					esc := src[i]
+					i++
+					switch esc {
+					case 'n':
+						sb.WriteByte('\n')
+					case 'r':
+						sb.WriteByte('\r')
+					case 't':
+						sb.WriteByte('\t')
+					case 'a':
+						sb.WriteByte('\a')
+					case 'b':
+						sb.WriteByte('\b')
+					case 'f':
+						sb.WriteByte('\f')
+					case 'v':
+						sb.WriteByte('\v')
+					case '\\':
+						sb.WriteByte('\\')
+					case '\'':
+						sb.WriteByte('\'')
+					case '"':
+						sb.WriteByte('"')
+					case '?':
+						sb.WriteByte('?')
+					case '\n':
+						line++
+					case 'x', 'X':
+						end := i
+						for end < len(src) && end-i < 2 && isHexDigit(src[end]) {
+							end++
+						}
+						if end == i {
+							return nil, errors.Newf(errors.CodeInvalidArgument, "invalid hex escape in string literal at line %d", line)
+						}
+						v, _ := strconv.ParseUint(src[i:end], 16, 8)
+						sb.WriteByte(byte(v))
+						i = end
+					case 'u', 'U':
+						need := 4
+						if esc == 'U' {
+							need = 8
+						}
+						if i+need > len(src) {
+							return nil, errors.Newf(errors.CodeInvalidArgument, "incomplete unicode escape in string literal at line %d", line)
+						}
+						for k := 0; k < need; k++ {
+							if !isHexDigit(src[i+k]) {
+								return nil, errors.Newf(errors.CodeInvalidArgument, "invalid unicode escape in string literal at line %d", line)
+							}
+						}
+						v, err := strconv.ParseUint(src[i:i+need], 16, 32)
+						if err != nil || !utf8.ValidRune(rune(v)) {
+							return nil, errors.Newf(errors.CodeInvalidArgument, "invalid unicode code point in string literal at line %d", line)
+						}
+						sb.WriteRune(rune(v))
+						i += need
+					default:
+						if esc >= '0' && esc <= '7' {
+							val := uint64(esc - '0')
+							for count := 0; count < 2 && i < len(src) && src[i] >= '0' && src[i] <= '7'; count++ {
+								val = val*8 + uint64(src[i]-'0')
+								i++
+							}
+							sb.WriteByte(byte(val))
+						} else {
+							sb.WriteByte(esc)
+						}
+					}
+					continue
+				}
+				sr, sw := utf8.DecodeRuneInString(src[i:])
+				if sr == utf8.RuneError && sw == 1 {
+					return nil, errors.Newf(errors.CodeInvalidArgument, "invalid UTF-8 in string literal at line %d", line)
+				}
+				sb.WriteRune(sr)
+				i += sw
 			}
 			if i >= len(src) {
-				return nil, fmt.Errorf("unterminated string literal at line %d", line)
+				return nil, errors.Newf(errors.CodeInvalidArgument, "unterminated string literal at line %d", startLine)
 			}
 			i++
-			tokens = append(tokens, token{kind: tokString, val: sb.String(), line: line, doc: flushDoc()})
+			tokens = append(tokens, token{kind: tokString, val: sb.String(), line: startLine, doc: flushDoc()})
+			lastTokLine = line
 			continue
 		}
-		// Number (with optional leading '-')
-		if unicode.IsDigit(rune(ch)) || (ch == '-' && i+1 < len(src) && unicode.IsDigit(rune(src[i+1]))) {
+		// Number (decimal, hex, float, with optional leading '-' or '+')
+		if isASCIIDigitRune(r) || ((r == '-' || r == '+') && i+1 < len(src) && isASCIIDigitByte(src[i+1])) {
 			start := i
-			i++
-			for i < len(src) && (unicode.IsDigit(rune(src[i])) || src[i] == '.') {
-				i++
+			i += width
+			if i < len(src) && (src[i] == 'x' || src[i] == 'X') && src[start] == '0' ||
+				(i+1 < len(src) && (src[start] == '-' || src[start] == '+') && src[start+1] == '0' && (src[i+1] == 'x' || src[i+1] == 'X')) {
+				if src[i] == '0' {
+					i++
+				}
+				i++ // skip 'x'/'X'
+				for i < len(src) && isHexDigit(src[i]) {
+					i++
+				}
+			} else {
+				for i < len(src) && (isASCIIDigitByte(src[i]) || src[i] == '.' || src[i] == 'e' || src[i] == 'E' ||
+					((src[i] == '+' || src[i] == '-') && i > start && (src[i-1] == 'e' || src[i-1] == 'E'))) {
+					i++
+				}
 			}
 			tokens = append(tokens, token{kind: tokNumber, val: src[start:i], line: line, doc: flushDoc()})
+			lastTokLine = line
 			continue
 		}
-		// Identifier
-		if unicode.IsLetter(rune(ch)) || ch == '_' {
+		// Identifier (UTF-8 letters, digits, underscore)
+		if unicode.IsLetter(r) || r == '_' {
 			start := i
-			i++
-			for i < len(src) && (unicode.IsLetter(rune(src[i])) || unicode.IsDigit(rune(src[i])) || src[i] == '_') {
-				i++
+			i += width
+			for i < len(src) {
+				nr, nw := utf8.DecodeRuneInString(src[i:])
+				if nr == utf8.RuneError && nw == 1 {
+					return nil, errors.Newf(errors.CodeInvalidArgument, "invalid UTF-8 byte 0x%02x at line %d", src[i], line)
+				}
+				if unicode.IsLetter(nr) || unicode.IsDigit(nr) || nr == '_' {
+					i += nw
+				} else {
+					break
+				}
 			}
 			tokens = append(tokens, token{kind: tokIdent, val: src[start:i], line: line, doc: flushDoc()})
+			lastTokLine = line
 			continue
 		}
 		// Single-char symbol
-		if strings.ContainsRune("{}()[]<>;:=.,", rune(ch)) {
-			tokens = append(tokens, token{kind: tokSym, val: string(ch), line: line, doc: flushDoc()})
-			i++
+		if strings.ContainsRune("{}()[]<>;:=.,", r) {
+			tokens = append(tokens, token{kind: tokSym, val: string(r), line: line, doc: flushDoc()})
+			lastTokLine = line
+			i += width
 			continue
 		}
-		return nil, errors.Newf(errors.CodeInvalidArgument, "unexpected character %q at line %d", ch, line)
+		return nil, errors.Newf(errors.CodeInvalidArgument, "unexpected character %q at line %d", r, line)
 	}
 	return tokens, nil
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isASCIIDigitByte(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIIDigitRune(r rune) bool {
+	return r >= '0' && r <= '9'
 }

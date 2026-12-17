@@ -287,3 +287,206 @@ func TestHTTPJSONParamBinderGzipErrorsAndSSE(t *testing.T) {
 		t.Fatalf("unexpected SSE events: %v", events)
 	}
 }
+
+type patchProfileReq struct {
+	UserID  int64  `json:"user_id"`
+	DryRun  bool   `json:"dry_run"`
+	TraceID string `json:"trace_id"`
+	Session string `json:"session"`
+	Bio     string `json:"bio"`
+}
+
+func (r *patchProfileReq) BindParam(source contract.ParamSource, name string, values []string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	switch source {
+	case contract.ParamPath:
+		if name == "user_id" {
+			n, err := strconv.ParseInt(values[0], 10, 64)
+			if err != nil {
+				return err
+			}
+			r.UserID = n
+		}
+	case contract.ParamQuery:
+		if name == "dry_run" {
+			b, err := strconv.ParseBool(values[0])
+			if err != nil {
+				return err
+			}
+			r.DryRun = b
+		}
+	case contract.ParamHeader:
+		if name == "x-trace-id" {
+			r.TraceID = values[0]
+		}
+	case contract.ParamCookie:
+		if name == "sid" {
+			r.Session = values[0]
+		}
+	}
+	return nil
+}
+
+func TestHTTPJSONNilRegistryPatchParamsUseNumberAndSSEErrorFlows(t *testing.T) {
+	t.Parallel()
+
+	patchOp := &contract.Operation{
+		Service: "acme.user.v1.UserService",
+		Name:    "PatchProfile",
+		Pattern: contract.PatternUnary,
+		HTTP: &contract.HTTPBinding{
+			Method: "PATCH",
+			Path:   "/v1/users/{user_id}/profile",
+			Params: []contract.ParamBinding{
+				{Name: "user_id", Field: "UserID", Source: contract.ParamPath, Required: true},
+				{Name: "dry_run", Field: "DryRun", Source: contract.ParamQuery},
+				{Name: "x-trace-id", Field: "TraceID", Source: contract.ParamHeader},
+				{Name: "sid", Field: "Session", Source: contract.ParamCookie},
+			},
+		},
+	}
+	patchSpec := &contract.OperationSpec{
+		Operation:   patchOp,
+		NewRequest:  func() any { return new(patchProfileReq) },
+		NewResponse: func() any { return new(patchProfileReq) },
+	}
+
+	// 1. Nil *codec.Registry must never panic and UseNumber must preserve >2^53 int64 IDs.
+	const bigID int64 = 9007199254740993
+	c := httpjson.EnvelopeCodec{}
+	reqPkt, err := c.EncodeRequest(t.Context(), &message.Envelope{
+		Service: patchOp.Service,
+		Method:  patchOp.Name,
+		Body: &patchProfileReq{
+			UserID:  bigID,
+			DryRun:  true,
+			TraceID: "tr-77",
+			Session: "ck-88",
+			Bio:     "hello",
+		},
+	}, patchSpec, nil)
+	if err != nil {
+		t.Fatalf("EncodeRequest with nil reg failed: %v", err)
+	}
+	if reqPkt.Attrs["http.path"] != "/v1/users/9007199254740993/profile" {
+		t.Fatalf("expected exact 64-bit path expansion, got %q", reqPkt.Attrs["http.path"])
+	}
+	if reqPkt.Attrs["http.query"] != "dry_run=true" {
+		t.Fatalf("expected dry_run=true query, got %q", reqPkt.Attrs["http.query"])
+	}
+	if reqPkt.Headers.Get("x-trace-id") != "tr-77" {
+		t.Fatalf("expected x-trace-id header tr-77, got %q", reqPkt.Headers.Get("x-trace-id"))
+	}
+	if reqPkt.Headers.Get("cookie") != "sid=ck-88" {
+		t.Fatalf("expected cookie sid=ck-88, got %q", reqPkt.Headers.Get("cookie"))
+	}
+	if string(reqPkt.Payload) != `{"bio":"hello"}` {
+		t.Fatalf("expected bound path/query/header/cookie fields stripped from body, got %s", reqPkt.Payload)
+	}
+
+	contracts := contract.NewRegistry()
+	_ = contracts.Register(patchSpec)
+	decReq, _, err := c.DecodeRequest(t.Context(), nil, reqPkt, contracts, nil)
+	if err != nil {
+		t.Fatalf("DecodeRequest with nil reg failed: %v", err)
+	}
+	gotPatch := decReq.Body.(*patchProfileReq)
+	if gotPatch.UserID != bigID || !gotPatch.DryRun || gotPatch.TraceID != "tr-77" || gotPatch.Session != "ck-88" || gotPatch.Bio != "hello" {
+		t.Fatalf("decoded patch request mismatch: %+v", gotPatch)
+	}
+	respPkt, err := c.EncodeResponse(t.Context(), &message.Envelope{Body: gotPatch}, nil, patchSpec, nil)
+	if err != nil {
+		t.Fatalf("EncodeResponse with nil reg failed: %v", err)
+	}
+	if _, err := c.DecodeResponse(t.Context(), nil, respPkt, patchSpec, nil); err != nil {
+		t.Fatalf("DecodeResponse with nil reg failed: %v", err)
+	}
+
+	// 2. End-to-end SSE error handling: pre-header 4xx ErrorBody fallback + mid-stream event:error.
+	httpSrv, err := httptransport.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer httpSrv.Close(context.Background())
+
+	streamOp := &contract.Operation{
+		Service: "acme.order.v1.OrderService",
+		Name:    "WatchOrder",
+		Pattern: contract.PatternServerStream,
+		HTTP:    &contract.HTTPBinding{Method: "POST", Path: "/v1/orders/watch"},
+	}
+	srv := server.New(
+		server.WithTransports(httpSrv),
+		server.WithProtocols(httpjson.NewProtocol()),
+	)
+	_ = srv.RegisterStream(&contract.OperationSpec{
+		Operation:   streamOp,
+		NewRequest:  func() any { return new(getOrderReq) },
+		NewResponse: func() any { return new(orderResp) },
+	}, func(_ context.Context, s pipeline.Stream) error {
+		reqEnv, err := s.Recv()
+		if err != nil {
+			return err
+		}
+		r := reqEnv.Body.(*getOrderReq)
+		if r.ID == "denied" {
+			return errors.New(errors.CodePermissionDenied, "watch forbidden").
+				WithRemediation("Request watch scope.")
+		}
+		if err := s.Send(&message.Envelope{
+			Meta: message.Metadata{"sse.event": {"status"}},
+			Body: &orderResp{ID: r.ID, Item: "step-1"},
+		}); err != nil {
+			return err
+		}
+		if r.ID == "fail_mid" {
+			return errors.New(errors.CodeAborted, "stream aborted mid-flight").
+				WithRemediation("Reconnect with Last-Event-ID.")
+		}
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	httpCli := httptransport.NewClientTransport()
+	defer httpCli.Close(context.Background())
+	sseCli := client.New(
+		client.WithTarget(httpSrv.Addr()),
+		client.WithTransport(httpCli),
+		client.WithProtocol(httpjson.NewProtocol(httpjson.WithClientSSE())),
+		client.WithContracts(srv.Contracts()),
+		client.WithSelector(&naming.Selector{}),
+	)
+
+	// Pre-head 403 JSON ErrorBody on SSE client must decode into CodePermissionDenied.
+	stDenied, err := sseCli.OpenStream(ctx, streamOp.Service, streamOp.Name, nil)
+	if err != nil {
+		t.Fatalf("OpenStream denied: %v", err)
+	}
+	_ = stDenied.Send(&message.Envelope{Service: streamOp.Service, Method: streamOp.Name, Body: &getOrderReq{ID: "denied"}})
+	_ = stDenied.CloseSend()
+	_, err = stDenied.Recv()
+	if ae := errors.From(err); ae == nil || ae.Code != errors.CodePermissionDenied || ae.Remediation != "Request watch scope." {
+		t.Fatalf("expected PermissionDenied with remediation on pre-head SSE error, got %+v", ae)
+	}
+
+	// Mid-stream failure after HTTP 200 text/event-stream headers committed emits event:error.
+	stMid, err := sseCli.OpenStream(ctx, streamOp.Service, streamOp.Name, nil)
+	if err != nil {
+		t.Fatalf("OpenStream fail_mid: %v", err)
+	}
+	_ = stMid.Send(&message.Envelope{Service: streamOp.Service, Method: streamOp.Name, Body: &getOrderReq{ID: "fail_mid"}})
+	_ = stMid.CloseSend()
+	first, err := stMid.Recv()
+	if err != nil || first.Body.(*orderResp).Item != "step-1" {
+		t.Fatalf("expected first SSE item before midstream error, got env=%+v err=%v", first, err)
+	}
+	_, err = stMid.Recv()
+	if ae := errors.From(err); ae == nil || ae.Code != errors.CodeAborted || ae.Message != "stream aborted mid-flight" || ae.Remediation != "Reconnect with Last-Event-ID." {
+		t.Fatalf("expected Aborted with remediation from SSE event:error frame, got %+v", ae)
+	}
+}

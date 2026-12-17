@@ -110,8 +110,6 @@ func (m *MemPipeTransport) OpenByteStream(ctx context.Context, _ transport.Targe
 		writer:       s2c,
 		peerTrailers: &cliTr,
 		ownTrailers:  &srvTr,
-		headReady:    make(chan struct{}),
-		peerHeadCh:   make(chan transport.StreamHead, 1),
 	}
 	cliStream := &memByteStream{
 		ctx:          ctx,
@@ -120,8 +118,6 @@ func (m *MemPipeTransport) OpenByteStream(ctx context.Context, _ transport.Targe
 		writer:       c2s,
 		peerTrailers: &srvTr,
 		ownTrailers:  &cliTr,
-		headReady:    make(chan struct{}),
-		peerHeadCh:   srvStream.peerHeadCh,
 		outHeadSink:  srvStream,
 	}
 	srvStream.outHeadSink = cliStream
@@ -163,23 +159,38 @@ type memByteStream struct {
 	trlMu        sync.Mutex
 	peerTrailers *message.Metadata
 	ownTrailers  *message.Metadata
-
-	headOnce    sync.Once
-	headReady   chan struct{}
-	peerHeadCh  chan transport.StreamHead
-	outHeadSink *memByteStream
+	outHeadSink  *memByteStream
 }
 
 func (s *memByteStream) Context() context.Context { return s.ctx }
 
 func (s *memByteStream) Head() transport.StreamHead {
-	return s.inHead
+	s.trlMu.Lock()
+	defer s.trlMu.Unlock()
+	return s.inHead.Clone()
 }
 
 func (s *memByteStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	if s.outHeadSink != nil {
 		s.outHeadSink.trlMu.Lock()
-		s.outHeadSink.inHead = head.Clone()
+		next := head.Clone()
+		if next.Scheme == "" {
+			next.Scheme = s.outHeadSink.inHead.Scheme
+		}
+		if next.Path == "" {
+			next.Path = s.outHeadSink.inHead.Path
+		}
+		if len(s.outHeadSink.inHead.Attrs) > 0 {
+			if next.Attrs == nil {
+				next.Attrs = make(map[string]string, len(s.outHeadSink.inHead.Attrs))
+			}
+			for k, v := range s.outHeadSink.inHead.Attrs {
+				if _, exists := next.Attrs[k]; !exists {
+					next.Attrs[k] = v
+				}
+			}
+		}
+		s.outHeadSink.inHead = next
 		s.outHeadSink.trlMu.Unlock()
 	}
 	return nil

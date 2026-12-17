@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestNewInClusterDefaultsWithoutEnvAndDisablesEnvProxy(t *testing.T) {
@@ -36,4 +37,8 @@ func TestNewInClusterDefaultsWithoutEnvAndDisablesEnvProxy(t *testing.T) {
 	if tr.Proxy != nil {
 		t.Fatalf("expected nil Proxy by default so HTTP_PROXY/HTTPS_PROXY are ignored")
 	}
+	if tr.ResponseHeaderTimeout != 10*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 10s", tr.ResponseHeaderTimeout)
+	}
 }
+

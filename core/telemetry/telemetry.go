@@ -5,6 +5,7 @@ package telemetry
 import (
 	"context"
 	"log/slog"
+	"slices"
 )
 
 // SpanKind mirrors OpenTelemetry SpanKind values without external dependencies.
@@ -88,11 +89,18 @@ func WrapSlogHandler(inner slog.Handler) slog.Handler {
 	if inner == nil {
 		return nil
 	}
-	return &traceSlogHandler{inner: inner}
+	return &traceSlogHandler{root: inner, inner: inner}
+}
+
+type slogGroupStep struct {
+	name  string
+	attrs []slog.Attr
 }
 
 type traceSlogHandler struct {
-	inner slog.Handler
+	root   slog.Handler
+	inner  slog.Handler
+	groups []slogGroupStep
 }
 
 func (h *traceSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
@@ -100,7 +108,11 @@ func (h *traceSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *traceSlogHandler) Handle(ctx context.Context, r slog.Record) error {
-	if sc, ok := SpanContextFromContext(ctx); ok {
+	sc, ok := SpanContextFromContext(ctx)
+	if !ok {
+		return h.inner.Handle(ctx, r)
+	}
+	if len(h.groups) == 0 {
 		cloned := r.Clone()
 		if sc.TraceID != "" {
 			cloned.AddAttrs(slog.String("trace_id", sc.TraceID))
@@ -110,15 +122,107 @@ func (h *traceSlogHandler) Handle(ctx context.Context, r slog.Record) error {
 		}
 		return h.inner.Handle(ctx, cloned)
 	}
-	return h.inner.Handle(ctx, r)
+
+	// Reconstruct nested groups on root so trace_id and span_id stay at the top level.
+	lastIdx := len(h.groups) - 1
+	innermost := make([]slog.Attr, 0, len(h.groups[lastIdx].attrs)+r.NumAttrs())
+	innermost = appendNonEmptySlogAttrs(innermost, h.groups[lastIdx].attrs...)
+	r.Attrs(func(a slog.Attr) bool {
+		innermost = appendNonEmptySlogAttrs(innermost, a)
+		return true
+	})
+	cur := slog.Attr{
+		Key:   h.groups[lastIdx].name,
+		Value: slog.GroupValue(innermost...),
+	}
+	for i := lastIdx - 1; i >= 0; i-- {
+		stepAttrs := make([]slog.Attr, 0, len(h.groups[i].attrs)+1)
+		stepAttrs = appendNonEmptySlogAttrs(stepAttrs, h.groups[i].attrs...)
+		if len(cur.Value.Group()) > 0 {
+			stepAttrs = append(stepAttrs, cur)
+		}
+		cur = slog.Attr{
+			Key:   h.groups[i].name,
+			Value: slog.GroupValue(stepAttrs...),
+		}
+	}
+
+	rootRec := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	if sc.TraceID != "" {
+		rootRec.AddAttrs(slog.String("trace_id", sc.TraceID))
+	}
+	if sc.SpanID != "" {
+		rootRec.AddAttrs(slog.String("span_id", sc.SpanID))
+	}
+	if len(cur.Value.Group()) > 0 {
+		rootRec.AddAttrs(cur)
+	}
+	return h.root.Handle(ctx, rootRec)
+}
+
+func appendNonEmptySlogAttrs(dst []slog.Attr, attrs ...slog.Attr) []slog.Attr {
+	for _, a := range attrs {
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) {
+			continue
+		}
+		if a.Value.Kind() == slog.KindGroup {
+			sub := appendNonEmptySlogAttrs(nil, a.Value.Group()...)
+			if len(sub) == 0 {
+				continue
+			}
+			if a.Key == "" {
+				dst = append(dst, sub...)
+				continue
+			}
+			a.Value = slog.GroupValue(sub...)
+		}
+		dst = append(dst, a)
+	}
+	return dst
 }
 
 func (h *traceSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &traceSlogHandler{inner: h.inner.WithAttrs(attrs)}
+	if len(attrs) == 0 {
+		return h
+	}
+	if len(h.groups) == 0 {
+		next := h.inner.WithAttrs(attrs)
+		return &traceSlogHandler{root: next, inner: next}
+	}
+	groupsCopy := make([]slogGroupStep, len(h.groups))
+	for i := range h.groups {
+		groupsCopy[i] = slogGroupStep{
+			name:  h.groups[i].name,
+			attrs: slices.Clone(h.groups[i].attrs),
+		}
+	}
+	last := len(groupsCopy) - 1
+	groupsCopy[last].attrs = append(groupsCopy[last].attrs, attrs...)
+	return &traceSlogHandler{
+		root:   h.root,
+		inner:  h.inner.WithAttrs(attrs),
+		groups: groupsCopy,
+	}
 }
 
 func (h *traceSlogHandler) WithGroup(name string) slog.Handler {
-	return &traceSlogHandler{inner: h.inner.WithGroup(name)}
+	if name == "" {
+		return h
+	}
+	groupsCopy := make([]slogGroupStep, len(h.groups), len(h.groups)+1)
+	for i := range h.groups {
+		groupsCopy[i] = slogGroupStep{
+			name:  h.groups[i].name,
+			attrs: slices.Clone(h.groups[i].attrs),
+		}
+	}
+	groupsCopy = append(groupsCopy, slogGroupStep{name: name})
+	return &traceSlogHandler{
+		root:   h.root,
+		inner:  h.inner.WithGroup(name),
+		groups: groupsCopy,
+	}
 }
 
 // NoopProvider returns a lightweight Provider using logger (or slog.Default()).

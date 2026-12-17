@@ -1,10 +1,15 @@
 package admin_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/argos-io/argos/core/app"
 	"github.com/argos-io/argos/core/config"
+	argoserr "github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/plugin/admin"
 	"github.com/argos-io/argos/plugin/governance/breaker"
@@ -170,3 +176,158 @@ func TestAdminIntrospectionHealthReadyPprofAndDrain(t *testing.T) {
 		t.Fatalf("App.Shutdown failed: %v", err)
 	}
 }
+
+type failingReadyPlugin struct {
+	ready atomic.Bool
+	err   error
+}
+
+func (f *failingReadyPlugin) Ready(context.Context) error {
+	if f.ready.Load() {
+		return nil
+	}
+	return f.err
+}
+
+func TestAdminReadyzSanitizationUnixSocketDoubleStartAndStopError(t *testing.T) {
+	t.Parallel()
+
+	// 1. /readyz must not leak raw internal error causes or connection strings.
+	canonPlugin := &failingReadyPlugin{
+		err: argoserr.Wrap(argoserr.CodeUnavailable, "db pool unreachable",
+			fmt.Errorf("dial tcp postgres://admin:topsecret_pw@10.0.0.9:5432/prod: connection refused")),
+	}
+	canonPlugin.ready.Store(true)
+	rawPlugin := &failingReadyPlugin{
+		err: fmt.Errorf("redis://:s3cr3t_redis@10.0.0.10:6379: i/o timeout"),
+	}
+	rawPlugin.ready.Store(true)
+	application := app.New(
+		app.WithName("admin-sanitize-app"),
+		app.WithPluginInstance(plugin.Ref{Kind: plugin.Kind("health"), Name: "pg"}, canonPlugin),
+		app.WithPluginInstance(plugin.Ref{Kind: plugin.Kind("health"), Name: "cache"}, rawPlugin),
+	)
+	if err := application.Start(t.Context()); err != nil {
+		t.Fatalf("App.Start: %v", err)
+	}
+	defer func() { _ = application.Shutdown(context.Background()) }()
+	canonPlugin.ready.Store(false)
+	rawPlugin.ready.Store(false)
+
+	// 2. Listen over Unix Domain Socket ("unix:///path/to.sock") without spurious non-loopback warning.
+	sockPath := filepath.Join(t.TempDir(), "admin.sock")
+	var warnBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	adm := admin.NewServer(admin.Options{
+		ListenAddr: "unix://" + sockPath,
+		App:        application,
+		Logger:     logger,
+	})
+	if err := adm.Start(t.Context()); err != nil {
+		t.Fatalf("Admin.Start(unix): %v", err)
+	}
+	defer func() { _ = adm.Stop(context.Background()) }()
+
+	if warnBuf.Len() != 0 {
+		t.Fatalf("did not expect non-loopback warning for unix socket, got %q", warnBuf.String())
+	}
+
+	// 3. Double Start while running must fail with CodeFailedPrecondition.
+	if err := adm.Start(t.Context()); argoserr.CodeOf(err) != argoserr.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition on double Start, got %v", err)
+	}
+
+	udsClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	defer udsClient.CloseIdleConnections()
+
+	resp, err := udsClient.Get("http://unix/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz over UDS: %v", err)
+	}
+	rawBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	body := string(rawBody)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 from /readyz, got %d body=%s", resp.StatusCode, body)
+	}
+	for _, secret := range []string{"topsecret_pw", "postgres://", "db pool unreachable", "s3cr3t_redis", "redis://"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("internal secret/cause %q leaked in /readyz response: %s", secret, body)
+		}
+	}
+	var readyOut app.ReadyStatus
+	if err := json.Unmarshal(rawBody, &readyOut); err != nil {
+		t.Fatalf("invalid /readyz JSON: %v", err)
+	}
+	if readyOut.Plugins["health/pg"] != "not ready: unavailable" {
+		t.Fatalf("expected canonical code summary for health/pg, got %q", readyOut.Plugins["health/pg"])
+	}
+	if readyOut.Plugins["health/cache"] != "not ready" {
+		t.Fatalf("expected generic 'not ready' for raw error plugin, got %q", readyOut.Plugins["health/cache"])
+	}
+
+	// Stop clears Addr() cleanly; WithNetwork("unix") option also works.
+	if err := adm.Stop(t.Context()); err != nil {
+		t.Fatalf("Admin.Stop(unix): %v", err)
+	}
+	if got := adm.Addr(); got != "" {
+		t.Fatalf("expected empty Addr() after Stop, got %q", got)
+	}
+
+	// 4. Verify WithNetwork("unix") and canonical *errors.Error wrapping when Stop times out with active request.
+	sockPath2 := filepath.Join(t.TempDir(), "admin2.sock")
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	adm2 := admin.NewServer(admin.Options{
+		ListenAddr: sockPath2,
+		Auth: func(*http.Request) error {
+			close(inHandler)
+			<-releaseHandler
+			return nil
+		},
+	}, admin.WithNetwork("unix"))
+	if err := adm2.Start(t.Context()); err != nil {
+		t.Fatalf("Admin2.Start(WithNetwork unix): %v", err)
+	}
+	udsClient2 := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath2)
+			},
+		},
+	}
+	defer udsClient2.CloseIdleConnections()
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		r, e := udsClient2.Get("http://unix/introspect/config")
+		if e == nil {
+			_ = r.Body.Close()
+		}
+	}()
+	<-inHandler
+
+	expiredCtx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Millisecond))
+	cancel()
+	stopErr := adm2.Stop(expiredCtx)
+	close(releaseHandler)
+	<-reqDone
+
+	var canonErr *argoserr.Error
+	if stopErr == nil || !strings.Contains(stopErr.Error(), "shutdown") {
+		t.Fatalf("expected shutdown error from Stop(expiredCtx), got %v", stopErr)
+	}
+	if _, ok := stopErr.(*argoserr.Error); !ok {
+		t.Fatalf("expected canonical *errors.Error from Stop, got %T (%v)", stopErr, canonErr)
+	}
+	if adm2.Addr() != "" {
+		t.Fatalf("expected Addr() cleared after Stop, got %q", adm2.Addr())
+	}
+}
+

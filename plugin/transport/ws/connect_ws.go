@@ -36,6 +36,7 @@ const (
 	markerServerEnd = 'S'
 
 	attrServerMSent = "ws.connect.server_m_sent"
+	attrServerMSeen = "ws.connect.server_m_seen"
 	attrServerSSeen = "ws.connect.server_s_seen"
 	attrBodyCount   = "ws.connect.body_count"
 
@@ -268,8 +269,14 @@ func (c connectWSEnvelopeCodec) ResolveStreamHead(ctx context.Context, ps transp
 	}); err != nil {
 		return nil, spec, err
 	}
+	// Persist sanitized/allowlisted M[...] metadata onto ps so stream.Meta() and
+	// subsequent Recv() envelopes observe the resolved metadata.
 	_ = ps.WriteHead(ctx, transport.StreamHead{
-		Attrs: map[string]string{attrServerMSent: "true"},
+		Headers: meta,
+		Attrs: map[string]string{
+			attrServerMSent:    "true",
+			attrReplaceHeaders: "true",
+		},
 	})
 
 	pat := message.PatternBidiStream
@@ -423,6 +430,13 @@ func (c connectWSEnvelopeCodec) EncodeStreamEnd(_ context.Context, ps transport.
 	if streamErr != nil {
 		endWire.Error = encodeConnectErrorWire(streamErr)
 	}
+	if ps != nil {
+		if trl := ps.Trailers(); len(trl) > 0 {
+			if encoded := encodeEndStreamMeta(trl); len(encoded) > 0 {
+				endWire.Metadata = encoded
+			}
+		}
+	}
 	b, err := json.Marshal(endWire)
 	if err != nil {
 		return nil, err
@@ -518,10 +532,13 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 	for cur != nil {
 		if len(cur.Payload) == 0 {
 			_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+			_ = ps.Close()
 			return nil, errors.New(errors.CodeInternal, "empty Connect WebSocket server message").
 				WithDomain(errors.DomainProtocol)
 		}
 		if cur.Attrs[AttrMessageType] == MessageTypeText && !utf8.Valid(cur.Payload) {
+			_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "1007"}})
+			_ = ps.Close()
 			return nil, errors.New(errors.CodeInternal, "invalid UTF-8 in Connect WebSocket server text message").
 				WithDomain(errors.DomainProtocol)
 		}
@@ -531,13 +548,24 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 
 		switch marker {
 		case markerMetadata:
+			curHead := ps.Head()
+			if curHead.Attrs[attrServerMSeen] == "true" || curHead.Attrs[attrBodyCount] != "" {
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
+				return nil, errors.New(errors.CodeDataLoss, "duplicate or post-body Connect WebSocket server M frame").
+					WithDomain(errors.DomainProtocol)
+			}
 			if cur.Attrs[AttrMessageType] != MessageTypeText {
-				return nil, errors.New(errors.CodeInternal, "Connect WebSocket server M marker requires text frame").
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
+				return nil, errors.New(errors.CodeDataLoss, "Connect WebSocket server M marker requires text frame").
 					WithDomain(errors.DomainProtocol)
 			}
 			var entries [][]string
 			if err := json.Unmarshal(bodyBytes, &entries); err != nil {
-				return nil, errors.Wrap(errors.CodeInternal, "invalid Connect WebSocket server M JSON", err).
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
+				return nil, errors.Wrap(errors.CodeDataLoss, "invalid Connect WebSocket server M JSON", err).
 					WithDomain(errors.DomainProtocol)
 			}
 			srvMeta := make(message.Metadata)
@@ -546,7 +574,10 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 					srvMeta.Add(strings.ToLower(entry[0]), entry[1:]...)
 				}
 			}
-			_ = ps.WriteHead(ctx, transport.StreamHead{Headers: srvMeta})
+			_ = ps.WriteHead(ctx, transport.StreamHead{
+				Headers: srvMeta,
+				Attrs:   map[string]string{attrServerMSeen: "true"},
+			})
 			nextPkt, err := ps.ReadPacket(ctx)
 			if err != nil {
 				return nil, err
@@ -557,6 +588,7 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 			wantFrame := expectedBodyFrameType(codecName)
 			if cur.Attrs[AttrMessageType] != wantFrame {
 				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
 				return nil, errors.Newf(errors.CodeInternal, "Connect WebSocket server B expected %s frame, got %s", wantFrame, cur.Attrs[AttrMessageType]).
 					WithDomain(errors.DomainProtocol)
 			}
@@ -567,6 +599,7 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 			count++
 			if spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternClientStream && count > 1 {
 				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
 				return nil, errors.New(errors.CodeUnimplemented, "ClientStream received multiple B response frames").
 					WithDomain(errors.DomainProtocol)
 			}
@@ -618,6 +651,19 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 				return nil, errors.Wrap(errors.CodeInternal, "invalid Connect WebSocket EndStreamResponse JSON", err).
 					WithDomain(errors.DomainProtocol)
 			}
+			if len(wire.Metadata) > 0 {
+				trl := make(message.Metadata, len(wire.Metadata))
+				for k, vals := range wire.Metadata {
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if lk == "" {
+						continue
+					}
+					trl.Add(lk, vals...)
+				}
+				if len(trl) > 0 {
+					_ = ps.WriteTrailers(trl)
+				}
+			}
 			_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{attrServerSSeen: "true"}})
 			_ = ps.Close()
 			if wire.Error != nil {
@@ -634,6 +680,7 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 
 		default:
 			_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+			_ = ps.Close()
 			return nil, errors.Newf(errors.CodeInternal, "unexpected Connect WebSocket server marker %q", marker).
 				WithDomain(errors.DomainProtocol)
 		}
@@ -702,6 +749,9 @@ func decodeConnectErrorWire(wire *connectErrorWire, httpStatus int) error {
 		}
 	}
 	ae := errors.New(code, wire.Message).WithDomain(errors.DomainBusiness)
+	if code == errors.CodeUnavailable && (httpStatus == 502 || httpStatus == 503 || httpStatus == 504) {
+		ae = ae.WithRetryable(true)
+	}
 	for _, d := range wire.Details {
 		det := errors.Detail{
 			Type: strings.TrimPrefix(d.Type, typeGoogleAPIsPrefix),
@@ -726,7 +776,7 @@ func decodeConnectErrorWire(wire *connectErrorWire, httpStatus int) error {
 func connectHTTPStatusToCode(status int) errors.Code {
 	switch status {
 	case 400:
-		return errors.CodeInvalidArgument
+		return errors.CodeInternal
 	case 401:
 		return errors.CodeUnauthenticated
 	case 403:
@@ -737,10 +787,8 @@ func connectHTTPStatusToCode(status int) errors.Code {
 		return errors.CodeAborted
 	case 412:
 		return errors.CodeFailedPrecondition
-	case 429, 502, 503:
+	case 429, 502, 503, 504:
 		return errors.CodeUnavailable
-	case 504:
-		return errors.CodeDeadlineExceeded
 	default:
 		return errors.CodeUnknown
 	}

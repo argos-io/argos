@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -101,5 +102,41 @@ func TestMapperIsAsPassthroughFallbackAndFilter(t *testing.T) {
 	specs := m.Filters()
 	if len(specs) != 1 || specs[0].Name != "errmap" || specs[0].Plugin != "governance/errmap" {
 		t.Fatalf("unexpected FilterProvider specs: %+v", specs)
+	}
+}
+
+func TestMapperPreservesEOFAndContextErrorsUnlessExplicitlyMapped(t *testing.T) {
+	t.Parallel()
+
+	m := errmap.New(
+		errmap.Is(errOrderNotFound, argoserr.CodeNotFound),
+	).WithFallback(argoserr.CodeInternal, "internal service error")
+
+	// 1. Clean stream io.EOF is preserved untouched despite WithFallback.
+	if got := m.Map(io.EOF); got != io.EOF {
+		t.Fatalf("expected io.EOF preserved, got %v", got)
+	}
+	if sErr := m.Interceptor().WrapStream(func(context.Context, pipeline.Stream) error {
+		return io.EOF
+	})(t.Context(), nil); sErr != io.EOF {
+		t.Fatalf("expected stream io.EOF preserved, got %v", sErr)
+	}
+
+	// 2. Unmatched context.Canceled and context.DeadlineExceeded map via errors.From rather than CodeInternal fallback.
+	cErr := m.Map(fmt.Errorf("db query: %w", context.Canceled))
+	if argoserr.CodeOf(cErr) != argoserr.CodeCanceled {
+		t.Fatalf("expected CodeCanceled, got %v", cErr)
+	}
+	dErr := m.Map(fmt.Errorf("rpc wait: %w", context.DeadlineExceeded))
+	if argoserr.CodeOf(dErr) != argoserr.CodeDeadlineExceeded {
+		t.Fatalf("expected CodeDeadlineExceeded, got %v", dErr)
+	}
+
+	// 3. Explicit domain rules still take precedence when registered.
+	explicit := errmap.New(
+		errmap.Is(context.DeadlineExceeded, argoserr.CodeUnavailable, errmap.WithMessage("upstream timed out")),
+	).WithFallback(argoserr.CodeInternal, "internal")
+	if got := explicit.Map(context.DeadlineExceeded); argoserr.CodeOf(got) != argoserr.CodeUnavailable {
+		t.Fatalf("expected explicit rule to win over default context mapping, got %v", got)
 	}
 }

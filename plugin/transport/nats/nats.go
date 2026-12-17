@@ -44,6 +44,7 @@ type Options struct {
 	FilterSubject  string
 	DLQSubject     string
 	MaxRecvMsgSize int
+	MaxSendMsgSize int
 	AckWait        time.Duration
 	TLSConfig      *tls.Config
 	NATSOptions    []nats.Option
@@ -232,6 +233,11 @@ func WithMaxRecvMsgSize(n int) Option {
 	return func(o *Options) { o.MaxRecvMsgSize = n }
 }
 
+// WithMaxSendMsgSize bounds outbound NATS message payload bytes (defaults to transport.DefaultMaxSendMsgSize).
+func WithMaxSendMsgSize(n int) Option {
+	return func(o *Options) { o.MaxSendMsgSize = n }
+}
+
 // WithAckWait sets the JetStream consumer AckWait duration.
 func WithAckWait(d time.Duration) Option {
 	return func(o *Options) { o.AckWait = d }
@@ -250,6 +256,7 @@ func WithNATSOptions(opts ...nats.Option) Option {
 func defaultOptions(opts ...Option) Options {
 	o := Options{
 		MaxRecvMsgSize: transport.DefaultMaxRecvMsgSize,
+		MaxSendMsgSize: transport.DefaultMaxSendMsgSize,
 		AckWait:        30 * time.Second,
 	}
 	for _, opt := range opts {
@@ -259,6 +266,9 @@ func defaultOptions(opts ...Option) Options {
 	}
 	if o.MaxRecvMsgSize <= 0 {
 		o.MaxRecvMsgSize = transport.DefaultMaxRecvMsgSize
+	}
+	if o.MaxSendMsgSize <= 0 {
+		o.MaxSendMsgSize = transport.DefaultMaxSendMsgSize
 	}
 	if o.AckWait <= 0 {
 		o.AckWait = 30 * time.Second
@@ -289,6 +299,7 @@ type ServerTransport struct {
 	ownConn bool
 
 	acceptCancel context.CancelFunc
+	serving      bool
 	closed       bool
 	stopped      chan struct{}
 }
@@ -387,6 +398,7 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	}
 	acceptCtx, acceptCancel := context.WithCancel(ctx)
 	s.acceptCancel = acceptCancel
+	s.serving = true
 	s.mu.Unlock()
 
 	defer func() {
@@ -394,13 +406,22 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 		if nc != nil {
 			_ = nc.Flush()
 		}
+		var closeNC *nats.Conn
 		s.mu.Lock()
+		s.serving = false
+		if s.closed && s.ownConn && s.nc != nil {
+			closeNC = s.nc
+			s.nc = nil
+		}
 		select {
 		case <-s.stopped:
 		default:
 			close(s.stopped)
 		}
 		s.mu.Unlock()
+		if closeNC != nil {
+			closeNC.Close()
+		}
 	}()
 
 	subj := opts.Subject
@@ -492,6 +513,7 @@ func (s *ServerTransport) serveCore(
 		isServer:             true,
 		allowedReplyPrefixes: opts.effectiveReplyPrefixes(),
 		logger:               opts.logger(),
+		maxSend:              opts.MaxSendMsgSize,
 		head: transport.StreamHead{
 			Scheme: "nats",
 			Path:   subj,
@@ -598,6 +620,7 @@ func (s *ServerTransport) serveJetStream(
 		isServer:             true,
 		allowedReplyPrefixes: opts.effectiveReplyPrefixes(),
 		logger:               opts.logger(),
+		maxSend:              opts.MaxSendMsgSize,
 		head: transport.StreamHead{
 			Scheme: "nats",
 			Path:   subj,
@@ -646,14 +669,24 @@ func ensureJetStreamStream(ctx context.Context, js jetstream.JetStream, streamNa
 	return nil
 }
 
-// Close cancels acceptance of new messages without closing the underlying *nats.Conn.
+// Close cancels acceptance of new messages and closes an owned *nats.Conn once
+// ServePackets is not active (or immediately when used standalone).
 func (s *ServerTransport) Close(_ context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	cancel := s.acceptCancel
+	var closeNC *nats.Conn
+	if !s.serving && s.ownConn && s.nc != nil {
+		closeNC = s.nc
+		s.nc = nil
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if closeNC != nil {
+		_ = closeNC.Flush()
+		closeNC.Close()
 	}
 	return nil
 }
@@ -664,8 +697,6 @@ func (s *ServerTransport) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	acceptStarted := s.acceptCancel != nil
 	stopped := s.stopped
-	nc := s.nc
-	own := s.ownConn
 	s.mu.Unlock()
 
 	if acceptStarted {
@@ -674,12 +705,16 @@ func (s *ServerTransport) Stop(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
-	if nc != nil && own {
-		_ = nc.Flush()
-		nc.Close()
-		s.mu.Lock()
+	s.mu.Lock()
+	var closeNC *nats.Conn
+	if s.ownConn && s.nc != nil {
+		closeNC = s.nc
 		s.nc = nil
-		s.mu.Unlock()
+	}
+	s.mu.Unlock()
+	if closeNC != nil {
+		_ = closeNC.Flush()
+		closeNC.Close()
 	}
 	return nil
 }
@@ -806,6 +841,11 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 					if !ok {
 						return
 					}
+					if len(msg.Data) > opts.MaxRecvMsgSize {
+						opts.logger().Warn("argos/nats: dropping oversized reply message",
+							"code", errors.CodeResourceExhausted.String(), "subject", msg.Subject, "size", len(msg.Data), "limit", opts.MaxRecvMsgSize)
+						continue
+					}
 					pkt := packetFromNATSMsg(msg, replySubj, nil)
 					pkt.Delivery = &coreDelivery{nc: nc, dlqSubject: opts.DLQSubject, msg: msg, maxRedeliveries: opts.MaxRedeliveries}
 					select {
@@ -820,13 +860,20 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 		close(pktCh)
 	}
 
+	inHead := head.Clone()
+	if inHead.Scheme == "" {
+		inHead.Scheme = "nats"
+	}
+	if inHead.Path == "" {
+		inHead.Path = subj
+	}
 	return &natsPacketStream{
 		ctx:      ctx,
 		nc:       nc,
 		js:       js,
 		subject:  subj,
-		maxSend:  opts.MaxRecvMsgSize,
-		head:     head.Clone(),
+		maxSend:  opts.MaxSendMsgSize,
+		head:     inHead,
 		pktCh:    pktCh,
 		closeFun: unsub,
 	}, nil
@@ -891,7 +938,7 @@ func (c *ClientTransport) Subscribe(ctx context.Context, subject, queueGroup str
 		ctx:     ctx,
 		nc:      nc,
 		subject: subject,
-		maxSend: opts.MaxRecvMsgSize,
+		maxSend: opts.MaxSendMsgSize,
 		head: transport.StreamHead{
 			Scheme: "nats",
 			Path:   subject,
@@ -951,6 +998,9 @@ func Descriptor() *plugin.Descriptor {
 				if n := cfg.Int("max_recv_msg_size", 0); n > 0 {
 					opts = append(opts, WithMaxRecvMsgSize(n))
 				}
+				if n := cfg.Int("max_send_msg_size", 0); n > 0 {
+					opts = append(opts, WithMaxSendMsgSize(n))
+				}
 				if n := cfg.Int("max_redeliveries", 0); n > 0 {
 					opts = append(opts, WithMaxRedeliveries(n))
 				}
@@ -974,6 +1024,7 @@ type natsPacketStream struct {
 	logger               *slog.Logger
 	maxSend              int
 	head                 transport.StreamHead
+	respHead             transport.StreamHead
 	trailers             message.Metadata
 	pktCh                <-chan *transport.Packet
 	errCh                <-chan error
@@ -982,19 +1033,27 @@ type natsPacketStream struct {
 	closed               bool
 }
 
-func (s *natsPacketStream) Context() context.Context   { return s.ctx }
-func (s *natsPacketStream) Head() transport.StreamHead { return s.head.Clone() }
+func (s *natsPacketStream) Context() context.Context { return s.ctx }
+
+func (s *natsPacketStream) Head() transport.StreamHead {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.head.Clone()
+}
+
 func (s *natsPacketStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	s.mu.Lock()
-	s.head = head.Clone()
+	s.respHead = head.Clone()
 	s.mu.Unlock()
 	return nil
 }
+
 func (s *natsPacketStream) Trailers() message.Metadata {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.trailers.Clone()
 }
+
 func (s *natsPacketStream) WriteTrailers(trailers message.Metadata) error {
 	s.mu.Lock()
 	s.trailers = trailers.Clone()
@@ -1027,8 +1086,12 @@ func (s *natsPacketStream) ReadPacket(ctx context.Context) (*transport.Packet, e
 }
 
 func (s *natsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packet) error {
-	if s.maxSend > 0 && pkt != nil && len(pkt.Payload) > s.maxSend {
-		return errors.Newf(errors.CodeResourceExhausted, "NATS payload %d exceeds limit %d", len(pkt.Payload), s.maxSend).
+	maxSend := s.maxSend
+	if maxSend <= 0 {
+		maxSend = transport.DefaultMaxSendMsgSize
+	}
+	if pkt != nil && len(pkt.Payload) > maxSend {
+		return errors.Newf(errors.CodeResourceExhausted, "NATS payload %d exceeds limit %d", len(pkt.Payload), maxSend).
 			WithDomain(errors.DomainProtocol)
 	}
 	if err := ctx.Err(); err != nil {
@@ -1062,7 +1125,7 @@ func (s *natsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packe
 		subj = s.subject
 	}
 	if subj == "" {
-		subj = s.head.Path
+		subj = s.Head().Path
 	}
 	if subj == "" {
 		return errors.New(errors.CodeInvalidArgument, "missing NATS target subject")

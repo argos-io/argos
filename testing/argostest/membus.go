@@ -29,9 +29,13 @@ type MemBusBroker struct {
 	subNotify chan struct{}
 	subs      map[string][]*memBusSub
 	dlq       []DeadLetterRecord
-	acked     atomic.Int64
-	nacked    atomic.Int64
-	extends   atomic.Int64
+
+	rrMu    sync.Mutex
+	groupRR map[string]uint64
+
+	acked   atomic.Int64
+	nacked  atomic.Int64
+	extends atomic.Int64
 }
 
 type memBusSub struct {
@@ -46,6 +50,7 @@ func NewMemBusBroker() *MemBusBroker {
 		doneCh:    make(chan struct{}),
 		subNotify: make(chan struct{}),
 		subs:      make(map[string][]*memBusSub),
+		groupRR:   make(map[string]uint64),
 	}
 }
 
@@ -60,6 +65,7 @@ func (b *MemBusBroker) Serve(context.Context, func(context.Context, transport.By
 // Subscriptions are created via Subscribe or default topic "*" / ServePackets head path.
 func (b *MemBusBroker) ServePackets(ctx context.Context, onPacketStream func(context.Context, transport.PacketStream)) error {
 	ps := b.Subscribe(ctx, "*", "default")
+	defer ps.Close()
 	onPacketStream(ctx, ps)
 	<-ctx.Done()
 	return nil
@@ -115,31 +121,68 @@ func (b *MemBusBroker) Subscribe(ctx context.Context, topic, group string) trans
 	}
 }
 
+func (b *MemBusBroker) unsubscribe(sub *memBusSub) {
+	if sub == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	list := b.subs[sub.topic]
+	for i, candidate := range list {
+		if candidate == sub {
+			b.subs[sub.topic] = slices.Delete(list, i, i+1)
+			if len(b.subs[sub.topic]) == 0 {
+				delete(b.subs, sub.topic)
+			}
+			break
+		}
+	}
+}
+
+func (b *MemBusBroker) nextGroupIndex(groupKey string) uint64 {
+	b.rrMu.Lock()
+	idx := b.groupRR[groupKey]
+	b.groupRR[groupKey] = idx + 1
+	b.rrMu.Unlock()
+	return idx
+}
+
 // Publish publishes pkt onto topic and delivers a copy with an independent Delivery handle
-// to matching subscribers.
+// to matching subscribers, round-robining within each consumer group.
 func (b *MemBusBroker) Publish(ctx context.Context, topic string, pkt *transport.Packet) error {
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
 		return errors.New(errors.CodeUnavailable, "membus broker closed")
 	}
-	var targets []*memBusSub
-	targets = append(targets, b.subs[topic]...)
+	var snapshot []*memBusSub
+	snapshot = append(snapshot, b.subs[topic]...)
 	if topic != "*" {
-		targets = append(targets, b.subs["*"]...)
+		snapshot = append(snapshot, b.subs["*"]...)
 	}
 	b.mu.RUnlock()
 
-	// Deliver to one consumer per (topic, group).
-	seenGroups := make(map[string]struct{})
-	for _, sub := range targets {
-		groupKey := sub.topic + "|" + sub.group
-		if sub.group != "" {
-			if _, ok := seenGroups[groupKey]; ok {
-				continue
-			}
-			seenGroups[groupKey] = struct{}{}
+	var selected []*memBusSub
+	var groupOrder []string
+	groups := make(map[string][]*memBusSub)
+	for _, sub := range snapshot {
+		if sub.group == "" {
+			selected = append(selected, sub)
+			continue
 		}
+		groupKey := sub.topic + "|" + sub.group
+		if _, exists := groups[groupKey]; !exists {
+			groupOrder = append(groupOrder, groupKey)
+		}
+		groups[groupKey] = append(groups[groupKey], sub)
+	}
+	for _, groupKey := range groupOrder {
+		members := groups[groupKey]
+		idx := b.nextGroupIndex(groupKey) % uint64(len(members))
+		selected = append(selected, members[idx])
+	}
+
+	for _, sub := range selected {
 		cloned := clonePacket(pkt)
 		if cloned.Attrs == nil {
 			cloned.Attrs = make(map[string]string)
@@ -167,21 +210,35 @@ func (b *MemBusBroker) OpenByteStream(context.Context, transport.Target, transpo
 
 // OpenPacketStream opens a PacketStream publishing to target/head.Path (and optionally receiving replies).
 func (b *MemBusBroker) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.From(err)
+	}
 	topic := head.Path
 	if topic == "" {
 		topic = target.Address
 	}
+	replyTopic := topic + ".reply"
 	sub := &memBusSub{
-		topic: topic + ".reply",
+		topic: replyTopic,
 		group: "",
 		ch:    make(chan *transport.Packet, 16),
 	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, errors.New(errors.CodeUnavailable, "membus broker closed")
+	}
+	b.subs[replyTopic] = append(b.subs[replyTopic], sub)
+	close(b.subNotify)
+	b.subNotify = make(chan struct{})
+	b.mu.Unlock()
+
 	return &memBusStream{
 		ctx:    ctx,
 		broker: b,
 		topic:  topic,
 		sub:    sub,
-		head:   head,
+		head:   head.Clone(),
 	}, nil
 }
 
@@ -206,18 +263,36 @@ func (b *MemBusBroker) DeadLetters() []DeadLetterRecord {
 }
 
 type memBusStream struct {
-	ctx      context.Context
-	broker   *MemBusBroker
-	topic    string
-	sub      *memBusSub
+	ctx       context.Context
+	broker    *MemBusBroker
+	topic     string
+	sub       *memBusSub
+	closeOnce sync.Once
+
+	mu       sync.Mutex
 	head     transport.StreamHead
 	trailers message.Metadata
 }
 
-func (s *memBusStream) Context() context.Context   { return s.ctx }
-func (s *memBusStream) Head() transport.StreamHead { return s.head }
+func (s *memBusStream) Context() context.Context { return s.ctx }
+
+func (s *memBusStream) Head() transport.StreamHead {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.head.Clone()
+}
+
 func (s *memBusStream) WriteHead(_ context.Context, head transport.StreamHead) error {
-	s.head = head.Clone()
+	s.mu.Lock()
+	next := head.Clone()
+	if next.Scheme == "" {
+		next.Scheme = s.head.Scheme
+	}
+	if next.Path == "" {
+		next.Path = s.head.Path
+	}
+	s.head = next
+	s.mu.Unlock()
 	return nil
 }
 
@@ -241,18 +316,36 @@ func (s *memBusStream) WritePacket(ctx context.Context, pkt *transport.Packet) e
 		topic = pkt.Attrs["mq.topic"]
 	}
 	if topic == "" {
+		s.mu.Lock()
 		topic = s.head.Path
+		s.mu.Unlock()
 	}
 	return s.broker.Publish(ctx, topic, pkt)
 }
 
-func (s *memBusStream) Trailers() message.Metadata { return s.trailers.Clone() }
+func (s *memBusStream) Trailers() message.Metadata {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trailers.Clone()
+}
+
 func (s *memBusStream) WriteTrailers(trailers message.Metadata) error {
+	s.mu.Lock()
 	s.trailers = trailers.Clone()
+	s.mu.Unlock()
 	return nil
 }
+
 func (s *memBusStream) CloseWrite() error { return nil }
-func (s *memBusStream) Close() error      { return nil }
+
+func (s *memBusStream) Close() error {
+	s.closeOnce.Do(func() {
+		if s.broker != nil && s.sub != nil {
+			s.broker.unsubscribe(s.sub)
+		}
+	})
+	return nil
+}
 
 type memDelivery struct {
 	broker *MemBusBroker

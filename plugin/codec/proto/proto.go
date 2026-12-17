@@ -100,7 +100,7 @@ func (s JSONSerializer) Unmarshal(data []byte, v any) error {
 	}
 	if msg, ok := v.(proto.Message); ok {
 		opts := s.UnmarshalOptions
-		if !s.StrictUnknown && s.UnmarshalOptions == (protojson.UnmarshalOptions{}) {
+		if !s.StrictUnknown && !s.UnmarshalOptions.DiscardUnknown {
 			opts.DiscardUnknown = true
 		}
 		if err := opts.Unmarshal(data, msg); err != nil {
@@ -177,7 +177,7 @@ func DecodeDetailDebug(detail errors.Detail, resolver protoregistry.MessageTypeR
 	}
 	var out map[string]any
 	if err := json.Unmarshal(jBytes, &out); err != nil {
-		return nil, err
+		return nil, errors.Wrap(errors.CodeInvalidArgument, "failed to decode detail JSON", err)
 	}
 	return out, nil
 }

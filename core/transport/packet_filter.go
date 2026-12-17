@@ -95,6 +95,14 @@ func (m PacketMatcher) Matches(protocol string, dir PacketDirection) bool {
 	return true
 }
 
+// Clone returns a deep copy of m.
+func (m PacketMatcher) Clone() PacketMatcher {
+	return PacketMatcher{
+		Protocols:  slices.Clone(m.Protocols),
+		Directions: slices.Clone(m.Directions),
+	}
+}
+
 // PacketFilterSpec binds a named low-level PacketFilter with priority and protocol/direction matching.
 type PacketFilterSpec struct {
 	Name     string        `json:"name"`
@@ -103,6 +111,17 @@ type PacketFilterSpec struct {
 	Match    PacketMatcher `json:"match,omitempty"`
 	Enabled  *bool         `json:"enabled,omitempty"`
 	Filter   PacketFilter  `json:"-"`
+}
+
+// Clone returns a defensive copy of s.
+func (s PacketFilterSpec) Clone() PacketFilterSpec {
+	cp := s
+	cp.Match = s.Match.Clone()
+	if s.Enabled != nil {
+		b := *s.Enabled
+		cp.Enabled = &b
+	}
+	return cp
 }
 
 // IsEnabled reports whether spec is active (defaults to true when Enabled == nil).
@@ -141,7 +160,8 @@ func NewPacketFilterChain(specs ...PacketFilterSpec) *PacketFilterChain {
 	return c
 }
 
-// Replace atomically swaps the active PacketFilterSpec snapshot (preserving caller order).
+// Replace atomically swaps the active PacketFilterSpec snapshot, sorting stably by Priority
+// ascending while preserving registration order among equal priorities.
 func (c *PacketFilterChain) Replace(specs ...PacketFilterSpec) {
 	if c == nil {
 		return
@@ -151,13 +171,11 @@ func (c *PacketFilterChain) Replace(specs ...PacketFilterSpec) {
 		if !s.IsEnabled() || s.Filter == nil {
 			continue
 		}
-		cp := s
-		cp.Match = PacketMatcher{
-			Protocols:  slices.Clone(s.Match.Protocols),
-			Directions: slices.Clone(s.Match.Directions),
-		}
-		filtered = append(filtered, cp)
+		filtered = append(filtered, s.Clone())
 	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].Priority < filtered[j].Priority
+	})
 	c.snap.Store(&packetFilterSnapshot{specs: filtered})
 }
 
@@ -182,11 +200,7 @@ func (c *PacketFilterChain) Specs() []PacketFilterSpec {
 	}
 	out := make([]PacketFilterSpec, len(snap.specs))
 	for i, s := range snap.specs {
-		out[i] = s
-		out[i].Match = PacketMatcher{
-			Protocols:  slices.Clone(s.Match.Protocols),
-			Directions: slices.Clone(s.Match.Directions),
-		}
+		out[i] = s.Clone()
 	}
 	return out
 }

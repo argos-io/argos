@@ -3,10 +3,15 @@ package stdio_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/argos-io/argos/core/transport"
+	"github.com/argos-io/argos/plugin/framer/ndjson"
 	"github.com/argos-io/argos/plugin/transport/stdio"
 )
 
@@ -71,5 +76,98 @@ func TestStdioServeAfterCloseReturns(t *testing.T) {
 	}
 	if called {
 		t.Fatalf("handler invoked on closed transport")
+	}
+}
+
+type trackingCloser struct {
+	io.ReadWriter
+	closed atomic.Int32
+}
+
+func (c *trackingCloser) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func TestStdioClientConcurrentStreamSerializationAndClose(t *testing.T) {
+	t.Parallel()
+
+	const streams = 16
+	var inBuf bytes.Buffer
+	for i := range streams {
+		fmt.Fprintf(&inBuf, `{"seq":%d,"payload":"frame-input-%03d"}`+"\n", i, i)
+	}
+	inTrack := &trackingCloser{ReadWriter: &inBuf}
+	outTrack := &trackingCloser{ReadWriter: &bytes.Buffer{}}
+
+	cli := stdio.NewClient(inTrack, outTrack)
+	var (
+		wg       sync.WaitGroup
+		gotMu    sync.Mutex
+		gotReads = make(map[string]bool)
+	)
+	wg.Add(streams)
+	for i := range streams {
+		go func(idx int) {
+			defer wg.Done()
+			bs, err := cli.OpenByteStream(t.Context(), transport.Target{}, transport.StreamHead{})
+			if err != nil {
+				t.Errorf("OpenByteStream[%d]: %v", idx, err)
+				return
+			}
+			ps := transport.Frame(bs, ndjson.Framer{}, 4096, 4096)
+			defer ps.Close()
+
+			msg := fmt.Sprintf(`{"out":%d,"body":"concurrent-write-%03d"}`, idx, idx)
+			if err := ps.WritePacket(t.Context(), &transport.Packet{Payload: []byte(msg)}); err != nil {
+				t.Errorf("WritePacket[%d]: %v", idx, err)
+				return
+			}
+			pkt, err := ps.ReadPacket(t.Context())
+			if err != nil {
+				t.Errorf("ReadPacket[%d]: %v", idx, err)
+				return
+			}
+			gotMu.Lock()
+			gotReads[string(pkt.Payload)] = true
+			gotMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	if len(gotReads) != streams {
+		t.Fatalf("expected %d distinct un-interleaved input frames, got %d", streams, len(gotReads))
+	}
+
+	// Verify all written frames on outTrack decode cleanly without interleaving.
+	writtenCount := 0
+	for {
+		pkt, err := (ndjson.Framer{}).ReadPacket(outTrack, 4096)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("corrupted output frame at %d: %v", writtenCount, err)
+		}
+		if len(pkt.Payload) == 0 || pkt.Payload[0] != '{' || pkt.Payload[len(pkt.Payload)-1] != '}' {
+			t.Fatalf("interleaved output frame: %q", pkt.Payload)
+		}
+		writtenCount++
+	}
+	if writtenCount != streams {
+		t.Fatalf("expected %d output frames, got %d", streams, writtenCount)
+	}
+
+	if err := cli.Close(context.Background()); err != nil {
+		t.Fatalf("ClientTransport.Close: %v", err)
+	}
+	if inTrack.closed.Load() != 1 || outTrack.closed.Load() != 1 {
+		t.Fatalf("expected non-std in/out closers closed once, got in=%d out=%d", inTrack.closed.Load(), outTrack.closed.Load())
+	}
+
+	// Std streams (Stdin/Stdout/Stderr) must never be closed by ClientTransport.Close.
+	stdCli := stdio.NewClient(os.Stdin, os.Stderr)
+	if err := stdCli.Close(context.Background()); err != nil {
+		t.Fatalf("stdCli.Close: %v", err)
 	}
 }

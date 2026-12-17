@@ -23,6 +23,12 @@ type Pending[ID comparable] struct {
 // Wait blocks until the response arrives, ctx expires/cancels, or the correlator closes.
 // Canceling ctx removes the pending entry to prevent memory leaks.
 func (p *Pending[ID]) Wait(ctx context.Context) (*transport.Packet, error) {
+	if p == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "pending correlator handle is nil").WithDomain(errors.DomainProtocol)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case res := <-p.ch:
 		return res.pkt, res.err
@@ -155,19 +161,31 @@ func (c *Correlator[ID]) Len() int {
 
 // FIFOPending represents a single ordered waiter on a FIFOCorrelator.
 type FIFOPending struct {
-	ch     chan pendingResult
-	cancel func()
+	ch    chan pendingResult
+	abort func()
+}
+
+// Abort removes an unsent waiter slot from the FIFO queue when sending the
+// corresponding request failed before reaching the wire. Do NOT call Abort after
+// bytes have been written to the peer, because the peer will still emit an ordered reply.
+func (f *FIFOPending) Abort() {
+	if f != nil && f.abort != nil {
+		f.abort()
+	}
 }
 
 // Wait awaits the next ordered response or ctx cancellation.
 func (f *FIFOPending) Wait(ctx context.Context) (*transport.Packet, error) {
+	if f == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "fifo pending correlator handle is nil").WithDomain(errors.DomainProtocol)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case res := <-f.ch:
 		return res.pkt, res.err
 	case <-ctx.Done():
-		if f.cancel != nil {
-			f.cancel()
-		}
 		select {
 		case res := <-f.ch:
 			if res.err == nil && res.pkt != nil {
@@ -204,10 +222,25 @@ func (f *FIFOCorrelator) Enqueue() (*FIFOPending, error) {
 	}
 	ch := make(chan pendingResult, 1)
 	f.queue = append(f.queue, ch)
-	// A cancelled waiter deliberately keeps its queue slot: the peer still
-	// answers in order, and the buffered channel absorbs that reply so it is
-	// never misdelivered to the next waiter.
-	return &FIFOPending{ch: ch}, nil
+	// A cancelled post-send waiter deliberately keeps its queue slot: the peer
+	// still answers in order, and the buffered channel absorbs that reply so it
+	// is never misdelivered to the next waiter. Callers whose write fails before
+	// reaching the wire may call Abort() to discard the unsent slot.
+	return &FIFOPending{
+		ch: ch,
+		abort: func() {
+			f.mu.Lock()
+			for i, qch := range f.queue {
+				if qch == ch {
+					copy(f.queue[i:], f.queue[i+1:])
+					f.queue[len(f.queue)-1] = nil
+					f.queue = f.queue[:len(f.queue)-1]
+					break
+				}
+			}
+			f.mu.Unlock()
+		},
+	}, nil
 }
 
 // ResolveNext delivers pkt to the oldest queued waiter.

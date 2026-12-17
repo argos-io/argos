@@ -25,9 +25,9 @@
 
 1. **零运行时全局单例**：禁止声明全局 `defaultServer`、`defaultClient` 或可变包级连接池；包级只允许无状态 `Descriptor()` 工厂。
 2. **依赖边界门禁**：
-   - `core/`、`plugin/`（根 `plugin/go.mod`）、`testing/argostest/`、`schema/`、`cmd/argos/`、`plugin/naming/k8s/`、`plugin/naming/etcd/`：**0 第三方 require**；
+   - `core/`、`plugin/`（根 `plugin/go.mod`）、`testing/argostest/`、`schema/`、`plugin/naming/k8s/`、`plugin/naming/etcd/`：**0 第三方 require**；
    - `plugin/codec/proto/`：仅允许 `google.golang.org/protobuf`；
-   - `plugin/config/yaml/`：仅允许 `gopkg.in/yaml.v3`；
+   - `plugin/config/yaml/` 与 `cmd/argos/`：仅允许 `gopkg.in/yaml.v3`（供唯一 YAML 配置解析与 `argos config explain --config` 使用）；
    - `plugin/security/jwt/`：仅允许 `github.com/golang-jwt/jwt/v5`。
 3. **禁止引入第三方 RPC 框架**：除 `test/interop/` 外，任何 `.go` 与 `go.mod` 禁止出现 `google.golang.org/grpc` 或 `connectrpc.com/connect`。
 4. **`core/` 严格无环 DAG**：Level 0 → Level 5 只允许向下依赖（仅 `codec→transport`、`server→peer`、`app→plugin` 同层许可例外，详见 [architecture.md](architecture.md)）。
@@ -40,9 +40,9 @@
 ## 3. 标准操作 Playbooks
 
 ### Playbook A：新增业务接口与协议暴露
-1. 在 `.proto` 或 JSON Schema 定义 `Service` / `Operation`，标注 `side_effect`、`idempotent`、`sensitive` 与 HTTP/MQ 绑定（注：未填写 `side_effect` 且 `idempotent == false` 的操作对 Agent 保守视为潜在破坏性操作，自动标记 `destructiveHint: true` 并在 RBAC 走破坏性保护）。
-2. 执行 `go run ./cmd/argos validate --input <schema> --json` 确认无规则冲突。
-3. 执行 `go run ./cmd/argos gen --input <schema> --out <dir> --pkg <pkg> --json`（Protobuf 实体使用 `--external-types`）。
+1. 在 `.proto`（支持 `--import-path` 多文件导入与 `google.protobuf.*` 常用 WKT）或 JSON Schema 定义 `Service` / `Operation`，标注 `side_effect`、`idempotent`、`sensitive` 与 HTTP/MQ 绑定（注：未填写 `side_effect` 且 `idempotent == false` 的操作对 Agent 保守视为潜在破坏性操作，自动标记 `destructiveHint: true` 并在 RBAC 走破坏性保护）。
+2. 执行 `go run ./cmd/argos validate --input <schema> [--import-path <dir>] --json` 确认无规则冲突。
+3. 执行 `go run ./cmd/argos gen --input <schema> [--import-path <dir>] --out <dir> --pkg <pkg> --json`（Protobuf 实体使用 `--external-types`）。
 4. 注册业务实现时，如需单端口暴露多协议，将 `httpjson.NewProtocol()` 置于 `server.WithProtocols(...)` **末尾**，且在注册业务后调用 `mcpProto.BindServer(srv)`。
 
 ### Playbook B：新建 DDD 微服务并验证边界
@@ -53,13 +53,13 @@
 
 ### Playbook C：新增协议 / 传输插件并入库
 1. 决定是否需要独立嵌套 `go.mod`：零第三方依赖直接放入 `plugin/` 根模块对应域目录下；含外部库则在子目录建 `go.mod` 并加入 `go.work` 与 `.github/workflows/ci.yml`。
-2. 务必编写基于 `testing/argostest` 一致性套件（`VerifyByteTransport` / `VerifyPacketTransport` / `VerifyFramer` / `VerifyCodec`）与 `t.Parallel()` 的测试。
+2. 务必编写基于 `testing/argostest` 一致性套件（`VerifyByteTransport` / `VerifyPacketTransport` / `VerifyFramer` / `VerifyCodec` / `VerifySerializer` / `VerifyCompressor`）与 `t.Parallel()` 的测试。
 3. 若涉及嵌套子模块依赖新增，确保该模块 `go.mod` 与引用方都具备相对 `replace` 指向并能通过 `GOWORK=off go test -C <mod> -race -count=1 ./...`。
 
 ### Playbook D：运行时排障与配置溯源
 - 排查配置未生效：`go run ./cmd/argos config explain --config <optional.yaml> --set <k=v> --json` 或请求运行中 Admin `GET /introspect/config`（若 Admin 配置了 `Auth`，附带对应凭证头）。
-- 排查服务契约与 Tool Schema 投影：`GET /introspect/manifest` 或 `go run ./cmd/argos inspect --addr <admin_addr> --timeout 10s --json`（在线自省支持 `--timeout`，离线模式传 `--input <schema>`）。
-- 快速冒烟远端服务：`go run ./cmd/argos call --protocol httpjson|mcp-http|binary --addr <host:port> --service <svc> --method <meth> --data '<json>' --timeout 10s --json`。
+- 排查服务契约与 Tool Schema 投影：`GET /introspect/manifest` 或 `go run ./cmd/argos inspect --addr <admin_addr> [--header key:val] --timeout 10s --json`（在线自省支持 `--timeout` 与 `--header`，离线模式传 `--input <schema>`）。
+- 快速冒烟远端服务：`go run ./cmd/argos call --protocol grpc|grpc-web|connect|httpjson|mcp-http|binary --addr <host:port> [--header key:val] --service <svc> --method <meth> --data '<json>' --timeout 10s --json`。
 
 ---
 

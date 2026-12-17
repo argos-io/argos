@@ -4,11 +4,13 @@
 package cloudevents
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -41,6 +43,7 @@ type Event struct {
 	ReplyTo         string          `json:"replyto,omitempty"`
 	CorrelationID   string          `json:"correlationid,omitempty"`
 	Data            json.RawMessage `json:"data,omitempty"`
+	DataBase64      []byte          `json:"data_base64,omitempty"`
 }
 
 // Protocol implements protocol.Protocol for CloudEvents over PacketStream transports.
@@ -67,7 +70,8 @@ func (p *Protocol) Name() string { return "cloudevents" }
 
 func (p *Protocol) Match(head transport.StreamHead) bool {
 	return head.Scheme == "membus" || head.Scheme == "nats" || head.Scheme == "kafka" ||
-		strings.Contains(strings.ToLower(head.Headers.Get("content-type")), "cloudevents")
+		strings.Contains(strings.ToLower(head.Headers.Get("content-type")), "cloudevents") ||
+		head.Headers.Get(HeaderSpecVersion) != ""
 }
 
 func (p *Protocol) NewFramer() transport.Framer             { return nil } // Native PacketStream
@@ -106,29 +110,110 @@ func (c *ceCodec) source() string {
 	return c.proto.source
 }
 
-func (c *ceCodec) DecodeRequest(_ context.Context, _ transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+func normalizeMediaType(ct string) string {
+	base, _, _ := strings.Cut(ct, ";")
+	return strings.ToLower(strings.TrimSpace(base))
+}
+
+func isStructuredContentType(ct string) bool {
+	mt := normalizeMediaType(ct)
+	return mt == "application/cloudevents+json" || strings.HasPrefix(mt, "application/cloudevents+")
+}
+
+func isJSONMediaType(ct string) bool {
+	mt := normalizeMediaType(ct)
+	return mt == "" || mt == "application/json" || mt == "text/json" || strings.HasSuffix(mt, "+json")
+}
+
+func hasBinaryModeHeaders(hdrs message.Metadata) bool {
+	return hdrs.Get(HeaderSpecVersion) != "" ||
+		hdrs.Get(HeaderID) != "" ||
+		hdrs.Get(HeaderSource) != "" ||
+		hdrs.Get(HeaderType) != ""
+}
+
+func validateCloudEvent(ev Event) error {
+	if strings.TrimSpace(ev.SpecVersion) != "1.0" {
+		return errors.Newf(errors.CodeInvalidArgument, "invalid CloudEvents specversion %q (want \"1.0\")", ev.SpecVersion).
+			WithDomain(errors.DomainProtocol)
+	}
+	if strings.TrimSpace(ev.ID) == "" {
+		return errors.New(errors.CodeInvalidArgument, "missing required CloudEvents id").
+			WithDomain(errors.DomainProtocol)
+	}
+	if strings.TrimSpace(ev.Source) == "" {
+		return errors.New(errors.CodeInvalidArgument, "missing required CloudEvents source").
+			WithDomain(errors.DomainProtocol)
+	}
+	if strings.TrimSpace(ev.Type) == "" {
+		return errors.New(errors.CodeInvalidArgument, "missing required CloudEvents type").
+			WithDomain(errors.DomainProtocol)
+	}
+	return nil
+}
+
+func (c *ceCodec) DecodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
 	if pkt == nil {
 		return nil, nil, errors.New(errors.CodeInvalidArgument, "nil CloudEvent packet").WithDomain(errors.DomainProtocol)
 	}
 	reg = c.registry(reg)
-	var ev Event
-	if len(pkt.Payload) > 0 {
+
+	hdrs := message.EnsureMetadata(pkt.Headers.Clone())
+	if ps != nil {
+		for k, vals := range ps.Head().Headers {
+			if _, exists := hdrs[k]; !exists {
+				hdrs[k] = slices.Clone(vals)
+			}
+		}
+	}
+
+	ct := hdrs.Get("content-type")
+	var (
+		ev      Event
+		rawData []byte
+	)
+	if !isStructuredContentType(ct) && hasBinaryModeHeaders(hdrs) {
+		// CloudEvents v1.0 Binary Content Mode: attributes in ce-* headers,
+		// raw event data directly in pkt.Payload, media type in content-type.
+		ev = Event{
+			SpecVersion:     hdrs.Get(HeaderSpecVersion),
+			ID:              hdrs.Get(HeaderID),
+			Source:          hdrs.Get(HeaderSource),
+			Type:            hdrs.Get(HeaderType),
+			DataContentType: ct,
+			TraceParent:     hdrs.Get(message.MetaTraceParent),
+			ReplyTo:         hdrs.Get(HeaderReplyTo),
+			CorrelationID:   hdrs.Get(HeaderCorrelationID),
+		}
+		if ev.TraceParent == "" {
+			ev.TraceParent = hdrs.Get("ce-traceparent")
+		}
+		rawData = slices.Clone(pkt.Payload)
+	} else {
+		// CloudEvents v1.0 Structured Content Mode (application/cloudevents+json).
+		if len(pkt.Payload) == 0 {
+			return nil, nil, errors.New(errors.CodeInvalidArgument, "empty structured CloudEvent payload").
+				WithDomain(errors.DomainProtocol)
+		}
 		if err := json.Unmarshal(pkt.Payload, &ev); err != nil {
 			return nil, nil, errors.Wrap(errors.CodeInvalidArgument, "invalid CloudEvent JSON", err).
 				WithDomain(errors.DomainProtocol)
 		}
+		trimmedData := bytes.TrimSpace(ev.Data)
+		hasData := len(trimmedData) > 0 && string(trimmedData) != "null"
+		if hasData && len(ev.DataBase64) > 0 {
+			return nil, nil, errors.New(errors.CodeInvalidArgument, "CloudEvent cannot contain both data and data_base64").
+				WithDomain(errors.DomainProtocol)
+		}
+		if len(ev.DataBase64) > 0 {
+			rawData = slices.Clone(ev.DataBase64)
+		} else if hasData {
+			rawData = slices.Clone(trimmedData)
+		}
 	}
-	if ev.Type == "" {
-		ev.Type = pkt.Headers.Get(HeaderType)
-	}
-	if ev.ID == "" {
-		ev.ID = pkt.Headers.Get(HeaderID)
-	}
-	if ev.ReplyTo == "" {
-		ev.ReplyTo = pkt.Headers.Get(HeaderReplyTo)
-	}
-	if ev.CorrelationID == "" {
-		ev.CorrelationID = pkt.Headers.Get(HeaderCorrelationID)
+
+	if err := validateCloudEvent(ev); err != nil {
+		return nil, nil, err
 	}
 
 	svc, meth := splitEventType(ev.Type)
@@ -147,30 +232,34 @@ func (c *ceCodec) DecodeRequest(_ context.Context, _ transport.PacketStream, pkt
 	var body any
 	if spec != nil && spec.NewRequest != nil {
 		target := spec.NewRequest()
-		if len(ev.Data) > 0 {
-			if err := ser.Unmarshal(ev.Data, target); err != nil {
+		if len(rawData) > 0 {
+			if err := ser.Unmarshal(rawData, target); err != nil {
 				return nil, spec, err
 			}
 		}
 		body = target
-	} else if len(ev.Data) > 0 {
+	} else if len(rawData) > 0 {
 		var m map[string]any
-		if err := ser.Unmarshal(ev.Data, &m); err == nil {
+		if err := ser.Unmarshal(rawData, &m); err == nil {
 			body = m
 		} else {
-			body = ev.Data
+			body = rawData
 		}
 	}
 
-	meta := pkt.Headers.Clone()
+	meta := hdrs.Clone()
+	if meta == nil {
+		meta = make(message.Metadata)
+	}
 	if ev.TraceParent != "" {
 		meta.Set(message.MetaTraceParent, ev.TraceParent)
 	}
-	if ev.ID != "" {
-		meta.Set(HeaderID, ev.ID)
-	}
-	if ev.Type != "" {
-		meta.Set(HeaderType, ev.Type)
+	meta.Set(HeaderSpecVersion, ev.SpecVersion)
+	meta.Set(HeaderID, ev.ID)
+	meta.Set(HeaderSource, ev.Source)
+	meta.Set(HeaderType, ev.Type)
+	if ev.DataContentType != "" {
+		meta.Set("ce-datacontenttype", ev.DataContentType)
 	}
 	if ev.ReplyTo != "" {
 		meta.Set(HeaderReplyTo, ev.ReplyTo)
@@ -189,7 +278,7 @@ func (c *ceCodec) DecodeRequest(_ context.Context, _ transport.PacketStream, pkt
 		Pattern:  pat,
 		Meta:     meta,
 		Body:     body,
-		Raw:      ev.Data,
+		Raw:      rawData,
 		Delivery: pkt.Delivery,
 	}, spec, nil
 }
@@ -197,6 +286,10 @@ func (c *ceCodec) DecodeRequest(_ context.Context, _ transport.PacketStream, pkt
 func (c *ceCodec) EncodeResponse(ctx context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	if respErr != nil {
 		ae := errors.From(respErr)
+		errReg := codec.NewRegistry()
+		js := jsoncodec.Serializer{}
+		errReg.DefaultSerializer = js
+		errReg.RegisterSerializer(js)
 		env = &message.Envelope{
 			Service: "argos.error",
 			Method:  ae.Code.String(),
@@ -208,6 +301,7 @@ func (c *ceCodec) EncodeResponse(ctx context.Context, env *message.Envelope, res
 				"remediation": ae.Remediation,
 			},
 		}
+		return c.EncodeRequest(ctx, env, nil, errReg)
 	}
 	return c.EncodeRequest(ctx, env, spec, reg)
 }
@@ -217,20 +311,37 @@ func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *
 		env = &message.Envelope{}
 	}
 	ser := c.registry(reg).DefaultSerializer
-	var data json.RawMessage
-	if env != nil && env.Body != nil {
+	var (
+		data       json.RawMessage
+		dataBase64 []byte
+	)
+	if env.Body != nil {
 		b, err := ser.Marshal(env.Body)
 		if err != nil {
 			return nil, err
 		}
-		data = b
+		if isJSONMediaType(ser.ContentType()) && json.Valid(b) {
+			data = b
+		} else {
+			dataBase64 = b
+		}
+	} else if len(env.Raw) > 0 {
+		if isJSONMediaType(ser.ContentType()) && json.Valid(env.Raw) {
+			data = slices.Clone(env.Raw)
+		} else {
+			dataBase64 = slices.Clone(env.Raw)
+		}
 	}
 
 	evType := env.Service + "/" + env.Method
 	if evType == "/" && spec != nil && spec.Operation != nil {
 		evType = spec.Operation.FullMethod()
 	}
-	id := env.Meta.Get(HeaderID)
+	inMeta := envMetaOrEmpty(env)
+	if trimmedType := strings.TrimSpace(inMeta.Get(HeaderType)); evType == "/" && trimmedType != "" {
+		evType = trimmedType
+	}
+	id := strings.TrimSpace(inMeta.Get(HeaderID))
 	if id == "" {
 		// Unguessable, collision-resistant id (CloudEvents requires
 		// source+id to be unique; a per-process counter repeats across
@@ -240,28 +351,37 @@ func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *
 			return nil, err
 		}
 	}
+	source := strings.TrimSpace(inMeta.Get(HeaderSource))
+	if source == "" {
+		source = c.source()
+	}
 
 	ev := Event{
 		SpecVersion:     "1.0",
 		ID:              id,
-		Source:          c.source(),
+		Source:          source,
 		Type:            evType,
 		DataContentType: ser.ContentType(),
-		TraceParent:     envMetaOrEmpty(env).Get(message.MetaTraceParent),
-		ReplyTo:         envMetaOrEmpty(env).Get(HeaderReplyTo),
-		CorrelationID:   envMetaOrEmpty(env).Get(HeaderCorrelationID),
+		TraceParent:     inMeta.Get(message.MetaTraceParent),
+		ReplyTo:         inMeta.Get(HeaderReplyTo),
+		CorrelationID:   inMeta.Get(HeaderCorrelationID),
 		Data:            data,
+		DataBase64:      dataBase64,
+	}
+	if err := validateCloudEvent(ev); err != nil {
+		return nil, err
 	}
 	payload, err := json.Marshal(ev)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(errors.CodeInternal, "failed to marshal CloudEvent", err).WithDomain(errors.DomainProtocol)
 	}
 
-	headers := envMetaOrEmpty(env).Clone()
+	headers := inMeta.Clone()
 	headers.Set("content-type", "application/cloudevents+json")
-	headers.Set(HeaderID, ev.ID)
-	headers.Set(HeaderType, ev.Type)
 	headers.Set(HeaderSpecVersion, "1.0")
+	headers.Set(HeaderID, ev.ID)
+	headers.Set(HeaderSource, ev.Source)
+	headers.Set(HeaderType, ev.Type)
 	if ev.ReplyTo != "" {
 		headers.Set(HeaderReplyTo, ev.ReplyTo)
 	}
@@ -284,9 +404,9 @@ func (c *ceCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *
 	}, nil
 }
 
-func (c *ceCodec) DecodeResponse(_ context.Context, _ transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
+func (c *ceCodec) DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
 	reg = c.registry(reg)
-	env, _, err := c.DecodeRequest(context.Background(), nil, pkt, nil, reg)
+	env, _, err := c.DecodeRequest(ctx, ps, pkt, nil, reg)
 	if err != nil {
 		return nil, err
 	}
@@ -302,10 +422,18 @@ func (c *ceCodec) DecodeResponse(_ context.Context, _ transport.PacketStream, pk
 			return nil, errors.New(code, msg).WithRemediation(rem).WithRetryable(retryable)
 		}
 	}
-	if spec != nil && spec.NewResponse != nil && len(env.Raw) > 0 {
+	if spec != nil && spec.NewResponse != nil {
+		ser := reg.DefaultSerializer
+		if dct := env.Meta.Get("ce-datacontenttype"); dct != "" {
+			if s, ok := reg.ResolveSerializer(dct); ok {
+				ser = s
+			}
+		}
 		target := spec.NewResponse()
-		if err := reg.DefaultSerializer.Unmarshal(env.Raw, target); err != nil {
-			return nil, err
+		if len(env.Raw) > 0 {
+			if err := ser.Unmarshal(env.Raw, target); err != nil {
+				return nil, err
+			}
 		}
 		env.Body = target
 	}
@@ -360,9 +488,13 @@ func NewRequestReplyClient(ctx context.Context, proto *Protocol, pubStream, repl
 			if pkt == nil {
 				continue
 			}
-			var ev Event
-			_ = json.Unmarshal(pkt.Payload, &ev)
-			cid := ev.CorrelationID
+			var cid string
+			ct := pkt.Headers.Get("content-type")
+			if (isStructuredContentType(ct) || !hasBinaryModeHeaders(pkt.Headers)) && len(pkt.Payload) > 0 {
+				var ev Event
+				_ = json.Unmarshal(pkt.Payload, &ev)
+				cid = ev.CorrelationID
+			}
 			if cid == "" {
 				cid = pkt.Headers.Get(HeaderCorrelationID)
 			}
@@ -416,6 +548,9 @@ func (r *RequestReplyClient) Call(ctx context.Context, env *message.Envelope, sp
 	respPkt, err := pending.Wait(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if respPkt != nil && respPkt.Delivery != nil {
+		_ = respPkt.Delivery.Ack(ctx)
 	}
 	return r.proto.Codec().DecodeResponse(ctx, nil, respPkt, spec, r.proto.CodecRegistry())
 }

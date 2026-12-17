@@ -1,6 +1,7 @@
 package static
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -107,3 +108,76 @@ func TestP2CEWMAZeroValueUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestP2CEWMAIgnoresCanceledAnd4xxButPenalizes5xx(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := NewP2CEWMA()
+		ep := naming.Endpoint{ID: "ep-1", Address: "10.0.0.1:8080"}
+
+		// Caller cancellations must be completely ignored (not even creating stats).
+		p.Report(naming.Feedback{Endpoint: ep, Latency: 50 * time.Millisecond, Err: context.Canceled})
+		p.Report(naming.Feedback{Endpoint: ep, Latency: 50 * time.Millisecond, Err: errors.New(errors.CodeCanceled, "caller canceled")})
+		p.mu.Lock()
+		_, hasStats := p.stats["ep-1"]
+		p.mu.Unlock()
+		if hasStats {
+			t.Fatalf("expected caller cancellations to be ignored by P2CEWMA.Report")
+		}
+
+		// Client 4xx errors must record latency but NOT count toward errorRate.
+		for _, clientErr := range []error{
+			errors.New(errors.CodeInvalidArgument, "bad input"),
+			errors.New(errors.CodeNotFound, "missing"),
+			errors.New(errors.CodePermissionDenied, "denied"),
+			errors.New(errors.CodeUnauthenticated, "no token"),
+		} {
+			p.Report(naming.Feedback{Endpoint: ep, Latency: time.Millisecond, Err: clientErr})
+		}
+		p.mu.Lock()
+		errRateAfter4xx := p.stats["ep-1"].errorRate
+		p.mu.Unlock()
+		if errRateAfter4xx != 0 {
+			t.Fatalf("expected 0 errorRate for client 4xx errors, got %v", errRateAfter4xx)
+		}
+
+		// Server / transient / retryable errors must count toward errorRate.
+		p.Report(naming.Feedback{Endpoint: ep, Latency: time.Millisecond, Err: errors.New(errors.CodeInternal, "boom")})
+		p.mu.Lock()
+		errRateAfter5xx := p.stats["ep-1"].errorRate
+		p.mu.Unlock()
+		if errRateAfter5xx <= 0 {
+			t.Fatalf("expected positive errorRate after CodeInternal, got %v", errRateAfter5xx)
+		}
+	})
+}
+
+func TestStaticRegistryWatchNilAndAfterFuncCancel(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry(map[string][]naming.Endpoint{
+		"svc": {{ID: "1", Address: "127.0.0.1:8080"}},
+	})
+
+	// nil context must not panic and must deliver initial snapshot.
+	var nilCtx context.Context
+	chNil, err := reg.Watch(nilCtx, "svc")
+	if err != nil {
+		t.Fatalf("Watch(nil): %v", err)
+	}
+	ev := <-chNil
+	if len(ev.Endpoints) != 1 || ev.Endpoints[0].Address != "127.0.0.1:8080" {
+		t.Fatalf("unexpected Watch(nil) event: %+v", ev)
+	}
+
+	// Cancelable context closes channel promptly via context.AfterFunc.
+	ctx, cancel := context.WithCancel(t.Context())
+	ch, err := reg.Watch(ctx, "svc")
+	if err != nil {
+		t.Fatalf("Watch(ctx): %v", err)
+	}
+	<-ch
+	cancel()
+	for range ch {
+	}
+}
+

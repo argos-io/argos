@@ -9,14 +9,15 @@
 `testing/argostest` 与 `core/` 一样仅依赖 Go 标准库，使任何开发者与 Coding Agent 都能在无外部网络、无 Docker 的环境下快速、确定性地验证整套协议栈与治理逻辑：
 
 1. **全内存传输模拟（In-Memory Transports）**：
-   - `MemPipeTransport`（`ByteStream` 内存双向管道）：支持精确注入延迟、带宽上限、半关闭（`CloseWrite`）与随机断连；
-   - `MemBusBroker`（`PacketStream` 内存消息队列）：支持 Topic Pub/Sub、Consumer Group 竞争消费、模拟 `Ack`/`Nack(requeue)`/`Extend`/`DeadLetter` 与延迟投递，支持在 M2 阶段完整验证 MQ 语义。
+   - `MemPipeTransport`（`ByteStream` 内存双向管道）：支持精确注入延迟（`WithPipeLatency`）、半关闭（`CloseWrite`）与并发安全的 Header/Trailer 双向透传；
+   - `MemBusBroker`（`PacketStream` 内存消息队列）：支持 Topic Pub/Sub、Consumer Group 轮询竞争消费、模拟 `Ack`/`Nack(requeue)`/`Extend`/`DeadLetter` 与延迟投递，支持完整验证 MQ 语义。
 2. **协议插件一致性测试套件（Conformance Suite）**：
-   任何人类或 Agent 新增或修改传输、帧或编解码插件，必须通过对应测试套件的自动化验证：
-   - `argostest.VerifyByteTransport(t, factory)`：测试并发流创建、大数据流背压、半关闭 EOF 传递、Ctx 取消及时释放资源、无 goroutine 泄漏；
+   任何人类或 Agent 新增或修改传输、帧、协议编解码、序列化或压缩插件，必须通过对应测试套件的自动化验证：
+   - `argostest.VerifyByteTransport(t, factory)`：测试并发流创建、大数据流背压、半关闭 EOF 传递、Header/Trailer 透传与无 goroutine 泄漏；
    - `argostest.VerifyPacketTransport(t, factory)`：测试分片与整包完整性、`Delivery` 确认语义、并发安全；
    - `argostest.VerifyFramer(t, framer)`：测试粘包/半包拆包（每次仅 `Read` 1 字节的极端边界）、`MaxRecvMsgSize`/`MaxSendMsgSize` 越界拒绝返回 `CodeResourceExhausted`、往返零损坏；
-   - `argostest.VerifyCodec(t, stack)`：测试 Unary/Streaming、16 规范错误码往返、`-bin` 二进制头透传、`Deadline` 传播、大负载与并发安全。
+   - `argostest.VerifyCodec(t, stack, ...)`：测试请求/响应/规范错误码往返与 `-bin` 二进制头透传；
+   - `argostest.VerifySerializer(t, ser, ...)` 与 `argostest.VerifyCompressor(t, comp)`：测试序列化往返一致性与压缩解压炸弹上限（`MaxDecompressedSize` 返回 `CodeResourceExhausted`）。
 3. **Go 1.27 `testing/synctest` 确定性并发验证**：
    - 凡涉及时间推进（级联超时与服务端收窄、指数退避重试、Hedging 延迟触发、熔断器 `Open → Half-Open` 冷却窗、连接心跳超时、优雅停机 `PreDrainWait` 与 `DrainTimeout`），**统一使用 `synctest.Test` 在虚拟时钟内毫秒级执行**，彻底消除脆弱的 `time.Sleep` 竞态。
 4. **流量录制与回放（Record & Replay）**：

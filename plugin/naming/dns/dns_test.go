@@ -74,3 +74,53 @@ func TestDNSResolveAndWatchSynctest(t *testing.T) {
 		}
 	})
 }
+
+func TestDNSBracketedIPv6LiteralsAndDefaultPort(t *testing.T) {
+	t.Parallel()
+
+	regWithPort := dns.NewRegistry(
+		dns.WithDefaultPort("8080"),
+		dns.WithLookupFunc(func(_ context.Context, host string) ([]string, error) {
+			t.Fatalf("unexpected DNS lookup for IP literal %q", host)
+			return nil, nil
+		}),
+	)
+
+	// Bracketed IPv6 literal without port uses defaultPort.
+	eps, err := regWithPort.Resolve(t.Context(), "[::1]")
+	if err != nil || len(eps) != 1 || eps[0].Address != "[::1]:8080" {
+		t.Fatalf("Resolve([::1]) with defaultPort: eps=%+v err=%v", eps, err)
+	}
+
+	// Bracketed IPv6 literal with explicit port preserves explicit port.
+	eps, err = regWithPort.Resolve(t.Context(), "[::1]:9000")
+	if err != nil || len(eps) != 1 || eps[0].Address != "[::1]:9000" {
+		t.Fatalf("Resolve([::1]:9000): eps=%+v err=%v", eps, err)
+	}
+
+	// Unbracketed IPv6 literal without port also formats cleanly with defaultPort.
+	eps, err = regWithPort.Resolve(t.Context(), "2001:db8::1")
+	if err != nil || len(eps) != 1 || eps[0].Address != "[2001:db8::1]:8080" {
+		t.Fatalf("Resolve(2001:db8::1): eps=%+v err=%v", eps, err)
+	}
+
+	// Bracketed IPv6 literal without defaultPort strips brackets cleanly.
+	regNoPort := dns.NewRegistry(
+		dns.WithLookupFunc(func(_ context.Context, host string) ([]string, error) {
+			t.Fatalf("unexpected DNS lookup for IP literal %q", host)
+			return nil, nil
+		}),
+	)
+	eps, err = regNoPort.Resolve(nil, "[::1]")
+	if err != nil || len(eps) != 1 || eps[0].Address != "::1" {
+		t.Fatalf("Resolve([::1]) without defaultPort: eps=%+v err=%v", eps, err)
+	}
+
+	// Empty or malformed brackets return InvalidArgument.
+	for _, bad := range []string{"[]", "[::1", "::1]"} {
+		if _, err := regWithPort.Resolve(t.Context(), bad); err == nil {
+			t.Fatalf("expected error for malformed target %q", bad)
+		}
+	}
+}
+

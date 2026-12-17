@@ -4,6 +4,7 @@
 package httpjson
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
@@ -94,15 +96,36 @@ func (p *Protocol) CodecRegistry() *codec.Registry          { return p.reg }
 func (p *Protocol) Handshaker() protocol.Handshaker         { return nil }
 func (p *Protocol) ControlHandler() protocol.ControlHandler { return nil }
 
+var _ transport.ByteStreamFramer = (*httpStreamFramer)(nil)
+
 type httpStreamFramer struct {
 	wb        *wholebody.Framer
 	clientSSE bool
+	bsReader  io.Reader
 }
 
 func (f *httpStreamFramer) Name() string { return "httpjson-stream" }
 
 func (f *httpStreamFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	if f.clientSSE {
+		return sse.Framer{}.ReadPacket(r, maxBytes)
+	}
+	return f.wb.ReadPacket(r, maxBytes)
+}
+
+func (f *httpStreamFramer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	if f.bsReader == nil {
+		f.bsReader = bs.Reader()
+	}
+	r := f.bsReader
+	if !f.clientSSE {
+		return f.wb.ReadPacket(r, maxBytes)
+	}
+	head := bs.Head()
+	rawStatus := strings.TrimSpace(head.Attrs[attrHTTPStatus])
+	statusOK := rawStatus == "" || rawStatus == "200"
+	ct := strings.ToLower(strings.TrimSpace(head.Headers.Get("content-type")))
+	if statusOK && strings.HasPrefix(ct, "text/event-stream") {
 		return sse.Framer{}.ReadPacket(r, maxBytes)
 	}
 	return f.wb.ReadPacket(r, maxBytes)
@@ -127,7 +150,38 @@ type ErrorBody struct {
 // EnvelopeCodec translates between HTTP/SSE Packets and message.Envelopes.
 type EnvelopeCodec struct{}
 
+var (
+	_ codec.EnvelopeCodec   = EnvelopeCodec{}
+	_ codec.StreamFinalizer = EnvelopeCodec{}
+)
+
 func (EnvelopeCodec) Name() string { return "httpjson" }
+
+func defaultSerializer(reg *codec.Registry) codec.Serializer {
+	if reg != nil && reg.DefaultSerializer != nil {
+		return reg.DefaultSerializer
+	}
+	return jsoncodec.Serializer{}
+}
+
+func defaultCompressor(reg *codec.Registry) codec.Compressor {
+	if reg != nil {
+		return reg.DefaultCompressor
+	}
+	return nil
+}
+
+func resolveSerializer(ct string, reg *codec.Registry) (codec.Serializer, bool) {
+	if reg != nil {
+		return reg.ResolveSerializer(ct)
+	}
+	base, _, _ := strings.Cut(ct, ";")
+	mt := strings.ToLower(strings.TrimSpace(base))
+	if mt == "" || mt == "application/json" || strings.HasSuffix(mt, "+json") {
+		return jsoncodec.Serializer{}, true
+	}
+	return nil, false
+}
 
 func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
 	var head transport.StreamHead
@@ -167,7 +221,10 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 				WithDomain(errors.DomainProtocol)
 	}
 
-	payload := pkt.Payload
+	var payload []byte
+	if pkt != nil {
+		payload = pkt.Payload
+	}
 	if enc := head.Headers.Get("content-encoding"); enc != "" && len(payload) > 0 {
 		comp, ok := reg.ResolveCompressor(enc)
 		if !ok {
@@ -181,7 +238,7 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 		}
 	}
 
-	ser, ok := reg.ResolveSerializer(head.Headers.Get("content-type"))
+	ser, ok := resolveSerializer(head.Headers.Get("content-type"), reg)
 	if !ok {
 		return nil, spec, errors.Newf(errors.CodeInvalidArgument, "unsupported content-type %q", head.Headers.Get("content-type")).
 			WithDomain(errors.DomainProtocol)
@@ -235,10 +292,7 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 }
 
 func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, respErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
-	ser := reg.DefaultSerializer
-	if ser == nil {
-		ser = jsoncodec.Serializer{}
-	}
+	ser := defaultSerializer(reg)
 	headers := make(message.Metadata)
 	if env != nil {
 		var reqCookies []string
@@ -269,16 +323,9 @@ func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, 
 		ae := errors.From(respErr)
 		status := CodeToHTTPStatus(ae.Code)
 		headers.Set("content-type", "application/json")
-		bodyBytes, err := json.Marshal(ErrorBody{
-			Code:        ae.Code.String(),
-			Message:     ae.Message,
-			Retryable:   ae.Retryable,
-			Remediation: ae.Remediation,
-			Details:     ae.Details,
-		})
+		bodyBytes, err := marshalErrorBody(ae)
 		if err != nil {
-			return nil, errors.Wrap(errors.CodeInternal, "failed to marshal HTTP error body", err).
-				WithDomain(errors.DomainProtocol)
+			return nil, err
 		}
 		return &transport.Packet{
 			Headers: headers,
@@ -321,7 +368,7 @@ func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, 
 	headers.Set("content-type", ser.ContentType())
 	// Only compress when the client advertised support for the encoding via
 	// the request Accept-Encoding header (RFC 9110 §12.5.3).
-	if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 && clientAcceptsEncoding(ctx, comp.Name()) {
+	if comp := defaultCompressor(reg); comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 && clientAcceptsEncoding(ctx, comp.Name()) {
 		compressed, err := comp.Compress(payload)
 		if err != nil {
 			return nil, err
@@ -336,6 +383,44 @@ func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, 
 		Attrs:   attrs,
 		Payload: payload,
 	}, nil
+}
+
+// EncodeStreamEnd emits a terminal SSE "event: error" frame when a ServerStream
+// fails after response headers have already been committed, or a standard HTTP
+// error response when headers have not been written yet.
+func (c EnvelopeCodec) EncodeStreamEnd(ctx context.Context, _ transport.PacketStream, headWritten bool, streamErr error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	if streamErr == nil {
+		return nil, nil
+	}
+	if !headWritten {
+		return c.EncodeResponse(ctx, nil, streamErr, spec, reg)
+	}
+	bodyBytes, err := marshalErrorBody(errors.From(streamErr))
+	if err != nil {
+		return nil, err
+	}
+	return &transport.Packet{
+		Attrs: map[string]string{
+			attrFraming: framingSSE,
+			"sse.event": "error",
+		},
+		Payload: bodyBytes,
+	}, nil
+}
+
+func marshalErrorBody(ae *errors.Error) ([]byte, error) {
+	bodyBytes, err := json.Marshal(ErrorBody{
+		Code:        ae.Code.String(),
+		Message:     ae.Message,
+		Retryable:   ae.Retryable,
+		Remediation: ae.Remediation,
+		Details:     ae.Details,
+	})
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeInternal, "failed to marshal HTTP error body", err).
+			WithDomain(errors.DomainProtocol)
+	}
+	return bodyBytes, nil
 }
 
 // clientAcceptsEncoding reports whether the inbound request (from the
@@ -418,13 +503,11 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 	if env == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "httpjson: nil request envelope").WithDomain(errors.DomainProtocol)
 	}
-	ser := reg.DefaultSerializer
-	if ser == nil {
-		ser = jsoncodec.Serializer{}
-	}
+	ser := defaultSerializer(reg)
 
 	method := http.MethodPost
 	path := env.FullMethod()
+	var declaredParams []contract.ParamBinding
 	if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
 		if spec.Operation.HTTP.Method != "" {
 			method = strings.ToUpper(spec.Operation.HTTP.Method)
@@ -432,6 +515,7 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 		if spec.Operation.HTTP.Path != "" {
 			path = spec.Operation.HTTP.Path
 		}
+		declaredParams = spec.Operation.HTTP.Params
 	}
 
 	var query url.Values
@@ -451,42 +535,109 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 		attrHTTPPath:   path,
 	}
 
+	isBodylessMethod := method == http.MethodGet || method == http.MethodHead || method == http.MethodDelete
 	if env.Body != nil {
-		needsFieldExtraction := strings.Contains(path, "{") || method == http.MethodGet || method == http.MethodHead || method == http.MethodDelete
+		needsFieldExtraction := len(declaredParams) > 0 || strings.Contains(path, "{") || isBodylessMethod
+		raw, err := ser.Marshal(env.Body)
+		if err != nil {
+			return nil, err
+		}
 		if needsFieldExtraction {
-			raw, err := json.Marshal(env.Body)
-			if err != nil {
-				return nil, err
-			}
 			var fields map[string]any
-			if err := json.Unmarshal(raw, &fields); err == nil {
-				var usedPathKeys []string
-				path, usedPathKeys = expandPathTemplate(path, fields)
-				attrs[attrHTTPPath] = path
-				for _, k := range usedPathKeys {
-					delete(fields, k)
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if decErr := dec.Decode(&fields); decErr == nil && fields != nil {
+				query = make(url.Values)
+				stripped := false
+				var outCookies []*http.Cookie
+
+				for _, pb := range declaredParams {
+					if pb.Source == contract.ParamBody {
+						continue
+					}
+					fkey, val, ok := lookupParamField(fields, pb)
+					if !ok {
+						continue
+					}
+					delete(fields, fkey)
+					stripped = true
+					if val == nil {
+						continue
+					}
+					if str, isStr := val.(string); isStr && str == "" && !pb.Required {
+						continue
+					}
+					switch pb.Source {
+					case contract.ParamPath:
+						path = replacePathParam(path, pb.Name, stringifyParam(val))
+						attrs[attrHTTPPath] = path
+					case contract.ParamQuery:
+						for _, sv := range stringifyParamValues(val) {
+							query.Add(pb.Name, sv)
+						}
+					case contract.ParamHeader:
+						if !isHopByHopOrFramingHeader(pb.Name) && len(headers.Values(pb.Name)) == 0 {
+							headers.Set(pb.Name, stringifyParamValues(val)...)
+						}
+					case contract.ParamCookie:
+						for _, sv := range stringifyParamValues(val) {
+							outCookies = append(outCookies, &http.Cookie{Name: pb.Name, Value: sv})
+						}
+					}
 				}
-				if method == http.MethodGet || method == http.MethodHead || method == http.MethodDelete {
-					query = make(url.Values)
-					for k, v := range fields {
-						if v != nil {
-							query.Add(k, stringifyParam(v))
+
+				if len(outCookies) > 0 {
+					req := http.Request{Header: make(http.Header, 1)}
+					for _, existing := range headers.Values("cookie") {
+						if existing != "" {
+							req.Header.Add("Cookie", existing)
+						}
+					}
+					for _, c := range outCookies {
+						req.AddCookie(c)
+					}
+					if joined := req.Header.Values("Cookie"); len(joined) > 0 {
+						headers.Set("cookie", strings.Join(joined, "; "))
+					}
+				}
+
+				if strings.Contains(path, "{") {
+					var usedPathKeys []string
+					path, usedPathKeys = expandPathTemplate(path, fields)
+					attrs[attrHTTPPath] = path
+					for _, k := range usedPathKeys {
+						delete(fields, k)
+						stripped = true
+					}
+				}
+
+				if isBodylessMethod {
+					if len(declaredParams) == 0 {
+						for k, v := range fields {
+							if v != nil {
+								for _, sv := range stringifyParamValues(v) {
+									query.Add(k, sv)
+								}
+							}
 						}
 					}
 					attrs[attrHTTPNoBody] = "true"
-				} else {
-					payload, err = ser.Marshal(env.Body)
+				} else if stripped {
+					payload, err = json.Marshal(fields)
 					if err != nil {
-						return nil, err
+						return nil, errors.Wrap(errors.CodeInvalidArgument, "failed to marshal HTTP request body", err).
+							WithDomain(errors.DomainProtocol)
 					}
+				} else {
+					payload = raw
 				}
+			} else if !isBodylessMethod {
+				payload = raw
+			} else {
+				attrs[attrHTTPNoBody] = "true"
 			}
 		} else {
-			var err error
-			payload, err = ser.Marshal(env.Body)
-			if err != nil {
-				return nil, err
-			}
+			payload = raw
 		}
 	} else if method == http.MethodGet || method == http.MethodHead {
 		attrs[attrHTTPNoBody] = "true"
@@ -501,14 +652,14 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 	// identity), overriding any stale value carried in metadata (e.g. a
 	// forwarded inbound request) that this registry could not decode.
 	acceptEnc := "identity"
-	if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" {
+	if comp := defaultCompressor(reg); comp != nil && comp.Name() != "" && comp.Name() != "identity" {
 		acceptEnc = comp.Name()
 	}
 	headers.Set("accept-encoding", acceptEnc)
 
 	if attrs[attrHTTPNoBody] != "true" {
 		headers.Set("content-type", ser.ContentType())
-		if comp := reg.DefaultCompressor; comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 {
+		if comp := defaultCompressor(reg); comp != nil && comp.Name() != "" && comp.Name() != "identity" && len(payload) > 0 {
 			compressed, err := comp.Compress(payload)
 			if err != nil {
 				return nil, err
@@ -547,7 +698,10 @@ func (EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStream
 		}
 	}
 
-	payload := pkt.Payload
+	var payload []byte
+	if pkt != nil {
+		payload = pkt.Payload
+	}
 	if enc := head.Headers.Get("content-encoding"); enc != "" && len(payload) > 0 {
 		comp, ok := reg.ResolveCompressor(enc)
 		if !ok {
@@ -561,10 +715,33 @@ func (EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStream
 		}
 	}
 
+	if pkt != nil && pkt.Attrs["sse.event"] == "error" {
+		var eb ErrorBody
+		if len(payload) > 0 && json.Unmarshal(payload, &eb) == nil && (eb.Code != "" || eb.Message != "") {
+			code, ok := errors.ParseCode(eb.Code)
+			if !ok || code == errors.CodeOK {
+				code = errors.CodeInternal
+			}
+			return nil, errors.New(code, eb.Message).
+				WithDomain(errors.DomainBusiness).
+				WithRetryable(eb.Retryable).
+				WithRemediation(eb.Remediation).
+				WithDetails(eb.Details...)
+		}
+		msg := strings.TrimSpace(string(payload))
+		if msg == "" {
+			msg = "SSE stream error"
+		}
+		return nil, errors.New(errors.CodeInternal, msg).WithDomain(errors.DomainProtocol)
+	}
+
 	if status >= 400 {
 		var eb ErrorBody
-		if len(payload) > 0 && json.Unmarshal(payload, &eb) == nil && eb.Code != "" {
-			code, _ := errors.ParseCode(eb.Code)
+		if len(payload) > 0 && json.Unmarshal(payload, &eb) == nil && (eb.Code != "" || eb.Message != "") {
+			code, ok := errors.ParseCode(eb.Code)
+			if !ok || code == errors.CodeOK {
+				code = HTTPStatusToCode(status)
+			}
 			return nil, errors.New(code, eb.Message).
 				WithDomain(errors.DomainBusiness).
 				WithRetryable(eb.Retryable).
@@ -583,9 +760,9 @@ func (EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStream
 	if strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
 		ct = "application/json"
 	}
-	ser, ok := reg.ResolveSerializer(ct)
-	if !ok {
-		ser = reg.DefaultSerializer
+	ser, ok := resolveSerializer(ct, reg)
+	if !ok || ser == nil {
+		ser = defaultSerializer(reg)
 	}
 
 	var body any
@@ -607,6 +784,9 @@ func (EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStream
 	}
 
 	meta := head.Headers.Clone()
+	if meta == nil {
+		meta = make(message.Metadata)
+	}
 	if pkt != nil && len(pkt.Attrs) > 0 {
 		if ev := pkt.Attrs["sse.event"]; ev != "" {
 			meta.Set("sse.event", ev)
@@ -812,6 +992,62 @@ func cookieValues(cookieHeaders []string, name string) []string {
 	return out
 }
 
+func lookupParamField(fields map[string]any, pb contract.ParamBinding) (string, any, bool) {
+	if pb.Name != "" {
+		if v, ok := fields[pb.Name]; ok {
+			return pb.Name, v, true
+		}
+	}
+	if pb.Field != "" {
+		if v, ok := fields[pb.Field]; ok {
+			return pb.Field, v, true
+		}
+		snake := toSnakeCase(pb.Field)
+		if v, ok := fields[snake]; ok {
+			return snake, v, true
+		}
+		normField := strings.ReplaceAll(pb.Field, "_", "")
+		for k, v := range fields {
+			if strings.EqualFold(strings.ReplaceAll(k, "_", ""), normField) {
+				return k, v, true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+func toSnakeCase(s string) string {
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i, r := range runes {
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				prev := runes[i-1]
+				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func replacePathParam(tmpl, name, val string) string {
+	placeholder := "{" + name + "}"
+	segs := strings.Split(tmpl, "/")
+	for i, seg := range segs {
+		if seg == placeholder {
+			segs[i] = url.PathEscape(val)
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
 func expandPathTemplate(tmpl string, fields map[string]any) (string, []string) {
 	var used []string
 	segs := strings.Split(tmpl, "/")
@@ -827,10 +1063,29 @@ func expandPathTemplate(tmpl string, fields map[string]any) (string, []string) {
 	return strings.Join(segs, "/"), used
 }
 
+func stringifyParamValues(v any) []string {
+	switch s := v.(type) {
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, elem := range s {
+			if elem != nil {
+				out = append(out, stringifyParam(elem))
+			}
+		}
+		return out
+	case []string:
+		return slices.Clone(s)
+	default:
+		return []string{stringifyParam(v)}
+	}
+}
+
 func stringifyParam(v any) string {
 	switch val := v.(type) {
 	case string:
 		return val
+	case json.Number:
+		return val.String()
 	case float64:
 		return strconv.FormatFloat(val, 'f', -1, 64)
 	case bool:

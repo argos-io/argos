@@ -27,6 +27,14 @@ import (
 	"github.com/argos-io/argos/core/plugin"
 )
 
+const (
+	defaultResponseHeaderTimeout = 10 * time.Second
+	defaultRequestTimeout        = 10 * time.Second
+	defaultWatchIdleTimeout      = 11 * time.Minute
+	maxResponseBytes             = 16 << 20 // 16 MiB
+	maxErrorSnippetBytes         = 4 << 10  // 4 KiB
+)
+
 // Options configures an etcd v3 HTTP/JSON Registry and Registrar.
 type Options struct {
 	Endpoints         []string
@@ -39,6 +47,8 @@ type Options struct {
 	KeepAliveInterval time.Duration
 	MinBackoff        time.Duration
 	MaxBackoff        time.Duration
+	RequestTimeout    time.Duration
+	WatchIdleTimeout  time.Duration
 }
 
 // Option customizes etcd Registry configuration.
@@ -101,6 +111,24 @@ func WithLeaseTTL(seconds int64, keepAliveInterval time.Duration) Option {
 	}
 }
 
+// WithRequestTimeout configures the per-request timeout applied to unary HTTP calls (default 10s).
+func WithRequestTimeout(d time.Duration) Option {
+	return func(o *Options) {
+		if d > 0 {
+			o.RequestTimeout = d
+		}
+	}
+}
+
+// WithWatchIdleTimeout configures the client-side stalled-stream watchdog timeout for watch streams (default 11m).
+func WithWatchIdleTimeout(d time.Duration) Option {
+	return func(o *Options) {
+		if d > 0 {
+			o.WatchIdleTimeout = d
+		}
+	}
+}
+
 // Registry speaks the native etcd v3 HTTP/JSON API (/v3/*) without gRPC dependencies.
 type Registry struct {
 	opts   Options
@@ -127,6 +155,8 @@ func New(opts ...Option) (*Registry, error) {
 		KeepAliveInterval: 5 * time.Second,
 		MinBackoff:        100 * time.Millisecond,
 		MaxBackoff:        5 * time.Second,
+		RequestTimeout:    defaultRequestTimeout,
+		WatchIdleTimeout:  defaultWatchIdleTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -136,11 +166,18 @@ func New(opts ...Option) (*Registry, error) {
 	if len(o.Endpoints) == 0 {
 		return nil, errors.New(errors.CodeInvalidArgument, "etcd registry requires at least one endpoint URL")
 	}
+	if o.RequestTimeout <= 0 {
+		o.RequestTimeout = defaultRequestTimeout
+	}
+	if o.WatchIdleTimeout <= 0 {
+		o.WatchIdleTimeout = defaultWatchIdleTimeout
+	}
 
 	hc := o.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = o.Proxy
+		tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
@@ -180,6 +217,9 @@ func (r *Registry) Stop(ctx context.Context) error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if r.client != nil {
+		r.client.CloseIdleConnections()
 	}
 	return nil
 }
@@ -224,6 +264,9 @@ func (r *Registry) resolveWithRevision(ctx context.Context, target string) ([]na
 
 // Watch performs initial Resolve then opens streaming POST /v3/watch tracking PUT and DELETE transitions.
 func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Event, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	svcPrefix := r.servicePrefix(target)
 	if svcPrefix == "" {
 		return nil, errors.New(errors.CodeInvalidArgument, "etcd target service cannot be empty")
@@ -373,9 +416,10 @@ func (r *Registry) streamWatch(
 	res.nextRev = startRev
 	reqPayload, err := json.Marshal(map[string]any{
 		"create_request": map[string]any{
-			"key":            base64.StdEncoding.EncodeToString([]byte(svcPrefix)),
-			"range_end":      base64.StdEncoding.EncodeToString(prefixRangeEnd([]byte(svcPrefix))),
-			"start_revision": strconv.FormatInt(startRev, 10),
+			"key":             base64.StdEncoding.EncodeToString([]byte(svcPrefix)),
+			"range_end":       base64.StdEncoding.EncodeToString(prefixRangeEnd([]byte(svcPrefix))),
+			"start_revision":  strconv.FormatInt(startRev, 10),
+			"progress_notify": true,
 		},
 	})
 	if err != nil {
@@ -383,10 +427,19 @@ func (r *Registry) streamWatch(
 		return res
 	}
 
+	wdCtx, wdCancel := context.WithCancel(ctx)
+	defer wdCancel()
+	idle := r.opts.WatchIdleTimeout
+	if idle <= 0 {
+		idle = defaultWatchIdleTimeout
+	}
+	watchdog := time.AfterFunc(idle, wdCancel)
+	defer watchdog.Stop()
+
 	var resp *http.Response
 	var lastErr error
 	for _, epURL := range r.orderedEndpoints() {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, epURL+"/v3/watch", bytes.NewReader(reqPayload))
+		req, rErr := http.NewRequestWithContext(wdCtx, http.MethodPost, epURL+"/v3/watch", bytes.NewReader(reqPayload))
 		if rErr != nil {
 			lastErr = rErr
 			continue
@@ -400,8 +453,9 @@ func (r *Registry) streamWatch(
 			if resp.StatusCode == http.StatusOK {
 				break
 			}
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorSnippetBytes+1))
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("etcd watch HTTP %d", resp.StatusCode)
+			lastErr = fmt.Errorf("etcd watch HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw))
 			resp = nil
 		}
 	}
@@ -410,11 +464,13 @@ func (r *Registry) streamWatch(
 		return res
 	}
 	defer resp.Body.Close()
+	watchdog.Reset(idle)
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
+		watchdog.Reset(idle)
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
@@ -514,6 +570,9 @@ type LeaseHandle struct {
 func (h *LeaseHandle) Deregister(ctx context.Context) error {
 	var outErr error
 	h.once.Do(func() {
+		if h.reg != nil {
+			h.reg.removeHandle(h)
+		}
 		if h.cancel != nil {
 			h.cancel()
 		}
@@ -531,6 +590,22 @@ func (h *LeaseHandle) Deregister(ctx context.Context) error {
 		}
 	})
 	return outErr
+}
+
+func (r *Registry) removeHandle(target *LeaseHandle) {
+	if r == nil || target == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, h := range r.handles {
+		if h == target {
+			copy(r.handles[i:], r.handles[i+1:])
+			r.handles[len(r.handles)-1] = nil
+			r.handles = r.handles[:len(r.handles)-1]
+			break
+		}
+	}
 }
 
 // Register creates an etcd lease, writes ep under <Prefix><service>/<id>, and starts background KeepAlive.
@@ -674,7 +749,29 @@ func (r *Registry) keepAliveLoop(ctx context.Context, h *LeaseHandle, val []byte
 	}
 }
 
+func (r *Registry) unaryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := r.opts.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func truncateErrorSnippet(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > maxErrorSnippetBytes {
+		trimmed = trimmed[:maxErrorSnippetBytes]
+	}
+	return string(trimmed)
+}
+
 func (r *Registry) postJSON(ctx context.Context, path string, reqObj, respObj any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	body, err := json.Marshal(reqObj)
 	if err != nil {
 		return err
@@ -682,8 +779,10 @@ func (r *Registry) postJSON(ctx context.Context, path string, reqObj, respObj an
 
 	var lastErr error
 	for _, epURL := range r.orderedEndpoints() {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, epURL+path, bytes.NewReader(body))
+		reqCtx, cancelReq := r.unaryContext(ctx)
+		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, epURL+path, bytes.NewReader(body))
 		if rErr != nil {
+			cancelReq()
 			lastErr = rErr
 			continue
 		}
@@ -693,14 +792,19 @@ func (r *Registry) postJSON(ctx context.Context, path string, reqObj, respObj an
 		}
 		resp, doErr := r.client.Do(req)
 		if doErr != nil {
+			cancelReq()
 			lastErr = doErr
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		_ = resp.Body.Close()
+		cancelReq()
 		if readErr != nil {
 			lastErr = readErr
 			continue
+		}
+		if len(raw) > maxResponseBytes {
+			return errors.Newf(errors.CodeResourceExhausted, "etcd %s response exceeded %d bytes", path, maxResponseBytes)
 		}
 		if resp.StatusCode != http.StatusOK {
 			code := errors.CodeUnavailable
@@ -711,7 +815,7 @@ func (r *Registry) postJSON(ctx context.Context, path string, reqObj, respObj an
 			} else if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 				code = errors.CodeInvalidArgument
 			}
-			lastErr = errors.Newf(code, "etcd %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(raw))).
+			lastErr = errors.Newf(code, "etcd %s HTTP %d: %s", path, resp.StatusCode, truncateErrorSnippet(raw)).
 				WithRetryable(code == errors.CodeUnavailable)
 			if code != errors.CodeUnavailable {
 				return lastErr

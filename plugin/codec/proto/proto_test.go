@@ -11,12 +11,103 @@ import (
 	grpccodec "github.com/argos-io/argos/plugin/codec/grpc"
 	protocodec "github.com/argos-io/argos/plugin/codec/proto"
 	"github.com/argos-io/argos/testing/argostest"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+type uncomparableResolver struct {
+	extra map[string]string
+}
+
+func (u uncomparableResolver) FindMessageByName(name protoreflect.FullName) (protoreflect.MessageType, error) {
+	return protoregistry.GlobalTypes.FindMessageByName(name)
+}
+
+func (u uncomparableResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	return protoregistry.GlobalTypes.FindMessageByURL(url)
+}
+
+func (u uncomparableResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	return protoregistry.GlobalTypes.FindExtensionByName(field)
+}
+
+func (u uncomparableResolver) FindExtensionByNumber(message protoreflect.FullName, field protoreflect.FieldNumber) (protoreflect.ExtensionType, error) {
+	return protoregistry.GlobalTypes.FindExtensionByNumber(message, field)
+}
+
+func TestSerializerConformanceAndUncomparableResolver(t *testing.T) {
+	t.Parallel()
+
+	sample, err := structpb.NewStruct(map[string]any{"hello": "argos", "n": float64(42)})
+	if err != nil {
+		t.Fatalf("NewStruct failed: %v", err)
+	}
+
+	t.Run("ProtoBinary", func(t *testing.T) {
+		t.Parallel()
+		argostest.VerifySerializer(
+			t,
+			protocodec.Serializer{},
+			sample,
+			func() any { return &structpb.Struct{} },
+			func(t *testing.T, got any) {
+				if !proto.Equal(sample, got.(proto.Message)) {
+					t.Fatalf("decoded mismatch: got %v want %v", got, sample)
+				}
+			},
+		)
+	})
+
+	t.Run("ProtoJSON", func(t *testing.T) {
+		t.Parallel()
+		argostest.VerifySerializer(
+			t,
+			protocodec.JSONSerializer{},
+			sample,
+			func() any { return &structpb.Struct{} },
+			func(t *testing.T, got any) {
+				if !proto.Equal(sample, got.(proto.Message)) {
+					t.Fatalf("decoded mismatch: got %v want %v", got, sample)
+				}
+			},
+		)
+	})
+
+	t.Run("UncomparableResolverDoesNotPanic", func(t *testing.T) {
+		t.Parallel()
+		js := protocodec.JSONSerializer{
+			UnmarshalOptions: protojson.UnmarshalOptions{
+				Resolver: uncomparableResolver{extra: map[string]string{"k": "v"}},
+			},
+		}
+		var dst structpb.Struct
+		if err := js.Unmarshal([]byte(`{"hello":"world"}`), &dst); err != nil {
+			t.Fatalf("Unmarshal with uncomparable Resolver failed: %v", err)
+		}
+		if dst.Fields["hello"].GetStringValue() != "world" {
+			t.Fatalf("unexpected decoded field: %v", &dst)
+		}
+
+		// Decoding scalar wrapper into map fails json.Unmarshal into map[string]any and wraps in *errors.Error.
+		rawStr, err := proto.Marshal(wrapperspb.String("scalar"))
+		if err != nil {
+			t.Fatalf("proto.Marshal failed: %v", err)
+		}
+		_, err = protocodec.DecodeDetailDebug(errors.Detail{
+			Type:  "google.protobuf.StringValue",
+			Value: rawStr,
+		}, nil)
+		if errors.CodeOf(err) != errors.CodeInvalidArgument {
+			t.Fatalf("expected CodeInvalidArgument on non-object detail JSON, got %v", err)
+		}
+	})
+}
 
 func TestProtoAndJSONSerializer(t *testing.T) {
 	t.Parallel()

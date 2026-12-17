@@ -6,7 +6,13 @@ import (
 
 	"github.com/argos-io/argos/core/errors"
 	gzipcodec "github.com/argos-io/argos/plugin/codec/gzip"
+	"github.com/argos-io/argos/testing/argostest"
 )
+
+func TestGzipCompressorConformance(t *testing.T) {
+	t.Parallel()
+	argostest.VerifyCompressor(t, gzipcodec.Compressor{})
+}
 
 func TestGzipRoundTripAndDecompressionBomb(t *testing.T) {
 	t.Parallel()

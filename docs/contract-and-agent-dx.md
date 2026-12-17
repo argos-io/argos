@@ -50,6 +50,9 @@ flowchart LR
    - `argos gen`（通过 `--external-types` 参数）围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`、`Validator`、Canonical IR 与 `tools.manifest.json`，与 `plugin/codec/proto` 无缝衔接。
 2. **零依赖轻量模式（JSON Schema / 纯 HTTP-JSON / MCP / 自定义二进制）**：
    - 无需安装 `protoc` 时，`argos gen` 直接从 `.proto` 或 JSON Schema 生成零第三方依赖的纯 Go 结构体，并配套生成 Stub、`ParamBinder`、`Validator` 与 `tools.manifest.json`。
+3. **多文件 `.proto` `import` 解析与内置 Well-Known Types（WKT）**：
+   - `schema.LoadFile(path, schema.LoadOptions{ImportPaths})`（对应 CLI `-I` / `--import-path` 可重复参数）原生支持多文件 `import`、`import public`（传递类型可见性）与 `import weak`，内置导入环路检测；
+   - 内置全套 18 个 `google.protobuf.*` Well-Known Types（`Timestamp`、`Duration`、`Empty`、`Struct`、`Value`、`ListValue`、`Any`、`FieldMask` 与 9 个 Wrapper 类型），在零依赖模式下直接投影为对应 JSON Schema 2020-12（如 `date-time`、开放对象、标量包装）与纯标准库 Go 类型，在 `--external-types` 模式下自动绑定 `google.golang.org/protobuf/types/known/*` 标准包。
 
 ---
 
@@ -72,7 +75,7 @@ flowchart LR
 
 为了同时服务于人类终端操作与 Coding Agent / 运维 Agent 的自动化脚本集成，`argos` CLI 遵守以下硬规范：
 
-1. **全命令支持 `--json`**：输出统一的机器可读 JSON 信封：
+1. **全命令支持 `--json` 与 `--help`/`-h`**：`--json` 输出统一的机器可读 JSON 信封；顶层与任意子命令传入 `--help` 或 `-h` 均返回退出码 `0`：
    ```json
    {
      "schema_version": "argos.cli/v1",
@@ -84,7 +87,7 @@ flowchart LR
    }
    ```
 2. **确定性退出码（Exit Codes）**：
-   - `0`：成功；
+   - `0`：成功（含 `--help` / `-h`）；
    - `1`：`ExitInternal`（未分类内部错误或 I/O 失败）；
    - `2`：`ExitUsageOrConfig`（CLI 参数或配置文件语法/Schema 错误）；
    - `3`：`ExitValidation`（DSL 契约、依赖 DAG 或代码生成一致性检查失败）；
@@ -97,10 +100,10 @@ flowchart LR
 | 命令 | 核心功能 | 人与 Agent 典型用法 |
 | :--- | :--- | :--- |
 | `argos init` | 初始化标准 Go 1.27 脚手架（支持 `--layout=flat\|ddd`：扁平单服务或 `domain/application/interfaces/infrastructure` DDD 分层） | 快速创建符合 Argos 约束（含可选 DDD 分层）的新服务 |
-| `argos gen` | 从 `.proto` / JSON Schema 生成 Canonical IR、Go Stub、`ParamBinder`、`Validator`、Typed Mock 与 `tools.manifest.json` | 修改 `.proto` 后一键重生成全套双端产物并校验 `--check` 幂等性 |
-| `argos validate` | 校验 DSL 契约兼容性、HTTP 绑定冲突、GET 幂等性规范及可选 YAML 配置 Schema | CI 与 Agent 修改契约后的静态门禁 |
-| `argos inspect` | 离线检查 IR/契约文件，或在线拉取 `/introspect/manifest`（支持 `--timeout`）展示插件 DAG、协议栈、路由表与 Tool Schema | Agent 无需阅读全仓库源码即可获取系统全貌 |
-| `argos call` | 通过动态调用路径直接向目标服务发起请求（支持 `--protocol httpjson\|mcp-http\|binary` 与 `--timeout`） | 人类调试与 Agent 端到端冒烟验证（无需预编译专用客户端） |
-| `argos config schema` | 导出当前框架与已注册插件的完整配置 JSON Schema | 辅助 IDE 自动补全与 Agent 生成合法配置或 `--set` 参数 |
-| `argos config explain` | 合并并解析默认值、可选 YAML 与 `--set` 参数（无隐式环境变量层），输出生效配置及逐字段来源（自动脱敏） | 排查“为什么某个参数没有生效” |
-| `argos doctor` | 检查 Go 版本（1.27+）、依赖边界门禁（`core/`/`plugin/` 零外部依赖、禁止引入 grpc/connect 框架）及 DDD `internal/domain` 边界隔离 | 环境诊断与 CI 前置检查 |
+| `argos gen` | 从 `.proto`（支持 `-I` / `--import-path` 多目录导入与内置 WKT）或 JSON Schema 生成 Canonical IR、Go Stub、`ParamBinder`、`Validator`、Typed Mock 与 `tools.manifest.json` | 修改 `.proto` 后一键重生成全套双端产物并校验 `--check` 幂等性 |
+| `argos validate` | 校验 DSL/Canonical IR 契约合法性（含 `-I` / `--import-path` 跨文件导入）、字段类型/Map 键值约束、HTTP 绑定冲突、GET 幂等性规范与 Tool 投影冲突 | CI 与 Agent 修改契约后的静态门禁 |
+| `argos inspect` | 离线检查 IR/契约文件（含 `-I`），或在线拉取 `/introspect/manifest`（支持可重复 `--header` 鉴权头与 `--timeout`）展示插件 DAG、协议栈、路由表与 Tool Schema | Agent 无需阅读全仓库源码即可获取系统全貌 |
+| `argos call` | 通过动态调用路径直接向目标服务发起请求（支持 `--protocol httpjson\|connect\|grpc\|grpc-web\|mcp-http\|binary`、可重复 `--header` 与 `--timeout`） | 人类调试与 Agent 单端口全协议端到端冒烟验证 |
+| `argos config schema` | 导出当前框架与内置声明式插件（治理、安全、传输）的完整配置 JSON Schema | 辅助 IDE 自动补全与 Agent 生成合法配置或 `--set` 参数 |
+| `argos config explain` | 通过 `plugin/config/yaml` 真实加载 `--config <file.yaml>` 并合并可重复 `--set` 参数（无隐式环境变量层），输出生效配置及逐字段来源（自动脱敏） | 排查“为什么某个参数没有生效” |
+| `argos doctor` | 检查 Go 版本（1.27+）、全工作区依赖边界门禁、禁止引入 grpc/connect 框架、零隐式环境变量读取 AST 扫描、`core/` 无环 DAG 及 DDD `internal/domain` 边界隔离 | 环境诊断与 CI 前置检查 |

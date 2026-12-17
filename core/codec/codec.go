@@ -197,7 +197,10 @@ func (IdentityCompressor) Compress(src []byte) ([]byte, error) {
 }
 
 func (IdentityCompressor) Decompress(src []byte, maxDecompressedBytes int) ([]byte, error) {
-	if maxDecompressedBytes > 0 && len(src) > maxDecompressedBytes {
+	if maxDecompressedBytes <= 0 {
+		maxDecompressedBytes = transport.DefaultMaxDecompressedSize
+	}
+	if len(src) > maxDecompressedBytes {
 		return nil, errors.Newf(errors.CodeResourceExhausted,
 			"payload size %d exceeds max decompressed size %d", len(src), maxDecompressedBytes)
 	}

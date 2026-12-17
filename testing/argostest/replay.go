@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"io"
 	"maps"
 	"slices"
@@ -41,16 +42,23 @@ type RecordInterceptor struct {
 
 // NewRecordInterceptor creates a traffic recorder writing NDJSON records to out.
 func NewRecordInterceptor(out io.Writer, redactor security.Redactor, sensitiveByMethod map[string][]string) *RecordInterceptor {
+	cloned := make(map[string][]string, len(sensitiveByMethod))
+	for k, v := range sensitiveByMethod {
+		cloned[k] = slices.Clone(v)
+	}
 	return &RecordInterceptor{
 		out:               out,
 		redactor:          redactor,
-		sensitiveFields:   maps.Clone(sensitiveByMethod),
+		sensitiveFields:   maps.Clone(cloned),
 		sensitiveMetaKeys: []string{"authorization", "x-api-key", "cookie", "set-cookie"},
 	}
 }
 
 func (r *RecordInterceptor) WrapUnary(next pipeline.Handler) pipeline.Handler {
 	return func(ctx context.Context, req *message.Envelope) (*message.Envelope, error) {
+		if req == nil {
+			return next(ctx, req)
+		}
 		resp, err := next(ctx, req)
 
 		full := req.Service + "/" + req.Method
@@ -116,9 +124,16 @@ func (r *RecordInterceptor) writeEntry(entry RecordEntry) {
 	_, _ = r.out.Write(append(line, '\n'))
 }
 
+// MaxRecordingLineBytes bounds the maximum size of a single NDJSON recording line (16 MiB).
+const MaxRecordingLineBytes = 16 << 20
+
 // LoadRecordings parses NDJSON recordings produced by RecordInterceptor.
 func LoadRecordings(r io.Reader) ([]RecordEntry, error) {
+	if r == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "nil recording reader")
+	}
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64<<10), MaxRecordingLineBytes)
 	var entries []RecordEntry
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -132,24 +147,38 @@ func LoadRecordings(r io.Reader) ([]RecordEntry, error) {
 		entries = append(entries, e)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		if stderrors.Is(err, bufio.ErrTooLong) {
+			return nil, errors.Wrap(errors.CodeResourceExhausted, "recording NDJSON line exceeds 16 MiB limit", err)
+		}
+		return nil, errors.From(err)
 	}
 	return entries, nil
 }
 
 // ReplayHandler builds a deterministic offline pipeline.Handler replaying recorded responses.
+// Entries are matched in FIFO order per (Service, Method) without skipping unconsumed earlier entries
+// for other operations when calls occur out of order or concurrently.
 func ReplayHandler(entries []RecordEntry) pipeline.Handler {
+	snapshot := slices.Clone(entries)
+	used := make([]bool, len(snapshot))
 	var mu sync.Mutex
-	idx := 0
 	return func(_ context.Context, req *message.Envelope) (*message.Envelope, error) {
+		if req == nil {
+			return nil, errors.New(errors.CodeInvalidArgument, "nil request envelope")
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		for i := idx; i < len(entries); i++ {
-			e := entries[i]
+		for i, e := range snapshot {
+			if used[i] {
+				continue
+			}
 			if e.Service == req.Service && e.Method == req.Method {
-				idx = i + 1
+				used[i] = true
 				if e.ErrorCode != "" {
-					code, _ := errors.ParseCode(e.ErrorCode)
+					code, ok := errors.ParseCode(e.ErrorCode)
+					if !ok {
+						code = errors.CodeInternal
+					}
 					return nil, errors.New(code, e.ErrorMsg)
 				}
 				return &message.Envelope{
@@ -187,22 +216,30 @@ func defaultRedactBody(fields []string, v any) any {
 	if err != nil {
 		return v
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return v
 	}
-	redactMap(m, fields)
-	return m
+	return redactValue(decoded, fields)
 }
 
-func redactMap(m map[string]any, fields []string) {
-	for k, val := range m {
-		if slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, k) }) {
-			m[k] = "***REDACTED***"
-			continue
+func redactValue(v any, fields []string) any {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, elem := range val {
+			if slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, k) }) {
+				val[k] = "***REDACTED***"
+				continue
+			}
+			val[k] = redactValue(elem, fields)
 		}
-		if sub, ok := val.(map[string]any); ok {
-			redactMap(sub, fields)
+		return val
+	case []any:
+		for i, elem := range val {
+			val[i] = redactValue(elem, fields)
 		}
+		return val
+	default:
+		return v
 	}
 }

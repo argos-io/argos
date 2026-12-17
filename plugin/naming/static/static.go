@@ -4,9 +4,12 @@ package static
 
 import (
 	"context"
+	stderrors "errors"
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
+	"slices"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,10 +20,40 @@ import (
 	"github.com/argos-io/argos/core/naming"
 )
 
+type staticWatcher struct {
+	ch     chan naming.Event
+	mu     sync.Mutex
+	closed bool
+}
+
+func (w *staticWatcher) send(eps []naming.Endpoint) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	// Replace any stale unread snapshot so the 1-slot buffer always holds the latest state.
+	select {
+	case <-w.ch:
+	default:
+	}
+	w.ch <- naming.Event{Endpoints: eps}
+}
+
+func (w *staticWatcher) close() {
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.ch)
+	}
+	w.mu.Unlock()
+}
+
 // Registry is an immutable/updatable in-process static endpoint registry.
 type Registry struct {
-	mu      sync.RWMutex
-	targets map[string][]naming.Endpoint
+	mu       sync.RWMutex
+	targets  map[string][]naming.Endpoint
+	watchers map[string][]*staticWatcher
 }
 
 // NewRegistry creates a static Registry keyed by target name.
@@ -34,7 +67,36 @@ func NewRegistry(byTarget map[string][]naming.Endpoint) *Registry {
 		}
 		cp[k] = list
 	}
-	return &Registry{targets: cp}
+	return &Registry{
+		targets:  cp,
+		watchers: make(map[string][]*staticWatcher),
+	}
+}
+
+// Set atomically updates endpoints for target and notifies active Watch subscribers.
+func (r *Registry) Set(target string, eps []naming.Endpoint) {
+	if r == nil {
+		return
+	}
+	list := make([]naming.Endpoint, len(eps))
+	for i, ep := range eps {
+		list[i] = ep.Clone()
+	}
+	r.mu.Lock()
+	if r.targets == nil {
+		r.targets = make(map[string][]naming.Endpoint)
+	}
+	r.targets[target] = list
+	subs := slices.Clone(r.watchers[target])
+	r.mu.Unlock()
+
+	for _, w := range subs {
+		cp := make([]naming.Endpoint, len(list))
+		for i, ep := range list {
+			cp[i] = ep.Clone()
+		}
+		w.send(cp)
+	}
 }
 
 func (r *Registry) Resolve(_ context.Context, target string) ([]naming.Endpoint, error) {
@@ -58,17 +120,42 @@ func (r *Registry) Resolve(_ context.Context, target string) ([]naming.Endpoint,
 }
 
 func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Event, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	eps, err := r.Resolve(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	ch := make(chan naming.Event, 1)
-	ch <- naming.Event{Endpoints: eps}
-	go func() {
-		<-ctx.Done()
-		close(ch)
-	}()
-	return ch, nil
+	w := &staticWatcher{ch: make(chan naming.Event, 1)}
+	w.ch <- naming.Event{Endpoints: eps}
+	if ctx.Err() != nil {
+		w.close()
+		return w.ch, nil
+	}
+	if r != nil {
+		r.mu.Lock()
+		if r.watchers == nil {
+			r.watchers = make(map[string][]*staticWatcher)
+		}
+		r.watchers[target] = append(r.watchers[target], w)
+		r.mu.Unlock()
+	}
+	context.AfterFunc(ctx, func() {
+		if r != nil {
+			r.mu.Lock()
+			list := r.watchers[target]
+			for i, candidate := range list {
+				if candidate == w {
+					r.watchers[target] = slices.Delete(list, i, i+1)
+					break
+				}
+			}
+			r.mu.Unlock()
+		}
+		w.close()
+	})
+	return w.ch, nil
 }
 
 // RoundRobin selects candidate endpoints sequentially.
@@ -168,8 +255,8 @@ func (p *P2CEWMA) Pick(_ context.Context, _ message.Metadata, endpoints []naming
 		j++
 	}
 
-	now := time.Now()
 	p.mu.Lock()
+	now := time.Now()
 	p.pruneLocked(now)
 	ci := p.costLocked(endpoints[i], now)
 	cj := p.costLocked(endpoints[j], now)
@@ -182,6 +269,9 @@ func (p *P2CEWMA) Pick(_ context.Context, _ message.Metadata, endpoints []naming
 }
 
 func (p *P2CEWMA) Report(fb naming.Feedback) {
+	if isCanceledError(fb.Err) {
+		return
+	}
 	key := endpointKey(fb.Endpoint)
 	if key == "" {
 		return
@@ -189,12 +279,12 @@ func (p *P2CEWMA) Report(fb naming.Feedback) {
 	const alpha = 0.25
 	lat := math.Max(float64(fb.Latency.Nanoseconds()), 1)
 	errSample := 0.0
-	if fb.Err != nil {
+	if isEndpointFailure(fb) {
 		errSample = 1.0
 	}
 
-	now := time.Now()
 	p.mu.Lock()
+	now := time.Now()
 	if p.stats == nil {
 		p.stats = make(map[string]*ewmaStat)
 	}
@@ -210,6 +300,36 @@ func (p *P2CEWMA) Report(fb naming.Feedback) {
 	}
 	p.pruneLocked(now)
 	p.mu.Unlock()
+}
+
+func isCanceledError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if stderrors.Is(err, context.Canceled) {
+		return true
+	}
+	return errors.CodeOf(err) == errors.CodeCanceled
+}
+
+func isEndpointFailure(fb naming.Feedback) bool {
+	if fb.Err == nil {
+		return false
+	}
+	if fb.Retryable || errors.IsRetryable(fb.Err) {
+		return true
+	}
+	switch errors.CodeOf(fb.Err) {
+	case errors.CodeUnavailable,
+		errors.CodeDeadlineExceeded,
+		errors.CodeInternal,
+		errors.CodeResourceExhausted,
+		errors.CodeUnknown,
+		errors.CodeDataLoss:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *P2CEWMA) decayTau() time.Duration {
@@ -325,11 +445,23 @@ func (r *MetadataRouter) Route(_ context.Context, meta message.Metadata, endpoin
 	return endpoints, nil
 }
 
-// ConsistentHash implements stateful request affinity LoadBalancer using FNV-1a virtual nodes.
+type vnode struct {
+	hash uint64
+	idx  int
+}
+
+type chRingCache struct {
+	keys []string
+	ring []vnode
+}
+
+// ConsistentHash implements stateful request affinity LoadBalancer using FNV-1a virtual nodes
+// with an atomic cached sorted virtual-node ring keyed by endpoint snapshot.
 type ConsistentHash struct {
 	metaKey  string
 	replicas int
 	rr       RoundRobin
+	cache    atomic.Pointer[chRingCache]
 }
 
 var _ naming.LoadBalancer = (*ConsistentHash)(nil)
@@ -342,6 +474,48 @@ func NewConsistentHash(metaKey string, replicas int) *ConsistentHash {
 	return &ConsistentHash{metaKey: metaKey, replicas: replicas}
 }
 
+func ringMatchesEndpoints(snap *chRingCache, endpoints []naming.Endpoint) bool {
+	if snap == nil || len(snap.keys) != len(endpoints) {
+		return false
+	}
+	for i, ep := range endpoints {
+		if snap.keys[i] != endpointKey(ep) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ConsistentHash) getOrBuildRing(endpoints []naming.Endpoint) []vnode {
+	if snap := c.cache.Load(); ringMatchesEndpoints(snap, endpoints) {
+		return snap.ring
+	}
+	reps := c.replicas
+	if reps <= 0 {
+		reps = 32
+	}
+	keys := make([]string, len(endpoints))
+	ring := make([]vnode, 0, len(endpoints)*reps)
+	for idx, ep := range endpoints {
+		base := endpointKey(ep)
+		keys[idx] = base
+		for rep := 0; rep < reps; rep++ {
+			ring = append(ring, vnode{
+				hash: fnv1a64(base + "#" + strconv.Itoa(rep)),
+				idx:  idx,
+			})
+		}
+	}
+	sort.Slice(ring, func(i, j int) bool {
+		if ring[i].hash != ring[j].hash {
+			return ring[i].hash < ring[j].hash
+		}
+		return ring[i].idx < ring[j].idx
+	})
+	c.cache.Store(&chRingCache{keys: keys, ring: ring})
+	return ring
+}
+
 func (c *ConsistentHash) Pick(ctx context.Context, meta message.Metadata, endpoints []naming.Endpoint) (naming.Endpoint, error) {
 	if len(endpoints) == 0 {
 		return naming.Endpoint{}, errors.New(errors.CodeUnavailable, "no endpoints available").WithRetryable(true)
@@ -351,31 +525,15 @@ func (c *ConsistentHash) Pick(ctx context.Context, meta message.Metadata, endpoi
 		return c.rr.Pick(ctx, meta, endpoints)
 	}
 
+	ring := c.getOrBuildRing(endpoints)
 	targetHash := fnv1a64(key)
-	var (
-		bestGEIdx  = -1
-		bestGEHash = ^uint64(0)
-		minIdx     = 0
-		minHash    = ^uint64(0)
-	)
-	for idx, ep := range endpoints {
-		base := endpointKey(ep)
-		for rep := 0; rep < c.replicas; rep++ {
-			vHash := fnv1a64(base + "#" + strconv.Itoa(rep))
-			if vHash < minHash {
-				minHash = vHash
-				minIdx = idx
-			}
-			if vHash >= targetHash && vHash < bestGEHash {
-				bestGEHash = vHash
-				bestGEIdx = idx
-			}
-		}
+	pos := sort.Search(len(ring), func(i int) bool {
+		return ring[i].hash >= targetHash
+	})
+	if pos < len(ring) {
+		return endpoints[ring[pos].idx], nil
 	}
-	if bestGEIdx >= 0 {
-		return endpoints[bestGEIdx], nil
-	}
-	return endpoints[minIdx], nil
+	return endpoints[ring[0].idx], nil
 }
 
 func (c *ConsistentHash) Report(naming.Feedback) {}

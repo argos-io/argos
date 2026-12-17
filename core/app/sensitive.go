@@ -26,7 +26,7 @@ func sensitiveSchemaPaths(prefix string, schema json.RawMessage) []string {
 const maxSchemaDepth = 32
 
 func collectSensitive(prefix string, node map[string]any, out *[]string, depth int) {
-	if depth > maxSchemaDepth {
+	if depth > maxSchemaDepth || len(node) == 0 {
 		return
 	}
 	props, _ := node["properties"].(map[string]any)
@@ -44,6 +44,21 @@ func collectSensitive(prefix string, node map[string]any, out *[]string, depth i
 			continue // the whole subtree is redacted
 		}
 		collectSensitive(path, child, out, depth+1)
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		if (isTrue(items["writeOnly"]) || isTrue(items["x-sensitive"])) && prefix != "" {
+			*out = append(*out, prefix)
+		} else {
+			collectSensitive(prefix, items, out, depth+1)
+		}
+	}
+	for _, comb := range [...]string{"allOf", "anyOf", "oneOf"} {
+		list, _ := node[comb].([]any)
+		for _, elem := range list {
+			if sub, ok := elem.(map[string]any); ok {
+				collectSensitive(prefix, sub, out, depth+1)
+			}
+		}
 	}
 }
 

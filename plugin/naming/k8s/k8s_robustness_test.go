@@ -277,3 +277,66 @@ func TestK8sWatchTimeoutSecondsAndWatchdogReconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestK8sResponseLimitsErrorTruncationAndUnaryTimeoutSynctest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var mode string
+		hc := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			switch mode {
+			case "oversize":
+				big := bytes.Repeat([]byte("a"), (16<<20)+16)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(big))}, nil
+			case "huge_err":
+				errBody := bytes.Repeat([]byte("E"), 16<<10) // 16 KiB > 4 KiB cap
+				return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(bytes.NewReader(errBody))}, nil
+			case "hang":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				return respJSON(http.StatusOK, listOf("1")), nil
+			}
+		})}
+		reg, err := k8s.New(
+			k8s.WithAPIServer("http://k8s.invalid"),
+			k8s.WithHTTPClient(hc),
+			k8s.WithRequestTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer reg.Stop(context.Background())
+
+		// >16 MiB response returns CodeResourceExhausted on both Resolve and Ready.
+		mode = "oversize"
+		if _, err := reg.Resolve(context.Background(), "svc"); errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("expected CodeResourceExhausted for >16 MiB Resolve, got %v", err)
+		}
+		if err := reg.Ready(context.Background()); errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("expected CodeResourceExhausted for >16 MiB Ready, got %v", err)
+		}
+
+		// >4 KiB HTTP error snippet is capped at 4 KiB.
+		mode = "huge_err"
+		_, err = reg.Resolve(context.Background(), "svc")
+		if errors.CodeOf(err) != errors.CodePermissionDenied {
+			t.Fatalf("expected CodePermissionDenied, got %v", err)
+		}
+		if len(err.Error()) > (4<<10)+128 {
+			t.Fatalf("expected error snippet capped to 4 KiB, got len=%d", len(err.Error()))
+		}
+
+		// Unary request timeout aborts hung call even with context.Background().
+		mode = "hang"
+		start := time.Now()
+		_, err = reg.Resolve(context.Background(), "svc")
+		elapsed := time.Since(start)
+		if errors.CodeOf(err) != errors.CodeUnavailable {
+			t.Fatalf("expected CodeUnavailable on unary timeout, got %v", err)
+		}
+		if elapsed != 2*time.Second {
+			t.Fatalf("expected 2s unary timeout, elapsed=%v", elapsed)
+		}
+	})
+}
+

@@ -91,7 +91,7 @@ go run ./cmd/argos doctor --json
 | **应用与插件开发者** | [docs/developer-guide.md](docs/developer-guide.md) | 心智模型、单端口组装、DDD + `errmap`、Filter/PacketFilter、零配置、插件扩展与避坑清单 |
 | **接口与模块速查** | [docs/api-reference.md](docs/api-reference.md) | `core/`（L0–L5）、`plugin/`（根模块与嵌套扩展）与 `testing/argostest` 完整导出符号速查 |
 | **AI Coding / 运维 Agent** | [AGENTS.md](AGENTS.md) · [docs/agent-context.md](docs/agent-context.md) | 硬性架构红线、最小上下文加载路由表、5 套 SOP Playbook 与 CLI `--json` 契约 |
-| **深度设计文档** | [docs/architecture.md](docs/architecture.md) · [docs/adr/README.md](docs/adr/README.md) | 总体分层图、协议组装、插件 DAG、配置系统、治理安全与 ADR-0001 ~ ADR-0010 |
+| **深度设计文档** | [docs/architecture.md](docs/architecture.md) · [docs/adr/README.md](docs/adr/README.md) | 总体分层图、协议组装、插件 DAG、配置系统、治理安全与 ADR-0001 ~ ADR-0011 |
 
 ---
 

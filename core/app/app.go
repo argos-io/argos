@@ -4,7 +4,9 @@ package app
 
 import (
 	"context"
+	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,15 +66,19 @@ func WithPluginDescriptors(descs ...*plugin.Descriptor) Option {
 		for _, d := range descs {
 			if d != nil {
 				a.optDescs = append(a.optDescs, d)
-				a.enabledRefs = append(a.enabledRefs, d.Ref)
+				a.descRefs = append(a.descRefs, d.Ref)
 			}
 		}
 	}
 }
 
 // WithEnabledPlugins selects specific Refs from the Catalog to instantiate at Start.
+// Calling WithEnabledPlugins activates allow-list mode; prebound instances registered via
+// WithPluginInstance and descriptors added via WithPluginDescriptors remain active alongside
+// the allow-listed refs and their transitive DependsOn dependencies.
 func WithEnabledPlugins(refs ...plugin.Ref) Option {
 	return func(a *App) {
+		a.hasAllowList = true
 		a.enabledRefs = append(a.enabledRefs, refs...)
 	}
 }
@@ -80,7 +86,8 @@ func WithEnabledPlugins(refs ...plugin.Ref) Option {
 // WithPluginInstance registers a pre-built plugin instance into this App's DAG.
 //
 // A prebound instance takes precedence over a Catalog descriptor with the same Ref (the
-// descriptor's metadata is kept, its factory is bypassed). Binding the same Ref twice or
+// descriptor's metadata is kept, its factory is bypassed) without turning off remaining
+// Catalog descriptors when WithEnabledPlugins was not called. Binding the same Ref twice or
 // an invalid Ref/nil instance is reported as an error by Start.
 func WithPluginInstance(ref plugin.Ref, inst plugin.Instance, dependsOn ...plugin.Ref) Option {
 	return func(a *App) {
@@ -102,13 +109,19 @@ func WithPluginInstance(ref plugin.Ref, inst plugin.Instance, dependsOn ...plugi
 		}
 		a.prebound[ref] = inst
 		a.preboundDeps[ref] = slices.Clone(dependsOn)
-		a.enabledRefs = append(a.enabledRefs, ref)
+		a.preboundOrder = append(a.preboundOrder, ref)
 	}
 }
 
 // WithServers attaches Server instances managed by this App lifecycle.
 func WithServers(srvs ...*server.Server) Option {
-	return func(a *App) { a.servers = append(a.servers, srvs...) }
+	return func(a *App) {
+		for _, s := range srvs {
+			if s != nil {
+				a.servers = append(a.servers, s)
+			}
+		}
+	}
 }
 
 // WithClient registers a named Client instance managed by this App.
@@ -143,7 +156,9 @@ func WithFilters(specs ...pipeline.FilterSpec) Option {
 // WithPacketFilters attaches optional low-level PacketFilterSpecs at the App level.
 func WithPacketFilters(specs ...transport.PacketFilterSpec) Option {
 	return func(a *App) {
-		a.appPacketFilters = append(a.appPacketFilters, specs...)
+		for _, sp := range specs {
+			a.appPacketFilters = append(a.appPacketFilters, sp.Clone())
+		}
 	}
 }
 
@@ -152,6 +167,7 @@ func WithTelemetry(tp telemetry.Provider) Option {
 	return func(a *App) {
 		if tp != nil {
 			a.telemetry = tp
+			a.explicitTelemetry = true
 		}
 	}
 }
@@ -197,22 +213,26 @@ type PluginManifest struct {
 
 // App is an isolated runtime container holding zero global singletons.
 type App struct {
-	name             string
-	version          string
-	config           *config.Store
-	catalog          *plugin.Catalog
-	enabledRefs      []plugin.Ref
-	prebound         map[plugin.Ref]plugin.Instance
-	preboundDeps     map[plugin.Ref][]plugin.Ref
-	servers          []*server.Server
-	clients          map[string]*client.Client
-	peers            []*peer.Peer
-	appFilters       []pipeline.FilterSpec
-	appPacketFilters []transport.PacketFilterSpec
-	telemetry        telemetry.Provider
-	onDeregister     func(ctx context.Context) error
-	preDrainWait     time.Duration
-	drainTimeout     time.Duration
+	name              string
+	version           string
+	config            *config.Store
+	catalog           *plugin.Catalog
+	hasAllowList      bool
+	enabledRefs       []plugin.Ref
+	descRefs          []plugin.Ref
+	preboundOrder     []plugin.Ref
+	prebound          map[plugin.Ref]plugin.Instance
+	preboundDeps      map[plugin.Ref][]plugin.Ref
+	servers           []*server.Server
+	clients           map[string]*client.Client
+	peers             []*peer.Peer
+	appFilters        []pipeline.FilterSpec
+	appPacketFilters  []transport.PacketFilterSpec
+	telemetry         telemetry.Provider
+	explicitTelemetry bool
+	onDeregister      func(ctx context.Context) error
+	preDrainWait      time.Duration
+	drainTimeout      time.Duration
 
 	// Option staging: applied once in New in a fixed order (catalog -> descriptors) so the
 	// result does not depend on option order. optErrs is reported by Start.
@@ -294,6 +314,14 @@ func New(opts ...Option) *App {
 	}
 	a.optCatalog, a.optDescs = nil, nil
 	registerDefaultFilterSchemas(a.config)
+	for _, desc := range a.catalog.List() {
+		if desc == nil {
+			continue
+		}
+		if paths := sensitiveSchemaPaths(configPrefix(desc), desc.ConfigSchema); len(paths) > 0 {
+			a.config.MarkSensitive(paths...)
+		}
+	}
 	return a
 }
 
@@ -406,6 +434,12 @@ func (a *App) Start(ctx context.Context) error {
 		a.mu.Lock()
 		a.instances[desc.Ref] = inst
 		a.mu.Unlock()
+
+		if !a.explicitTelemetry && desc.Ref.Kind == plugin.KindTelemetry {
+			if tp, ok := inst.(telemetry.Provider); ok {
+				a.telemetry = tp
+			}
+		}
 
 		if st, ok := inst.(plugin.Starter); ok {
 			if err := st.Start(ctx); err != nil {
@@ -555,15 +589,19 @@ func (a *App) ReadyReport(ctx context.Context) ReadyStatus {
 // applied earlier in topological order are not automatically rolled back.
 //
 // Reload is serialized with Start and Shutdown; it fails fast with CodeFailedPrecondition
-// once the App is shutting down or shut down. prepare and plugin Reload hooks must not call
-// back into Start/Shutdown/Reload of the same App.
+// if the App has not been started or once the App is shutting down or shut down. prepare
+// and plugin Reload hooks must not call back into Start/Shutdown/Reload of the same App.
 func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) error) error {
 	if lifecycleState(a.stateFlag.Load()) == stateStopped || a.stopping.Load() {
 		return errAppStopped()
 	}
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
-	if a.state == stateStopped {
+	switch a.state {
+	case stateNew:
+		return errors.New(errors.CodeFailedPrecondition, "app is not started").
+			WithRemediation("Call App.Start before App.Reload.")
+	case stateStopped:
 		return errAppStopped()
 	}
 
@@ -685,11 +723,11 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	// Stop factory-created filter instances before their backing plugins shut down.
 	a.stopFactoryFilters(ctx)
 
-	// 5. Reverse DAG Stop
+	// 5. Reverse DAG Stop (deferring the active telemetry Provider until Steps 6 & 7)
 	for i := len(order) - 1; i >= 0; i-- {
 		desc := order[i]
 		inst, ok := a.Resolve(desc.Ref)
-		if !ok {
+		if !ok || sameRuntimeInstance(inst, a.telemetry) {
 			continue
 		}
 		if st, ok := inst.(plugin.Stopper); ok {
@@ -706,6 +744,25 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	return firstErr
 }
 
+func sameRuntimeInstance(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Type().Comparable() {
+		return a == b
+	}
+	switch va.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return va.Pointer() == vb.Pointer()
+	default:
+		return false
+	}
+}
+
 // Inspect returns a read-only runtime Manifest for Admin introspection.
 func (a *App) Inspect() Manifest {
 	a.mu.RLock()
@@ -717,7 +774,7 @@ func (a *App) Inspect() Manifest {
 			filtersCopy[k] = cloneFilterSpecs(list)
 		}
 	}
-	packetsCopy := slices.Clone(a.effectivePacketFilter)
+	packetsCopy := clonePacketFilterSpecs(a.effectivePacketFilter)
 	a.mu.RUnlock()
 
 	m := Manifest{
@@ -732,7 +789,7 @@ func (a *App) Inspect() Manifest {
 		pm := PluginManifest{
 			Ref:       desc.Ref,
 			Version:   desc.Version,
-			DependsOn: desc.DependsOn,
+			DependsOn: slices.Clone(desc.DependsOn),
 		}
 		if inst, ok := a.Resolve(desc.Ref); ok {
 			if insp, ok := inst.(plugin.Inspector); ok {
@@ -741,31 +798,99 @@ func (a *App) Inspect() Manifest {
 		}
 		m.Plugins = append(m.Plugins, pm)
 	}
-	if len(a.servers) > 0 && a.servers[0].Contracts() != nil {
-		m.Contracts = a.servers[0].Contracts().Document(a.version)
-	}
+	m.Contracts = mergeServerContracts(a.servers, a.version)
 	return m
+}
+
+func mergeServerContracts(servers []*server.Server, version string) *contract.Document {
+	if len(servers) == 0 {
+		return nil
+	}
+	if len(servers) == 1 {
+		if servers[0] != nil && servers[0].Contracts() != nil {
+			return servers[0].Contracts().Document(version)
+		}
+		return nil
+	}
+	byService := make(map[string]*contract.Service)
+	seenOps := make(map[string]struct{})
+	var svcNames []string
+	hasAny := false
+	for _, srv := range servers {
+		if srv == nil || srv.Contracts() == nil {
+			continue
+		}
+		hasAny = true
+		for _, spec := range srv.Contracts().Operations() {
+			if spec == nil || spec.Operation == nil {
+				continue
+			}
+			full := spec.Operation.FullMethod()
+			if _, dup := seenOps[full]; dup {
+				continue
+			}
+			seenOps[full] = struct{}{}
+			svcName := strings.Trim(strings.TrimSpace(spec.Operation.Service), "/")
+			svc, ok := byService[svcName]
+			if !ok {
+				svc = &contract.Service{Name: svcName}
+				byService[svcName] = svc
+				svcNames = append(svcNames, svcName)
+			}
+			svc.Operations = append(svc.Operations, spec.Operation.Clone())
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	sort.Strings(svcNames)
+	doc := &contract.Document{Version: version}
+	for _, name := range svcNames {
+		svc := byService[name]
+		sort.Slice(svc.Operations, func(i, j int) bool {
+			return svc.Operations[i].FullMethod() < svc.Operations[j].FullMethod()
+		})
+		doc.Services = append(doc.Services, svc)
+	}
+	return doc
 }
 
 // collectTargetDescriptors resolves the descriptors to instantiate. Prebound instances
 // (WithPluginInstance) take precedence over Catalog descriptors sharing the same Ref.
-// When an explicit allow-list is configured (via WithEnabledPlugins, WithPluginDescriptors,
-// or WithPluginInstance), transitive DependsOn dependencies of allow-listed plugins are
-// automatically included from prebound instances or the Catalog. Any missing dependency
-// fails fast with CodeFailedPrecondition and an actionable Remediation.
+// When WithEnabledPlugins is called, only allow-listed refs (plus explicit WithPluginInstance
+// and WithPluginDescriptors additions) and their transitive DependsOn dependencies are
+// instantiated; otherwise every descriptor in the Catalog plus all prebound instances run.
 func (a *App) collectTargetDescriptors() ([]*plugin.Descriptor, error) {
-	if len(a.enabledRefs) == 0 {
-		all := a.catalog.List()
-		present := make(map[plugin.Ref]struct{}, len(all))
-		for _, d := range all {
-			if d != nil {
-				present[d.Ref] = struct{}{}
-			}
+	resolve := func(ref plugin.Ref) (*plugin.Descriptor, bool) {
+		if inst, ok := a.prebound[ref]; ok {
+			return a.preboundDescriptor(ref, inst), true
 		}
-		for _, d := range all {
+		return a.catalog.Get(ref)
+	}
+
+	if !a.hasAllowList {
+		catList := a.catalog.List()
+		all := make([]*plugin.Descriptor, 0, len(catList)+len(a.preboundOrder))
+		present := make(map[plugin.Ref]struct{}, len(catList)+len(a.preboundOrder))
+		for _, d := range catList {
 			if d == nil {
 				continue
 			}
+			present[d.Ref] = struct{}{}
+			if inst, overridden := a.prebound[d.Ref]; overridden {
+				all = append(all, a.preboundDescriptor(d.Ref, inst))
+			} else {
+				all = append(all, d)
+			}
+		}
+		for _, ref := range a.preboundOrder {
+			if _, ok := present[ref]; ok {
+				continue
+			}
+			present[ref] = struct{}{}
+			all = append(all, a.preboundDescriptor(ref, a.prebound[ref]))
+		}
+		for _, d := range all {
 			for _, dep := range d.DependsOn {
 				if _, ok := present[dep]; !ok {
 					return nil, errors.Newf(errors.CodeFailedPrecondition,
@@ -778,17 +903,15 @@ func (a *App) collectTargetDescriptors() ([]*plugin.Descriptor, error) {
 		return all, nil
 	}
 
-	resolve := func(ref plugin.Ref) (*plugin.Descriptor, bool) {
-		if inst, ok := a.prebound[ref]; ok {
-			return a.preboundDescriptor(ref, inst), true
-		}
-		return a.catalog.Get(ref)
-	}
+	roots := make([]plugin.Ref, 0, len(a.preboundOrder)+len(a.descRefs)+len(a.enabledRefs))
+	roots = append(roots, a.preboundOrder...)
+	roots = append(roots, a.descRefs...)
+	roots = append(roots, a.enabledRefs...)
 
-	seen := make(map[plugin.Ref]struct{}, len(a.enabledRefs))
-	queue := make([]*plugin.Descriptor, 0, len(a.enabledRefs))
+	seen := make(map[plugin.Ref]struct{}, len(roots))
+	queue := make([]*plugin.Descriptor, 0, len(roots))
 	var out []*plugin.Descriptor
-	for _, ref := range a.enabledRefs {
+	for _, ref := range roots {
 		if _, dup := seen[ref]; dup {
 			continue
 		}
@@ -825,16 +948,22 @@ func (a *App) collectTargetDescriptors() ([]*plugin.Descriptor, error) {
 	return out, nil
 }
 
-// preboundDescriptor builds the descriptor for a prebound instance, keeping static metadata
-// of a same-Ref Catalog descriptor (if any) while bypassing its factory.
+// preboundDescriptor builds a cloned descriptor for a prebound instance, keeping static metadata
+// of a same-Ref Catalog descriptor (if any) without mutating the Catalog's Descriptor struct.
 func (a *App) preboundDescriptor(ref plugin.Ref, inst plugin.Instance) *plugin.Descriptor {
-	desc := &plugin.Descriptor{Ref: ref}
-	if base, ok := a.catalog.Get(ref); ok {
-		desc = base
+	var desc plugin.Descriptor
+	if base, ok := a.catalog.Get(ref); ok && base != nil {
+		desc = *base
+	} else {
+		desc.Ref = ref
 	}
-	desc.DependsOn = slices.Clone(a.preboundDeps[ref])
+	if deps := a.preboundDeps[ref]; len(deps) > 0 {
+		desc.DependsOn = slices.Clone(deps)
+	} else {
+		desc.DependsOn = slices.Clone(desc.DependsOn)
+	}
 	desc.New = func(context.Context, config.Decoder, plugin.Resolver) (plugin.Instance, error) {
 		return inst, nil
 	}
-	return desc
+	return &desc
 }

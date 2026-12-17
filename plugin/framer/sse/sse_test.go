@@ -94,3 +94,42 @@ func TestSSEDefaultLimits(t *testing.T) {
 		t.Fatalf("read: expected RESOURCE_EXHAUSTED, got %v", err)
 	}
 }
+
+func TestSSEKeepaliveResetAndCommentLineBound(t *testing.T) {
+	t.Parallel()
+
+	f := sse.Framer{}
+	// 200 keepalive comment/blank lines (> 1600 bytes total) before a small event
+	// must succeed under maxBytes=32 because idle keepalives reset totalRead.
+	var stream bytes.Buffer
+	for range 200 {
+		stream.WriteString(": ping\r\n\n")
+	}
+	stream.WriteString("data: ok\n\n")
+
+	pkt, err := f.ReadPacket(&stream, 32)
+	if err != nil {
+		t.Fatalf("expected keepalives to not exhaust maxBytes, got %v", err)
+	}
+	if string(pkt.Payload) != "ok" {
+		t.Fatalf("unexpected payload after keepalives: %q", pkt.Payload)
+	}
+
+	// Single oversized comment line must still fail with CodeResourceExhausted.
+	oversizedComment := append([]byte(": "), bytes.Repeat([]byte("x"), 64)...)
+	_, err = f.ReadPacket(bytes.NewReader(oversizedComment), 32)
+	if errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected CodeResourceExhausted on oversized comment line, got %v", err)
+	}
+
+	// WritePacket must enforce maxBytes consistently on the wire-framed SSE size
+	// without writing partial bytes.
+	var out bytes.Buffer
+	err = f.WritePacket(&out, &transport.Packet{Payload: bytes.Repeat([]byte("\n"), 20)}, 64)
+	if errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected CodeResourceExhausted on expanded multi-line SSE frame, got %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected zero partial bytes written on RESOURCE_EXHAUSTED, got %d", out.Len())
+	}
+}

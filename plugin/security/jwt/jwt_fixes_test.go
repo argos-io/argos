@@ -2,11 +2,14 @@ package jwt_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +20,8 @@ import (
 
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/plugin/security/jwt"
 )
@@ -527,5 +532,165 @@ func TestJWTHMACSecretRequiresHSAlgorithm(t *testing.T) {
 	}
 	if id, err := auth.Authenticate(t.Context(), bearer(signed)); err != nil || id.Subject != "svc" {
 		t.Fatalf("HS256 auth failed: id=%+v err=%v", id, err)
+	}
+}
+
+type jwtTestStream struct {
+	ctx  context.Context
+	meta message.Metadata
+}
+
+func (s *jwtTestStream) Context() context.Context         { return s.ctx }
+func (s *jwtTestStream) Meta() message.Metadata           { return s.meta }
+func (s *jwtTestStream) Session() message.SessionView     { return nil }
+func (s *jwtTestStream) Send(*message.Envelope) error     { return nil }
+func (s *jwtTestStream) Recv() (*message.Envelope, error) { return nil, nil }
+func (s *jwtTestStream) CloseSend() error                 { return nil }
+
+func TestJWTHardeningMaxBytesIssuedAtAlgPinWeakRSAReloadSwitchAndDelegationStrip(t *testing.T) {
+	t.Parallel()
+
+	// 1. Weak RSA key (< 2048 bits) rejected in static config and skipped/rejected in JWKS.
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jwt.NewAuthenticator(jwt.WithStaticKey("w", &weakRSA.PublicKey)); errors.CodeOf(err) != errors.CodeInvalidArgument {
+		t.Fatalf("expected weak 1024-bit static RSA key rejected with InvalidArgument, got %v", err)
+	}
+	stubWeak := newJWKSStub()
+	stubWeak.setKeys(t, "weak.test", rsaToJWK("w", &weakRSA.PublicKey))
+	weakAuth, err := jwt.NewAuthenticator(
+		jwt.WithJWKSURL("https://weak.test/jwks"),
+		jwt.WithHTTPClient(&http.Client{Transport: stubWeak}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := weakAuth.RefreshJWKS(t.Context()); errors.CodeOf(err) != errors.CodeUnavailable {
+		t.Fatalf("expected JWKS with only 1024-bit RSA key rejected, got %v", err)
+	}
+
+	// 2. JWK alg mismatch rejected (JWK specifies RS256, token signed with RS512 even when RS512 is in allowed_algs).
+	strongRSA, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubAlg := newJWKSStub()
+	stubAlg.setKeys(t, "alg.test", rsaToJWK("rsa-rs256", &strongRSA.PublicKey))
+	algAuth, err := jwt.NewAuthenticator(
+		jwt.WithJWKSURL("https://alg.test/jwks"),
+		jwt.WithHTTPClient(&http.Client{Transport: stubAlg}),
+		jwt.WithMaxTokenBytes(512),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs512Tok := jwtlib.NewWithClaims(jwtlib.SigningMethodRS512, jwtlib.MapClaims{
+		"sub": "alice",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	rs512Tok.Header["kid"] = "rsa-rs256"
+	rs512Str, err := rs512Tok.SignedString(strongRSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := algAuth.Authenticate(t.Context(), bearer(rs512Str)); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected JWK alg mismatch (RS512 vs RS256) rejected, got %v", err)
+	}
+
+	// 3. MaxTokenBytes enforced before parsing.
+	ed := newEdKey(t)
+	sizeAuth, err := jwt.NewAuthenticator(jwt.WithStaticKey("k", ed.pub), jwt.WithMaxTokenBytes(128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigTok := signEd(t, ed, "k", jwtlib.MapClaims{"sub": "u", "pad": strings.Repeat("x", 200)})
+	if _, err := sizeAuth.Authenticate(t.Context(), bearer(bigTok)); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected oversized JWT rejected with CodeUnauthenticated, got %v", err)
+	}
+
+	// 4. WithIssuedAt() rejects tokens issued in the future.
+	now := time.Unix(1_770_000_000, 0)
+	iatAuth, err := jwt.NewAuthenticator(
+		jwt.WithStaticKey("k", ed.pub),
+		jwt.WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureIAT := signEd(t, ed, "k", jwtlib.MapClaims{
+		"sub": "u",
+		"iat": now.Add(5 * time.Minute).Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+	})
+	if _, err := iatAuth.Authenticate(t.Context(), bearer(futureIAT)); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected future iat token rejected, got %v", err)
+	}
+
+	// 5. Reload switches cleanly HMAC -> JWKS (clearing omitted hmac_secret/issuer/audiences) and JWKS -> HMAC.
+	stubSwitch := newJWKSStub()
+	stubSwitch.setKeys(t, "switch.test", edToJWK("ed1", ed.pub))
+	swAuth, err := jwt.NewFromConfig(t.Context(), config.NewMapDecoder(map[string]any{
+		"hmac_secret":  "initial-hmac-secret",
+		"allowed_algs": []string{"HS256"},
+		"issuer":       "old-iss",
+		"audiences":    []string{"old-aud"},
+	}), jwt.WithHTTPClient(&http.Client{Transport: stubSwitch}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := swAuth.Reload(t.Context(), config.NewMapDecoder(map[string]any{
+		"jwks_url": "https://switch.test/jwks",
+	})); err != nil {
+		t.Fatalf("Reload HMAC -> JWKS failed: %v", err)
+	}
+	// Token without old-iss/old-aud verified via JWKS succeeds; old HMAC token fails!
+	if _, err := swAuth.Authenticate(t.Context(), bearer(signEd(t, ed, "ed1", jwtlib.MapClaims{"sub": "u-jwks"}))); err != nil {
+		t.Fatalf("JWKS auth after HMAC->JWKS reload failed: %v", err)
+	}
+	oldHMACTok, _ := jwtlib.NewWithClaims(jwtlib.SigningMethodHS256, jwtlib.MapClaims{
+		"sub": "u", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte("initial-hmac-secret"))
+	if _, err := swAuth.Authenticate(t.Context(), bearer(oldHMACTok)); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("old HMAC secret must be cleared after reload to JWKS, got %v", err)
+	}
+	// Switch back JWKS -> HMAC!
+	if err := swAuth.Reload(t.Context(), config.NewMapDecoder(map[string]any{
+		"hmac_secret":  "new-hmac-secret",
+		"allowed_algs": []string{"HS256"},
+	})); err != nil {
+		t.Fatalf("Reload JWKS -> HMAC failed: %v", err)
+	}
+	if swAuth.Inspect().(map[string]any)["jwks_cached_kids"] != 0 {
+		t.Fatalf("cached JWKS keys must be cleared on JWKS -> HMAC reload")
+	}
+
+	// 6. ServerInterceptor strips untrusted inbound x-delegated-by headers on Unary and Stream.
+	delAuth, err := jwt.NewAuthenticator(jwt.WithStaticKey("k", ed.pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validEdTok := signEd(t, ed, "k", jwtlib.MapClaims{"sub": "svc-1", "act": map[string]any{"sub": "real-alice"}})
+	itc := jwt.ServerInterceptor(delAuth)
+	var sawUnaryHdr, sawStreamHdr string
+	_, err = itc.WrapUnary(func(_ context.Context, req *message.Envelope) (*message.Envelope, error) {
+		sawUnaryHdr = req.Meta.Get(jwt.DelegationHeader)
+		return &message.Envelope{}, nil
+	})(t.Context(), &message.Envelope{
+		Meta: message.Metadata{"authorization": {"Bearer " + validEdTok}, "x-delegated-by": {"spoofed-mallory"}},
+	})
+	if err != nil || sawUnaryHdr != "" {
+		t.Fatalf("expected mismatched x-delegated-by stripped on Unary, saw=%q err=%v", sawUnaryHdr, err)
+	}
+	err = itc.WrapStream(func(_ context.Context, s pipeline.Stream) error {
+		sawStreamHdr = s.Meta().Get(jwt.DelegationHeader)
+		return nil
+	})(t.Context(), &jwtTestStream{
+		ctx:  t.Context(),
+		meta: message.Metadata{"authorization": {"Bearer " + validEdTok}, "x-delegated-by": {"spoofed-mallory"}},
+	})
+	if err != nil || sawStreamHdr != "" {
+		t.Fatalf("expected mismatched x-delegated-by stripped on Stream, saw=%q err=%v", sawStreamHdr, err)
 	}
 }

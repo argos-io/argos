@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/argos-io/argos/core/errors"
@@ -69,9 +70,12 @@ func NewRegistry(opts ...Option) *Registry {
 }
 
 func (r *Registry) Resolve(ctx context.Context, target string) ([]naming.Endpoint, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	host, port := r.splitTarget(target)
-	if host == "" {
-		return nil, errors.New(errors.CodeInvalidArgument, "DNS target host cannot be empty")
+	if host == "" || strings.ContainsAny(host, "[]") {
+		return nil, errors.New(errors.CodeInvalidArgument, "DNS target host cannot be empty or contain unparsed brackets")
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
@@ -91,6 +95,9 @@ func (r *Registry) Resolve(ctx context.Context, target string) ([]naming.Endpoin
 }
 
 func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Event, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	initial, err := r.Resolve(ctx, target)
 	if err != nil {
 		return nil, err
@@ -132,8 +139,15 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 }
 
 func (r *Registry) splitTarget(target string) (string, string) {
+	target = strings.TrimSpace(target)
+	if strings.HasPrefix(target, "[") && strings.HasSuffix(target, "]") {
+		return target[1 : len(target)-1], r.defaultPort
+	}
 	host, port, err := net.SplitHostPort(target)
 	if err == nil {
+		if port == "" {
+			port = r.defaultPort
+		}
 		return host, port
 	}
 	return target, r.defaultPort

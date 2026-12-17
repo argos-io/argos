@@ -83,15 +83,79 @@ func TestClientCloseDoesNotBlockOnUnresponsiveServer(t *testing.T) {
 
 	cli := httptransport.NewClientTransport(httptransport.WithForceH2C(true))
 	defer cli.Close(context.Background())
+
+	// 1. Open POST without CloseWrite
 	cs, err := cli.OpenByteStream(context.Background(), transport.Target{Address: srv.Addr()}, transport.StreamHead{Path: "/hang"})
 	if err != nil {
-		t.Fatalf("OpenByteStream: %v", err)
+		t.Fatalf("OpenByteStream POST: %v", err)
 	}
 	_, _ = cs.Writer().Write([]byte("x"))
 	<-entered
 	if err := cs.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+		t.Fatalf("Close POST: %v", err)
 	}
+
+	// 2. GET (pw == nil) with context.Background() must not hang in Close
+	csGet, err := cli.OpenByteStream(context.Background(), transport.Target{Address: srv.Addr()}, transport.StreamHead{Method: "GET", Path: "/hang-get"})
+	if err != nil {
+		t.Fatalf("OpenByteStream GET: %v", err)
+	}
+	<-entered
+	if err := csGet.Close(); err != nil {
+		t.Fatalf("Close GET: %v", err)
+	}
+
+	// 3. POST after CloseWrite (writeClosed == true) with context.Background() must not hang in Close
+	csCW, err := cli.OpenByteStream(context.Background(), transport.Target{Address: srv.Addr()}, transport.StreamHead{Path: "/hang-cw"})
+	if err != nil {
+		t.Fatalf("OpenByteStream CloseWrite: %v", err)
+	}
+	_, _ = csCW.Writer().Write([]byte("x"))
+	_ = csCW.CloseWrite()
+	<-entered
+	if err := csCW.Close(); err != nil {
+		t.Fatalf("Close after CloseWrite: %v", err)
+	}
+}
+
+func TestEarlyResponseObserverAndStatusAttrFallback(t *testing.T) {
+	t.Parallel()
+	srv, err := httptransport.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		_ = srv.Serve(ctx, func(hctx context.Context, bs transport.ByteStream) {
+			_ = bs.WriteHead(hctx, transport.StreamHead{
+				Attrs: map[string]string{"status": "418"},
+			})
+			_ = bs.Flush()
+			_, _ = io.Copy(io.Discard, bs.Reader())
+		})
+	}()
+	defer srv.Close(context.Background())
+
+	cli := httptransport.NewClientTransport(httptransport.WithForceH2C(true))
+	defer cli.Close(context.Background())
+	cs, err := cli.OpenByteStream(ctx, transport.Target{Address: srv.Addr()}, transport.StreamHead{Path: "/teapot"})
+	if err != nil {
+		t.Fatalf("OpenByteStream: %v", err)
+	}
+	defer cs.Close()
+
+	ero, ok := cs.(transport.EarlyResponseObserver)
+	if !ok {
+		t.Fatalf("expected httpClientByteStream to implement EarlyResponseObserver")
+	}
+	if head := cs.Head(); head.Attrs["http.status"] != "418" {
+		t.Fatalf("expected status fallback 418, got %+v", head.Attrs)
+	}
+	if !ero.ResponseReady() {
+		t.Fatalf("expected ResponseReady() == true after response headers arrived")
+	}
+	_ = cs.CloseWrite()
 }
 
 // TestClientContextCancelNotRetryableUnavailable verifies caller cancellation

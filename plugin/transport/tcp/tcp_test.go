@@ -2,10 +2,16 @@ package tcptransport_test
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/argos-io/argos/core/app"
+	"github.com/argos-io/argos/core/config"
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/transport"
 	tcptransport "github.com/argos-io/argos/plugin/transport/tcp"
 	"github.com/argos-io/argos/testing/argostest"
@@ -177,3 +183,110 @@ func TestCloseGracefulWaitsForHandlers(t *testing.T) {
 		t.Fatalf("client second Close: %v", err)
 	}
 }
+
+func TestTCPDescriptorConfigSchemaAppLifecycleAndConformance(t *testing.T) {
+	t.Parallel()
+
+	desc := tcptransport.Descriptor()
+	if desc.Ref.Kind != plugin.KindTransport || desc.Ref.Name != "tcp" {
+		t.Fatalf("unexpected Descriptor Ref: %+v", desc.Ref)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(desc.ConfigSchema, &schema); err != nil {
+		t.Fatalf("invalid ConfigSchema JSON: %v", err)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, key := range []string{"network", "listen_addr"} {
+		if _, ok := props[key]; !ok {
+			t.Fatalf("ConfigSchema missing property %q", key)
+		}
+	}
+
+	// Reject unsupported networks and non-string addresses.
+	for _, bad := range []map[string]any{
+		{"network": "udp"},
+		{"network": 123},
+		{"listen_addr": 8080},
+	} {
+		if _, err := desc.New(t.Context(), config.NewMapDecoder(bad), nil); errors.CodeOf(err) != errors.CodeInvalidArgument {
+			t.Fatalf("expected CodeInvalidArgument for %v, got %v", bad, err)
+		}
+	}
+
+	// Managed Descriptor instance passes ByteTransport conformance for both TCP and UDS.
+	t.Run("DescriptorTCPConformance", func(t *testing.T) {
+		t.Parallel()
+		argostest.VerifyByteTransport(t, func(t *testing.T) (transport.ServerTransport, transport.ClientTransport, transport.Target, func()) {
+			inst, err := desc.New(t.Context(), config.NewMapDecoder(map[string]any{
+				"network":     "tcp",
+				"listen_addr": "127.0.0.1:0",
+			}), nil)
+			if err != nil {
+				t.Fatalf("Descriptor.New: %v", err)
+			}
+			tr := inst.(*tcptransport.Transport)
+			if err := tr.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			return tr, tr, transport.Target{Network: "tcp", Address: tr.Addr()}, func() {
+				_ = tr.Stop(context.Background())
+			}
+		})
+	})
+
+	t.Run("DescriptorUDSConformance", func(t *testing.T) {
+		t.Parallel()
+		argostest.VerifyByteTransport(t, func(t *testing.T) (transport.ServerTransport, transport.ClientTransport, transport.Target, func()) {
+			sock := filepath.Join(t.TempDir(), "managed.sock")
+			inst, err := desc.New(t.Context(), config.NewMapDecoder(map[string]any{
+				"network":     "unix",
+				"listen_addr": sock,
+			}), nil)
+			if err != nil {
+				t.Fatalf("Descriptor.New: %v", err)
+			}
+			tr := inst.(*tcptransport.Transport)
+			if err := tr.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			return tr, tr, transport.Target{Network: "unix", Address: tr.Addr()}, func() {
+				_ = tr.Stop(context.Background())
+			}
+		})
+	})
+
+	// App.FromConfig + Catalog lifecycle & Inspect("network", "addr").
+	cat := plugin.NewCatalog()
+	if err := cat.Register(desc); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.NewStore()
+	cfg.SetDefault("transport.tcp.network", "tcp")
+	cfg.SetDefault("transport.tcp.listen_addr", "127.0.0.1:0")
+
+	a := app.FromConfig(cfg,
+		app.WithCatalog(cat),
+		app.WithEnabledPlugins(desc.Ref),
+	)
+	if err := a.Start(t.Context()); err != nil {
+		t.Fatalf("App.Start: %v", err)
+	}
+	inst, ok := a.Resolve(desc.Ref)
+	if !ok {
+		t.Fatal("missing resolved transport/tcp instance")
+	}
+	tr := inst.(*tcptransport.Transport)
+	details := tr.Inspect().(map[string]any)
+	boundAddr, _ := details["addr"].(string)
+	if details["network"] != "tcp" || boundAddr == "" || strings.HasSuffix(boundAddr, ":0") {
+		t.Fatalf("expected network=tcp and bound ephemeral addr in Inspect(), got %+v", details)
+	}
+	if err := a.Shutdown(t.Context()); err != nil {
+		t.Fatalf("App.Shutdown: %v", err)
+	}
+	// Stopper closed the listener so subsequent dials fail.
+	if _, err := tr.OpenByteStream(t.Context(), transport.Target{Network: "tcp", Address: boundAddr}, transport.StreamHead{}); err == nil {
+		t.Fatal("expected dial to fail after App.Shutdown closed TCP listener")
+	}
+}
+

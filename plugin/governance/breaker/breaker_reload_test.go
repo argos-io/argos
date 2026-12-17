@@ -164,9 +164,44 @@ func TestBreakerCallerCancellationIsNeutralSynctest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cancelled probe leaked its slot: %v", err)
 		}
-		rec(nil)
+		// Canceling via Acquire record callback (both raw context.Canceled and canonical CodeCanceled)
+		// must also release the half-open probe slot cleanly without closing or re-opening!
+		rec(context.Canceled)
+		if got := br.StateOf(key); got != breaker.StateHalfOpen {
+			t.Fatalf("Acquire record(context.Canceled) must keep half_open, got %s", got)
+		}
+		rec2, err := br.Acquire(key)
+		if err != nil {
+			t.Fatalf("probe slot not released after Acquire context.Canceled: %v", err)
+		}
+		rec2(errors.New(errors.CodeCanceled, "upstream canceled"))
+		if got := br.StateOf(key); got != breaker.StateHalfOpen {
+			t.Fatalf("Acquire record(CodeCanceled) must keep half_open, got %s", got)
+		}
+
+		// Record(key, canceled) is likewise neutral in both HalfOpen and Closed.
+		if err := br.Allow(key); err != nil {
+			t.Fatalf("Allow after neutral probe release failed: %v", err)
+		}
+		br.Record(key, errors.New(errors.CodeCanceled, "caller canceled"))
+		if got := br.StateOf(key); got != breaker.StateHalfOpen {
+			t.Fatalf("Record(CodeCanceled) must keep half_open, got %s", got)
+		}
+
+		recFinal, err := br.Acquire(key)
+		if err != nil {
+			t.Fatalf("final probe Acquire failed: %v", err)
+		}
+		recFinal(nil)
 		if got := br.StateOf(key); got != breaker.StateClosed {
 			t.Fatalf("expected closed, got %s", got)
+		}
+
+		br.Record(key, context.Canceled)
+		br.Record(key, errors.New(errors.CodeCanceled, "canceled"))
+		snapAfter := br.Inspect().(map[string]any)["circuits"].(map[string]breaker.CircuitSnapshot)
+		if s := snapAfter[key]; s.Requests != 0 || s.Failures != 0 {
+			t.Fatalf("Record cancellations while closed must not count samples, got %+v", s)
 		}
 	})
 }

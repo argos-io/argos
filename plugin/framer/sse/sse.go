@@ -15,6 +15,19 @@ type Framer struct{}
 
 func (Framer) Name() string { return "sse" }
 
+// ReadByteStreamPacket locks single-session ByteStreams across multi-line event
+// reads when supported so concurrent streams cannot interleave bytes.
+func (f Framer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
+	if lr, ok := bs.(interface {
+		WithLockedReader(func(io.Reader) (*transport.Packet, error)) (*transport.Packet, error)
+	}); ok {
+		return lr.WithLockedReader(func(r io.Reader) (*transport.Packet, error) {
+			return f.ReadPacket(r, maxBytes)
+		})
+	}
+	return f.ReadPacket(bs.Reader(), maxBytes)
+}
+
 func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	if maxBytes <= 0 {
 		maxBytes = transport.DefaultMaxRecvMsgSize
@@ -43,16 +56,16 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 		}
 	}
 
-	processLine := func(rawLine string) bool {
+	processLine := func(rawLine string) (done bool, isKeepalive bool) {
 		rawLine = strings.TrimSuffix(rawLine, "\r")
 		if rawLine == "" {
 			if hasField {
-				return true
+				return true, false
 			}
-			return false
+			return false, true
 		}
 		if strings.HasPrefix(rawLine, ":") {
-			return false
+			return false, true
 		}
 		field, val, hasColon := strings.Cut(rawLine, ":")
 		if hasColon {
@@ -69,36 +82,65 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 			dataLines = append(dataLines, val)
 			hasField = true
 		}
-		return false
+		return false, false
 	}
 
 	skipLF := false
+	br, hasByteRd := r.(io.ByteReader)
 	for {
-		n, err := r.Read(one[:])
+		var (
+			b   byte
+			n   int
+			err error
+		)
+		if hasByteRd {
+			b, err = br.ReadByte()
+			if err == nil {
+				n = 1
+			}
+		} else {
+			n, err = r.Read(one[:])
+			b = one[0]
+		}
 		if n > 0 {
+			if skipLF {
+				skipLF = false
+				if b == '\n' {
+					// Second half of a CRLF terminator already processed.
+					if hasField {
+						totalRead++
+						if totalRead > maxBytes {
+							return nil, errors.Newf(errors.CodeResourceExhausted,
+								"sse event exceeded max size %d", maxBytes).
+								WithDomain(errors.DomainProtocol)
+						}
+					}
+					continue
+				}
+			}
 			totalRead++
 			if totalRead > maxBytes {
 				return nil, errors.Newf(errors.CodeResourceExhausted,
 					"sse event exceeded max size %d", maxBytes).
 					WithDomain(errors.DomainProtocol)
 			}
-			b := one[0]
-			if skipLF {
-				skipLF = false
-				if b == '\n' {
-					// Second half of a CRLF terminator already processed.
-					continue
-				}
-			}
 			if b == '\n' || b == '\r' {
 				// SSE terminates lines on CRLF, lone CR or lone LF.
 				skipLF = b == '\r'
-				done := processLine(string(line))
+				done, isKeepalive := processLine(string(line))
 				line = line[:0]
 				if done {
 					return flushEvent(), nil
 				}
+				if !hasField && isKeepalive {
+					totalRead = 0
+				}
 				continue
+			}
+			if len(line)+1 > maxBytes {
+				return nil, errors.Newf(errors.CodeResourceExhausted,
+					"sse line exceeded max size %d", maxBytes).
+					WithDomain(errors.DomainProtocol)
 			}
 			line = append(line, b)
 		}
@@ -133,32 +175,57 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 	}
 
 	var buf bytes.Buffer
+	appendBounded := func(parts ...[]byte) error {
+		add := 0
+		for _, p := range parts {
+			add += len(p)
+		}
+		if buf.Len()+add > maxBytes {
+			return errors.Newf(errors.CodeResourceExhausted,
+				"sse outgoing frame exceeds max size %d", maxBytes).
+				WithDomain(errors.DomainProtocol)
+		}
+		for _, p := range parts {
+			buf.Write(p)
+		}
+		return nil
+	}
+
 	if ev := pkt.Attrs["sse.event"]; ev != "" {
-		buf.WriteString("event: ")
-		buf.WriteString(sanitizeField(ev))
-		buf.WriteByte('\n')
+		if err := appendBounded([]byte("event: "), []byte(sanitizeField(ev)), []byte{'\n'}); err != nil {
+			return err
+		}
 	}
 	if id := pkt.Attrs["sse.id"]; id != "" {
-		buf.WriteString("id: ")
-		buf.WriteString(sanitizeField(id))
-		buf.WriteByte('\n')
+		if err := appendBounded([]byte("id: "), []byte(sanitizeField(id)), []byte{'\n'}); err != nil {
+			return err
+		}
 	}
 
-	// SSE terminates lines on CRLF, lone CR or LF; split on all three so a
-	// payload can never inject extra fields or prematurely end the event.
-	for _, ln := range splitLines(string(pkt.Payload)) {
-		buf.WriteString("data: ")
-		buf.WriteString(ln)
-		buf.WriteByte('\n')
+	// Stream-scan CRLF, lone CR, or LF line terminators incrementally without
+	// strings.Split or full-payload copies, checking maxBytes on every line.
+	p := pkt.Payload
+	start := 0
+	for i := 0; i < len(p); {
+		if p[i] == '\r' || p[i] == '\n' {
+			if err := appendBounded([]byte("data: "), p[start:i], []byte{'\n'}); err != nil {
+				return err
+			}
+			if p[i] == '\r' && i+1 < len(p) && p[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			start = i
+			continue
+		}
+		i++
 	}
-	buf.WriteByte('\n')
+	if err := appendBounded([]byte("data: "), p[start:], []byte{'\n', '\n'}); err != nil {
+		return err
+	}
 
 	out := buf.Bytes()
-	if maxBytes > 0 && len(out) > maxBytes*2+1024 {
-		return errors.Newf(errors.CodeResourceExhausted,
-			"sse encoded frame exceeds max bounds").
-			WithDomain(errors.DomainProtocol)
-	}
 	for len(out) > 0 {
 		n, err := w.Write(out)
 		if err != nil {
@@ -179,10 +246,3 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 var fieldSanitizer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
 
 func sanitizeField(v string) string { return fieldSanitizer.Replace(v) }
-
-// splitLines splits s on CRLF, CR or LF line terminators.
-func splitLines(s string) []string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.Split(s, "\n")
-}
