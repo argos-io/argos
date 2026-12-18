@@ -59,6 +59,7 @@ type Instance interface{}
 type Starter interface{ Start(ctx context.Context) error }
 type ReadyChecker interface{ Ready(ctx context.Context) error }
 type Reloader interface{ Reload(ctx context.Context, cfg config.Decoder) error }
+type Drainer interface{ Drain(ctx context.Context) error }
 type Stopper interface{ Stop(ctx context.Context) error }
 type Inspector interface{ Inspect() any }
 
@@ -116,10 +117,16 @@ flowchart TD
     S2 --> S3["PreDrainWait (等待上游客户端感知摘流窗口)"]
     S3 --> S4["StopAccept (ServerTransport 停止接收新流 / MQ 停止拉取新消息)"]
     S4 --> S5["DrainInFlight (等待所有在途 Unary / Stream / Delivery 完成)"]
-    S5 -->|"全部完成 或 DrainTimeout 到期 (强制关闭残余活跃流)"| S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop 含工厂创建的 Filter)"]
+    S5 --> D["等待 Serve 退出；在剩余预算内逆 DAG 调用 Drainer.Drain"]
+    D --> C["关闭 Managed Client，再停止 Factory Filter"]
+    C --> S6["ReverseStop (按插件 DAG 逆序调用 Stopper.Stop)"]
     S6 --> S7["FlushTelemetry (强制 Flush OTel Traces/Metrics/Logs)"]
     S7 --> S8["Stopped (释放全部资源并返回)"]
 ```
+
+**升级注意**：与 Starter、Stopper 一样，App 自动识别插件已有的 `Drain(context.Context) error` 方法。请核查第三方插件的同名方法。由 WithServers 直接托管的同一 Server 不会再作为插件重复排空。仅优雅停机执行插件 Drain；启动失败仍按回滚逻辑释放资源。
+
+`WithDrainTimings` 的排空预算（默认 5s）在 PreDrainWait 后开始，Server 排空、Serve 退出与所有插件 Drain 共享，且受 Shutdown 调用方期限限制。Drain 先停止本组件接收新任务，完成已接收任务；依赖由 Stop 释放。组件必须响应取消，不得从回调重入 App 生命周期。普通错误保留首错并继续，预算耗尽则跳过余下排空，仍使用 Shutdown 的原始上下文清理资源。框架不会强杀不遵守 ctx 的回调。
 
 > **确定性验证保证**：上述停机时序（包括 `PreDrainWait`、`DrainTimeout` 到期强制关闭残余活跃连接与在途取消）在测试中通过 Go 1.27 `testing/synctest` 以虚拟时间精确覆盖，零等待抖动。
 

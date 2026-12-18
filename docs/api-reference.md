@@ -13,7 +13,7 @@
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
 | `core/errors` | `Code`、`Domain`、`Detail`、`Error` | `CodeOK` ~ `CodeUnauthenticated`（16 个规范码对齐 gRPC/Connect）、`DomainFramework`、`DomainProtocol`、`DomainBusiness`、`New`、`Newf`、`Wrap`、`From`、`CodeOf`、`IsRetryable`、`ParseCode`、`PublicMessage`、`IsOpaque`、`Sanitize` |
-| `core/message` | `Pattern`、`Metadata`、`SessionView`、`Delivery`、`NackOptions`、`Envelope` | `PatternUnary` / `PatternOneWay` / `PatternServerStream` / `PatternClientStream` / `PatternBidiStream`、`EnsureMetadata` |
+| `core/message` | `Pattern`、`Metadata`、`SessionView`、`Delivery`、`DeferredDeliverySource`、`DeferrableDelivery`、`DeferredDelivery`、`NackOptions`、`Envelope` | `PatternUnary` / `PatternOneWay` / `PatternServerStream` / `PatternClientStream` / `PatternBidiStream`、`EnsureMetadata` |
 | `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry`、`(*Operation).IsPotentiallyDestructiveForAgent` |
 | `core/security` | `PrincipalType`、`Identity`、`Action`（含 `Idempotent`）、`Authenticator`、`Authorizer`、`Redactor` | `PrincipalAnonymous` / `PrincipalHuman` / `PrincipalService` / `PrincipalAgent`、`WithIdentity`、`IdentityFromContext` |
 
@@ -45,7 +45,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数 |
 | :--- | :--- | :--- |
-| `core/server` | `Option`、`Server`（支持 `OneWay` 与解码异常对未决 `message.Delivery` 的自动 `Ack`/`Nack`/`DeadLetter` 结算） | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
+| `core/server` | `Option`、`DeferredDeliveryOptions`、`Server`（支持 `OneWay` 与解码异常对未决 `message.Delivery` 的自动 `Ack`/`Nack`/`DeadLetter` 结算） | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithDeferredDelivery`、`DeferDelivery(ctx)`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
 | `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`(*Client).Close`、`WithStreamSpec`、`CloseStream`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
 | `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`DefaultMaxConcurrentRequestsPerConn`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithMaxConcurrentRequestsPerConn`、`WithClassifier`、`WithLogger`、`WithExposeInternalErrors` |
 
@@ -53,7 +53,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/plugin` | `Kind`、`Ref`、`Instance`、`Resolver`、`Factory`、`Descriptor`、`Catalog`<br>生命周期/扩展：`Starter`、`ReadyChecker`、`Reloader`、`Stopper`、`Inspector`、`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` | `KindTransport`/`Framer`/`Codec`/`Serializer`/`Compressor`/`Interceptor`/`Filter`/`Registry`/`Router`/`LoadBalancer`/`ConfigSource`/`Telemetry`/`Security`/`Admin`、`NewCatalog`、`TopoSort` |
+| `core/plugin` | `Kind`、`Ref`、`Instance`、`Resolver`、`Factory`、`Descriptor`、`Catalog`<br>生命周期/扩展：`Starter`、`ReadyChecker`、`Reloader`、`Drainer`、`Stopper`、`Inspector`、`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` | `KindTransport`/`Framer`/`Codec`/`Serializer`/`Compressor`/`Interceptor`/`Filter`/`Registry`/`Router`/`LoadBalancer`/`ConfigSource`/`Telemetry`/`Security`/`Admin`、`NewCatalog`、`TopoSort` |
 | `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`（仅注册不隐式切白名单）、`WithEnabledPlugins`（白名单过滤并自动拉起传递 `DependsOn` 依赖）、`WithPluginInstance`（预绑定实例与 `WithEnabledPlugins` 正交叠加）、`WithServers`、`WithClient`（借用）、`WithManagedClient`（接管资源）、`RegisterDescriptorFields`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
 
 ---
@@ -116,4 +116,4 @@
 | 内存 Broker | `NewMemBusBroker()` | 支持 Pub/Sub、Consumer Group、`Ack`/`Nack(Requeue,DelayMS)`/`Extend`/`DeadLetter` 与 `WaitSubscriber` |
 | 故障注入 | `NewFaultInterceptor(rules ...FaultRule)` | 按 Service/Method 注入固定延迟、可重试错误或 `FailFirst` 次数故障 |
 | 录制回放 | `NewRecordInterceptor(out, redactor, sensitiveByMethod)`、`LoadRecordings(r)`、`ReplayHandler(entries)` | 自动执行 PII 脱敏的 NDJSON 流量录制与离线确定性回放 |
-| 一致性套件 | `VerifyByteTransport`、`VerifyPacketTransport`、`VerifyFramer`、`VerifyCodec`、`VerifySerializer`、`VerifyCompressor` | 任何传输/帧/协议/序列化/压缩插件的自动化验收测试矩阵 |
+| 一致性套件 | `VerifyByteTransport`、`VerifyPacketTransport`、`VerifyDeferredDelivery`、`VerifyFramer`、`VerifyCodec`、`VerifySerializer`、`VerifyCompressor` | 任何传输/帧/协议/序列化/压缩插件的自动化验收测试矩阵 |

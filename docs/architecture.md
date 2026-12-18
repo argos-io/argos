@@ -608,3 +608,7 @@ argos/
 │   └── interop/                    # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
 └── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 示例工程
 ```
+
+### 异步工作边界
+
+业务自行决定执行模型。普通 PacketStream 的单并发限制约束 Handler 链，不约束脱离请求的任务。Server 持有显式移交的 MQ 结算责任直至完成或失效；App 在 Server 排空后按逆 DAG 调用插件 Drainer，再关闭托管客户端、工厂 Filter 和插件。详见 [ADR-0013](adr/0013-background-drain-and-handoff.md) 与 [异步处理指南](developer-guide.md#异步处理与消息结算)。

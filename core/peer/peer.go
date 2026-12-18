@@ -344,7 +344,8 @@ func (s *peerLockedWriteStream) WriteTrailers(trailers message.Metadata) error {
 }
 
 // Run performs optional protocol handshake and processes inbound requests & correlated responses
-// until ctx cancels or ps closes/errors.
+// until ctx cancels or ps closes/errors. Inbound handlers may run concurrently;
+// correlation matches responses, not handler execution or completion order.
 func (p *Peer) Run(ctx context.Context) error {
 	if p.ps == nil || p.proto == nil {
 		err := errors.New(errors.CodeInvalidArgument, "peer requires non-nil PacketStream and Protocol")

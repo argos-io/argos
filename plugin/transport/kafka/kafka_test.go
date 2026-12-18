@@ -93,6 +93,7 @@ func TestKafkaCloudEventsDeliveryAndDeadLetter(t *testing.T) {
 	}
 
 	srv := server.New(
+		server.WithDeferredDelivery(server.DeferredDeliveryOptions{MaxPending: 2, MaxWait: 10 * time.Second, SettleTimeout: 3 * time.Second}),
 		server.WithTransports(st),
 		server.WithProtocols(proto),
 	)
@@ -112,8 +113,17 @@ func TestKafkaCloudEventsDeliveryAndDeadLetter(t *testing.T) {
 
 	var attempts atomic.Int32
 	processedCh := make(chan string, 4)
+	handoff := make(chan message.DeferredDelivery, 1)
 	if err := srv.RegisterUnary(oneWayOp, func(ctx context.Context, req *message.Envelope) (*message.Envelope, error) {
 		ev := req.Body.(*orderEvent)
+		if ev.OrderID == "deferred" {
+			d, err := server.DeferDelivery(ctx)
+			if err != nil {
+				t.Errorf("defer: %v", err)
+			}
+			handoff <- d
+			return nil, err
+		}
 		if ev.Poison {
 			if err := req.Delivery.DeadLetter(ctx, stderrors.New("kafka-poison")); err != nil {
 				t.Errorf("DeadLetter failed: %v", err)
@@ -199,6 +209,8 @@ func TestKafkaCloudEventsDeliveryAndDeadLetter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPacket from DLQ failed: %v", err)
 	}
+	sendEvent(orderEvent{OrderID: "deferred"})
+	argostest.VerifyDeferredDelivery(t, handoff)
 	if dlqPkt.Headers.Get("argos-dlq-reason") != "kafka-poison" {
 		t.Fatalf("unexpected Kafka DLQ reason: %q", dlqPkt.Headers.Get("argos-dlq-reason"))
 	}

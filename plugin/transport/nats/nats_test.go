@@ -100,6 +100,7 @@ func TestNATSJetStreamDeliveryAndDeadLetter(t *testing.T) {
 	}
 
 	srv := server.New(
+		server.WithDeferredDelivery(server.DeferredDeliveryOptions{MaxPending: 2, MaxWait: 10 * time.Second, SettleTimeout: 3 * time.Second}),
 		server.WithTransports(st),
 		server.WithProtocols(proto),
 	)
@@ -119,8 +120,17 @@ func TestNATSJetStreamDeliveryAndDeadLetter(t *testing.T) {
 
 	var attempts atomic.Int32
 	processedCh := make(chan string, 4)
+	handoff := make(chan message.DeferredDelivery, 1)
 	if err := srv.RegisterUnary(oneWayOp, func(ctx context.Context, req *message.Envelope) (*message.Envelope, error) {
 		ev := req.Body.(*orderEvent)
+		if ev.OrderID == "deferred" {
+			d, err := server.DeferDelivery(ctx)
+			if err != nil {
+				t.Errorf("defer: %v", err)
+			}
+			handoff <- d
+			return nil, err
+		}
 		if ev.Poison {
 			if err := req.Delivery.DeadLetter(ctx, stderrors.New("poison-order")); err != nil {
 				t.Errorf("DeadLetter failed: %v", err)
@@ -228,6 +238,8 @@ func TestNATSJetStreamDeliveryAndDeadLetter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPacket on DLQ failed: %v", err)
 	}
+	sendEvent(orderEvent{OrderID: "deferred"})
+	argostest.VerifyDeferredDelivery(t, handoff)
 	if dlqPkt.Headers.Get("argos-dlq-reason") != "poison-order" {
 		t.Fatalf("unexpected DLQ reason header: %q", dlqPkt.Headers.Get("argos-dlq-reason"))
 	}

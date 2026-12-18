@@ -41,7 +41,13 @@ func TestMetadataAndEnvelopeCloneIsolation(t *testing.T) {
 	if env.FullMethod() != "/order.v1.OrderService/GetOrder" {
 		t.Fatalf("unexpected FullMethod %q", env.FullMethod())
 	}
+	env.Body = new(int)
+	env.Session = &struct{ message.SessionView }{}
+	env.Delivery = &struct{ message.Delivery }{}
 	cp := env.Clone()
+	if cp.Body != env.Body || cp.Session != env.Session || cp.Delivery != env.Delivery {
+		t.Fatal("Clone must preserve shared references")
+	}
 	cp.Meta.Set("x-trace-id", "changed")
 	cp.Raw[0] = 'X'
 	if env.Meta.Get("x-trace-id") != "t1" || !bytes.Equal(env.Raw, []byte("raw-payload")) {

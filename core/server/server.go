@@ -132,7 +132,10 @@ func WithHandshakeTimeout(d time.Duration) Option {
 const DefaultMaxConcurrentRequestsPerConn = 1024
 
 // WithMaxConcurrentRequestsPerConn bounds concurrently executing unary requests
-// per connection. Plain connections pause reads. Multiplexed transports may
+// per connection. On a plain PacketStream a limit of 1 serializes admitted
+// Unary/OneWay handler chains in read order, not detached work or error paths.
+// This does not order different streams, connections or mux requests.
+// Plain connections pause reads. Multiplexed transports may
 // reject new work with RESOURCE_EXHAUSTED to keep existing streams moving.
 // n <= 0 disables the bound.
 func WithMaxConcurrentRequestsPerConn(n int) Option {
@@ -197,6 +200,8 @@ type Server struct {
 	handshakeTimeout   time.Duration
 	maxConnConcurrency int
 	exposeInternal     bool
+	deferred           *DeferredDeliveryOptions
+	pendingDeliveries  atomic.Int64
 
 	// baseCtx is the Server-owned parent of every connection context; it is
 	// cancelled when connections are force-closed (Drain completion/deadline
@@ -353,6 +358,9 @@ func (s *Server) RegisterStream(spec *contract.OperationSpec, h pipeline.StreamH
 // error is returned. When ctx is cancelled or a transport fails, every live
 // connection is cancelled and force-closed and the Server cannot Serve again.
 func (s *Server) Serve(ctx context.Context) error {
+	if o := s.deferred; o != nil && (o.MaxPending <= 0 || o.MaxWait <= 0 || o.SettleTimeout <= 0) {
+		return errors.New(errors.CodeInvalidArgument, "deferred delivery requires positive MaxPending, MaxWait and SettleTimeout")
+	}
 	s.admitMu.Lock()
 	if s.draining.Load() {
 		s.admitMu.Unlock()
@@ -932,18 +940,37 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		go func(reqCtx context.Context, info pipeline.CallInfo, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, h pipeline.Handler, cid string) {
 			defer s.inFlight.Done()
 			defer connWg.Done()
-			if connSem != nil {
-				defer func() { <-connSem }()
-			}
-
+			// A transferred delivery keeps both lifetime counters, not the
+			// handler admission slot. Wait before releasing the PacketStream.
+			var pending *deferredDelivery
+			defer func() {
+				if connSem != nil {
+					<-connSem
+				}
+				if pending != nil {
+					pending.wait()
+				}
+			}()
 			dlCtx, cancelDl := applyDeadlineMeta(reqCtx, reqEnv.Meta)
 			defer cancelDl()
-
+			oneWay := reqEnv.Pattern == message.PatternOneWay
+			delivery, _ := reqEnv.Delivery.(*trackedDelivery)
+			var scope *deliveryScope
+			if oneWay && delivery != nil && s.deferred != nil {
+				if source, ok := delivery.inner.(message.DeferredDeliverySource); ok {
+					scope = &deliveryScope{trackedDelivery: delivery, source: source, srv: s, conn: ctx}
+					reqEnv.Delivery = scope
+					dlCtx = context.WithValue(dlCtx, deliveryKey{}, scope)
+				}
+			}
 			wrapped := s.filterChain.WrapUnary(info, h)
 			respEnv, respErr := s.callUnary(dlCtx, wrapped, reqEnv, info)
-			if reqEnv.Pattern == message.PatternOneWay {
-				if td, ok := reqEnv.Delivery.(*trackedDelivery); ok {
-					s.autoSettleDelivery(dlCtx, td, respErr)
+			if oneWay {
+				if scope != nil {
+					pending = scope.finish(respErr)
+				}
+				if pending == nil {
+					s.autoSettleDelivery(dlCtx, delivery, respErr)
 				}
 				return
 			}
@@ -1310,73 +1337,4 @@ func (s *Server) wireErr(err error, info pipeline.CallInfo) error {
 func callInfoOf(ctx context.Context) pipeline.CallInfo {
 	ci, _ := pipeline.CallInfoFromContext(ctx)
 	return ci
-}
-
-type trackedDelivery struct {
-	inner   message.Delivery
-	settled atomic.Bool
-}
-
-func wrapTrackedDelivery(d message.Delivery) *trackedDelivery {
-	if d == nil {
-		return nil
-	}
-	if td, ok := d.(*trackedDelivery); ok {
-		return td
-	}
-	return &trackedDelivery{inner: d}
-}
-
-func (t *trackedDelivery) Ack(ctx context.Context) error {
-	t.settled.Store(true)
-	if err := t.inner.Ack(ctx); err != nil {
-		t.settled.Store(false)
-		return err
-	}
-	return nil
-}
-
-func (t *trackedDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
-	t.settled.Store(true)
-	if err := t.inner.Nack(ctx, opts); err != nil {
-		t.settled.Store(false)
-		return err
-	}
-	return nil
-}
-
-func (t *trackedDelivery) Extend(ctx context.Context, seconds int64) error {
-	return t.inner.Extend(ctx, seconds)
-}
-
-func (t *trackedDelivery) DeadLetter(ctx context.Context, reason error) error {
-	t.settled.Store(true)
-	if err := t.inner.DeadLetter(ctx, reason); err != nil {
-		t.settled.Store(false)
-		return err
-	}
-	return nil
-}
-
-func (s *Server) autoSettleDelivery(ctx context.Context, td *trackedDelivery, callErr error) {
-	if td == nil || td.settled.Load() {
-		return
-	}
-	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	var err error
-	switch {
-	case callErr == nil:
-		err = td.Ack(settleCtx)
-	case errors.IsRetryable(callErr):
-		err = td.Nack(settleCtx, message.NackOptions{Requeue: true, Reason: callErr})
-	default:
-		err = td.DeadLetter(settleCtx, callErr)
-		if errors.CodeOf(err) == errors.CodeUnimplemented {
-			err = td.Nack(settleCtx, message.NackOptions{Reason: callErr})
-		}
-	}
-	if err != nil {
-		s.logger.Error("argos: delivery remains unsettled", "code", errors.CodeOf(err))
-	}
 }

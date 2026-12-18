@@ -117,7 +117,8 @@ func (m Metadata) Clone() Metadata {
 	return out
 }
 
-// SessionView exposes read-only connection/session state negotiated at the protocol layer.
+// SessionView exposes borrowed read-only state. Copy needed attributes before returning;
+// retaining this view does not keep the session open.
 type SessionView interface {
 	ID() string
 	Protocol() string
@@ -134,7 +135,8 @@ type NackOptions struct {
 	Reason  error
 }
 
-// Delivery abstracts explicit message acknowledgment semantics for MQ/event transports.
+// Delivery abstracts explicit message acknowledgment for MQ/event transports.
+// Server handlers borrow the delivery until return unless explicitly handed off.
 type Delivery interface {
 	Ack(ctx context.Context) error
 	Nack(ctx context.Context, opts NackOptions) error
@@ -162,7 +164,8 @@ func (e *Envelope) FullMethod() string {
 	return "/" + strings.TrimPrefix(e.Service, "/") + "/" + strings.TrimPrefix(e.Method, "/")
 }
 
-// Clone returns a shallow Envelope copy with cloned Meta and Raw slice.
+// Clone independently copies Meta and Raw only. Body, Delivery and Session
+// remain shared; cloning does not transfer ownership or extend their lifetime.
 func (e *Envelope) Clone() *Envelope {
 	if e == nil {
 		return nil

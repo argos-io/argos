@@ -16,3 +16,4 @@
 | [ADR-0010](0010-zero-env-config-governance-and-protocol-security.md) | 零环境变量依赖、配置/治理语义收紧与协议安全边界 | Accepted | 全仓移除隐式/显式环境变量读取；严格 `Duration` 单位；热更活视图句柄；传递依赖自动拉起；Agent 保守破坏性策略；滑动窗口与 LRU/TTL 治理；MCP 会话/Origin、`httpjson` 声明式绑定、Kafka 水位线与 MQ `reply_to`/Stream 校验 |
 | [ADR-0011](0011-comprehensive-review-hardening-and-wire-compliance.md) | 全仓架构审校加固——流式早返观测、协议线级合规、配置热更与零环境变量静态门禁 | Accepted | 引入 `ByteStreamFramer`/`EarlyResponseObserver` 闭合 HTTP 流式错误解码；配置 64 位精度与递归脱敏；`Selector` `Watch` 快照缓存、`Frame` 流级缓冲、MCP `GET /mcp` SSE 推送、`binary` 单连接流多路复用、RBAC 默认 Fail-Closed、MQ 自动结算、`.proto` 多文件导入与 WKT、以及 `argos doctor` 零环境变量 AST 守卫 |
 | [ADR-0012](0012-runtime-ownership-and-failure-semantics.md) | 运行时资源归属及失败语义 | Accepted | 显式托管客户端、分阶段排空、Mux 准入、流收尾、消息结算及配置隔离 |
+| [ADR-0013](0013-background-drain-and-handoff.md) | 后台排空、请求所有权与 MQ 结算移交 | Accepted | 自动识别 Drainer；普通 PacketStream 复用单并发；Kafka Group / JetStream 显式两阶段移交，超时不主动结算 |

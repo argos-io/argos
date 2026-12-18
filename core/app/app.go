@@ -188,7 +188,7 @@ func WithDeregisterHook(fn func(ctx context.Context) error) Option {
 	return func(a *App) { a.onDeregister = fn }
 }
 
-// WithDrainTimings configures pre-drain wait window and maximum in-flight drain timeout.
+// WithDrainTimings configures pre-drain wait window and shared server and plugin drain timeout.
 func WithDrainTimings(preDrainWait, drainTimeout time.Duration) Option {
 	return func(a *App) {
 		a.preDrainWait = preDrainWait
@@ -651,12 +651,12 @@ func errAppStopped() error {
 
 // Shutdown executes the full 7-step graceful shutdown sequence:
 // MarkNotReady -> Deregister -> PreDrainWait -> StopAccept & DrainInFlight (bounded by DrainTimeout)
-// -> Stop factory filters & Reverse DAG Stop -> Flush & Shutdown Telemetry.
+// -> Reverse DAG Drain -> Close managed clients -> Stop filters & plugins -> Flush & Shutdown Telemetry.
 //
 // Shutdown is serialized with Start and Reload. On an App that was never started (or whose
 // Start rolled back) or that is already shut down, Shutdown is a no-op returning nil: plugins
 // are not stopped twice and telemetry is not shut down again. Waiting for Server.Serve to
-// return is bounded by ctx; on expiry CodeDeadlineExceeded is recorded and the remaining
+// return shares the drain budget; on expiry CodeDeadlineExceeded is recorded and the remaining
 // steps (plugin Stop, telemetry Flush/Shutdown) still run.
 func (a *App) Shutdown(ctx context.Context) error {
 	a.lifecycleMu.Lock()
@@ -710,10 +710,6 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	for _, srv := range a.servers {
 		recordErr(srv.Drain(drainCtx))
 	}
-	if cancelDrain != nil {
-		cancelDrain()
-	}
-
 	a.mu.Lock()
 	if a.cancelRun != nil {
 		a.cancelRun()
@@ -722,7 +718,7 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	order := append([]*plugin.Descriptor(nil), a.order...)
 	a.mu.Unlock()
 
-	// Wait for Serve goroutines, bounded by ctx.
+	// Wait for Serve goroutines within the shared drain budget.
 	served := make(chan struct{})
 	go func() {
 		a.serveWg.Wait()
@@ -733,10 +729,33 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	default:
 		select {
 		case <-served:
-		case <-ctx.Done():
+		case <-drainCtx.Done():
 			recordErr(errors.Wrap(errors.CodeDeadlineExceeded,
-				"timed out waiting for servers to stop serving", ctx.Err()))
+				"timed out waiting for servers to stop serving", drainCtx.Err()))
 		}
+	}
+
+	// Drain dependents first, while outbound clients and filters still work.
+	// Startup rollback only stops resources; it never runs graceful hooks.
+	if graceful {
+		for i := len(order) - 1; i >= 0; i-- {
+			if drainCtx.Err() != nil {
+				break
+			}
+			inst, _ := a.Resolve(order[i].Ref)
+			dr, ok := inst.(plugin.Drainer)
+			if !ok {
+				continue
+			}
+			if srv, ok := inst.(*server.Server); ok && slices.Contains(a.servers, srv) {
+				continue // already drained via WithServers
+			}
+			recordErr(dr.Drain(drainCtx))
+		}
+		recordErr(drainCtx.Err())
+	}
+	if cancelDrain != nil {
+		cancelDrain()
 	}
 
 	for c := range a.managedClients {

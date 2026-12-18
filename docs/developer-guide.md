@@ -195,7 +195,7 @@ Argos 遵循**无配置文件、无进程环境变量依赖即可生产启动**�
    - 纯 Go 标准库可实现的扩展，直接放进 `plugin/` 根模块对应能力目录（保持 `plugin/go.mod` 零第三方依赖）；
    - 需要第三方驱动/SDK 的扩展，放在 `plugin/<能力>/<名称>/` 下并创建独立嵌套 `go.mod`，同时将该路径加入根目录 `go.work` 与 `.github/workflows/ci.yml`。
 3. **有界内存硬门禁**：所有自定义 `Framer` 与 `Compressor` 必须严格执行 `MaxRecvMsgSize`、`MaxSendMsgSize` 与 `MaxDecompressedSize`（默认 `4 MiB`），超限立即返回 `errors.CodeResourceExhausted`，禁止无界 `io.ReadAll`。
-4. **生命周期接口按需实现**：在自定义实例上按需实现 `plugin.Starter`、`plugin.ReadyChecker`、`plugin.Reloader`、`plugin.Stopper`、`plugin.Inspector`、`plugin.FilterProvider` 或 `plugin.FilterFactory`。
+4. **生命周期接口按需实现**：在自定义实例上按需实现 `plugin.Starter`、`plugin.ReadyChecker`、`plugin.Reloader`、`plugin.Drainer`、`plugin.Stopper`、`plugin.Inspector`、`plugin.FilterProvider` 或 `plugin.FilterFactory`。
 5. **接入 `argostest` 一致性测试套件**：
    - `ByteStream` 传输 → `argostest.VerifyByteTransport`
    - `PacketStream` 传输 → `argostest.VerifyPacketTransport`
@@ -220,3 +220,60 @@ Argos 遵循**无配置文件、无进程环境变量依赖即可生产启动**�
    - **非幂等操作保护与 Agent 安全默认**：除非 IR 明确声明 `Idempotent: true`（或调用方显式传 `client.WithIdempotent(true)`），`retry` / `hedging` 拦截器与 Connect GET 都会拒绝放行；同时未声明 `side_effect` 且非幂等的操作对 `PrincipalAgent` 保守视为潜在破坏性操作。
    - **MQ Request-Reply 回复路由与白名单**：服务端回包路由到 `mq.reply_to` 且须匹配 `WithAllowedReplyPrefixes` 白名单（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`）；客户端发送请求必须写往目标主题 `mq.topic` / `subject`，不能在客户端误用 `mq.reply_to`（见 `plugin/transport/{nats,kafka}`）。
    - **多模块工作区通配符**：根目录无 `go.mod`，因此 `go test ./plugin/...` 必须指向实际在 `go.work` 中注册的具体模块路径或配合各模块目录运行。
+
+## 异步处理与消息结算
+
+### 消息所有权与执行顺序
+
+- Handler 借用请求数据，PacketFilter 借用 Packet。异步入队前构造独立业务命令，复制需要的切片、映射和会话属性。`Envelope.Clone()` 只独立复制 Meta、Raw；Body、Session、Delivery 仍共享。Handler 返回后不要使用原始 Stream、Session 或 Delivery。请求 Context 可能已取消；后台任务使用组件自己的、有界且随组件停止的 Context。
+- 传输读取顺序不等于 Handler 启动、完成、响应或异步任务执行顺序。Server 默认并发；普通非复用 PacketStream 上 `server.WithMaxConcurrentRequestsPerConn(1)` 让已准入的 Unary/OneWay Handler 链按读取顺序串行执行，但会暂停读取。这不涵盖解码/路由错误、独立流、跨连接、Peer、Binary Mux 或异步工作。Mux 的 1 是物理连接限额，超限会拒绝请求，不是 FIFO。Peer 需要持续读取关联响应，不要用限额 1 实现依赖反向调用的有序协议。
+- 严格业务顺序由业务用序列号、分区或单流串行读取保证。后台队列有界；需要等待业务执行结果时直接在 Handler 等待，通常不需要移交结算责任。
+
+### 需要 Handler 先返回、Worker 再确认 MQ 消息时
+
+默认情况下，OneWay Handler 返回成功意味着可以 Ack，**仅放入内存队列不代表可靠交付**。显式给 `server.New` 添加以下 Option，三个值必须为正，否则 Serve 返回 INVALID_ARGUMENT：
+
+```go
+server.WithDeferredDelivery(server.DeferredDeliveryOptions{
+    MaxPending: 1024,               // 单个 Server 的预留和已激活总上限
+    MaxWait: 30 * time.Second,      // 自预留起算，包含排队和 Filter 收尾
+    SettleTimeout: 5 * time.Second, // 每次 Broker 调用的 Context 预算
+})
+```
+
+强类型 OneWay Handler 中使用 `server.DeferDelivery(ctx)`。原始 Handler 也可对 `env.Delivery` 做 `message.DeferrableDelivery` 类型断言后调用 `DeferSettlement()`，二者共享同一份预留。下面的示例中，队列、业务处理和 Worker 都由应用提供：
+
+```go
+type job struct {
+    orderID string
+    delivery message.DeferredDelivery
+}
+
+func enqueue(ctx context.Context, jobs chan<- job, id string) error {
+    d, err := server.DeferDelivery(ctx)
+    if err != nil { return err }
+    select {
+    case jobs <- job{id, d}:
+        return nil
+    default:
+        return errors.New(errors.CodeResourceExhausted, "queue full").WithRetryable(true)
+    }
+}
+
+func process(ctx context.Context, j job, apply func(context.Context, string) error) error {
+    d := j.delivery
+    if err := d.WaitReady(ctx); err != nil { return err }
+    if err := apply(ctx, j.orderID); err != nil {
+        if errors.IsRetryable(err) {
+            return d.Nack(ctx, message.NackOptions{Requeue: true, Reason: err})
+        }
+        return d.DeadLetter(ctx, err)
+    }
+    return d.Ack(ctx)
+}
+```
+
+1. **先预留，再激活**：不要在 Handler 内等待 WaitReady 或等待 Worker 完成。必须等整个 Filter 链成功退出后 Worker 才能开始副作用。Handler/Filter 出错或 Panic 会撤销尚有效的预留并执行常规错误结算。超过 MaxPending 返回可重试的 RESOURCE_EXHAUSTED；未启用或无相应能力返回 UNIMPLEMENTED。
+2. **结算与重试**：`Done()` 关闭不代表成功。处理期间监听 Done 及时停止工作；失败时在有效期内只重试同一种结算操作，不要因为提交结果不明而切换 Ack/Nack/DLQ 或重复执行业务。一次成功后同类终结操作幂等，冲突操作拒绝。SettleTimeout 通过 Context 传递，无法强制中断不支持取消的底层调用。
+3. **超时与撤销**：MaxWait 到期、分区撤销或强制停机不触发自动 Ack、主动重发或 DLQ。已发出的 Broker 操作无法撤销。Kafka 未确认的消息可能阻塞分区水位线直至重新分配；JetStream 可能在 AckWait 到期重投。业务按需在 AckWait 前调用 Extend（JetStream InProgress，不按参数秒数延长）；不会自动续期，也不会延长 MaxWait。业务仍需幂等。
+4. **停机**：预留成功后，Handler 返回会释放连接并发名额，但 Server 仍会等待结算，保持 PacketStream 和消费资源可用。Worker 必须持续消费，不能等到插件 Drain 才开始 Flush，否则 Server 会等到排空超时。普通异步任务可通过 [plugin.Drainer](plugin-and-config.md#22-优雅停机状态机reverse-order-graceful-shutdown) 排空。

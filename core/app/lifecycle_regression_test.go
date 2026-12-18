@@ -339,7 +339,7 @@ func TestAppServeFailureAfterReadinessMarksNotReadyAndLogs(t *testing.T) {
 	})
 }
 
-func TestAppShutdownServeWaitHonorsContext(t *testing.T) {
+func TestAppShutdownServeWaitHonorsDrainBudget(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -364,8 +364,8 @@ func TestAppShutdownServeWaitHonorsContext(t *testing.T) {
 		if errors.CodeOf(err) != errors.CodeDeadlineExceeded {
 			t.Fatalf("expected DeadlineExceeded from a stuck server, got %v", err)
 		}
-		if elapsed := time.Since(begin); elapsed != time.Second {
-			t.Fatalf("Shutdown should return when ctx expires (1s), took %v", elapsed)
+		if elapsed := time.Since(begin); elapsed != 100*time.Millisecond {
+			t.Fatalf("Shutdown should return when the shared drain budget expires (100ms), took %v", elapsed)
 		}
 		want := []string{"start:p", "stop:p", "flush:telemetry", "shutdown:telemetry"}
 		if got := log.snapshot(); !slices.Equal(got, want) {

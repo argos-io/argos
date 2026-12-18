@@ -1336,6 +1336,10 @@ type jsDelivery struct {
 	maxRedeliveries int
 }
 
+// DeferredSettlement is supported by JetStream, not by Core NATS.
+// Workers are responsible for sending InProgress via Extend before AckWait.
+func (*jsDelivery) DeferredSettlement() (<-chan struct{}, bool) { return nil, true }
+
 func (d *jsDelivery) Ack(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

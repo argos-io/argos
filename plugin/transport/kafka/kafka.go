@@ -1018,6 +1018,7 @@ type topicPartition struct {
 }
 
 type partitionWindow struct {
+	revoked  chan struct{} // allocated only for deferred deliveries
 	commitMu sync.Mutex
 	pending  []*kgo.Record
 	settled  map[int64]*kgo.Record
@@ -1129,7 +1130,11 @@ func (t *watermarkTracker) revoke(revoked map[string][]int32) {
 	defer t.mu.Unlock()
 	for topic, parts := range revoked {
 		for _, p := range parts {
-			delete(t.partitions, topicPartition{topic: topic, partition: p})
+			tp := topicPartition{topic: topic, partition: p}
+			if w := t.partitions[tp]; w != nil && w.revoked != nil {
+				close(w.revoked)
+			}
+			delete(t.partitions, tp)
 		}
 	}
 	t.notifyLocked()
@@ -1175,6 +1180,14 @@ func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
 		return nil // earlier record(s) still unsettled; buffered until watermark advances
 	}
 	if err := t.commitFn(ctx, highRec); err != nil {
+		// Keep the failed caller's gap open. Otherwise the next record's
+		// Ack could advance over a timed-out settlement without its retry.
+		// Other, out-of-order acknowledgements remain buffered.
+		t.mu.Lock()
+		if t.partitions[tp] == pw && pw.settled[rec.Offset] == rec {
+			delete(pw.settled, rec.Offset)
+		}
+		t.mu.Unlock()
 		return err
 	}
 
@@ -1212,6 +1225,24 @@ type kafkaDelivery struct {
 	// produced records that the requeue/DLQ copy already exists, so a retry
 	// after a failed commit does not produce a duplicate.
 	produced bool
+}
+
+// DeferredSettlement ties the handle to this particular group assignment.
+func (d *kafkaDelivery) DeferredSettlement() (<-chan struct{}, bool) {
+	t := d.tracker
+	if !d.hasGroup || t == nil || d.rec == nil {
+		return nil, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	pw := t.partitions[topicPartition{topic: d.rec.Topic, partition: d.rec.Partition}]
+	if pw == nil || !slices.Contains(pw.pending, d.rec) {
+		return nil, false
+	}
+	if pw.revoked == nil {
+		pw.revoked = make(chan struct{})
+	}
+	return pw.revoked, true
 }
 
 func (d *kafkaDelivery) Ack(ctx context.Context) error {

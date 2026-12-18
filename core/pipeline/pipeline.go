@@ -9,7 +9,9 @@ import (
 	"github.com/argos-io/argos/core/message"
 )
 
-// Handler handles a single Unary or OneWay message envelope.
+// Handler handles a single Unary or OneWay message envelope. The request and its
+// body are borrowed; copy data for background work. The request context may
+// be cancelled on return. Concurrent calls need not follow wire order.
 type Handler func(ctx context.Context, req *message.Envelope) (*message.Envelope, error)
 
 // Middleware wraps a Unary/OneWay Handler.
@@ -25,7 +27,7 @@ type Stream interface {
 	CloseSend() error
 }
 
-// StreamHandler processes a streaming interaction over Stream.
+// StreamHandler owns the interaction only until it returns. Do not use the stream afterwards.
 type StreamHandler func(ctx context.Context, s Stream) error
 
 // StreamMiddleware wraps a StreamHandler.

@@ -399,3 +399,40 @@ func (o *oneByteStepReader) Read(p []byte) (int, error) {
 	}
 	return o.r.Read(p[:1])
 }
+
+// VerifyDeferredDelivery checks a OneWay handoff from a live transport.
+// The handler must send its reserved handle to handoff and return successfully.
+func VerifyDeferredDelivery(t *testing.T, handoff <-chan message.DeferredDelivery) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var d message.DeferredDelivery
+	select {
+	case d = <-handoff:
+	case <-ctx.Done():
+		t.Fatal("no delivery handed off")
+	}
+	if d == nil {
+		t.Fatal("nil handoff")
+	}
+	if err := d.WaitReady(ctx); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if err := d.Extend(ctx, 1); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+	if err := d.Ack(ctx); err != nil {
+		t.Fatalf("deferred ack: %v", err)
+	}
+	select {
+	case <-d.Done():
+	case <-ctx.Done():
+		t.Fatal("ack did not end handoff")
+	}
+	if err := d.Ack(ctx); err != nil {
+		t.Fatalf("repeat ack: %v", err)
+	}
+	if err := d.Nack(ctx, message.NackOptions{Requeue: true}); errors.CodeOf(err) != errors.CodeFailedPrecondition {
+		t.Fatalf("conflicting nack: %v", err)
+	}
+}

@@ -87,6 +87,15 @@ type ReadyChecker interface {
 type Reloader interface {
 	Reload(ctx context.Context, cfg config.Decoder) error
 }
+
+// Drainer is automatically called on graceful App shutdown in reverse dependency
+// order, before managed clients, factory filters or dependencies are stopped.
+// Stop accepting work and finish outstanding jobs; respect ctx and leave resource
+// release to Stop. Do not re-enter the App lifecycle from this callback.
+type Drainer interface {
+	Drain(ctx context.Context) error
+}
+
 type Stopper interface {
 	Stop(ctx context.Context) error
 }

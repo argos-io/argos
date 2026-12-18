@@ -71,6 +71,7 @@ func StreamHeadFromContext(ctx context.Context) (StreamHead, bool) {
 }
 
 // Packet represents a single framed message unit moving between Wire and Codec layers.
+// Filters borrow packets for the call. Copy retained data; do not retain stream handles.
 type Packet struct {
 	Headers  message.Metadata
 	Attrs    map[string]string
