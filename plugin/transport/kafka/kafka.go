@@ -69,8 +69,7 @@ const (
 	// defaultFlushTimeout bounds producer flushes on shutdown when the caller's
 	// context carries no deadline.
 	defaultFlushTimeout = 10 * time.Second
-	// oversizedDLQTimeout bounds dead-lettering an oversized record so a
-	// failing DLQ cannot stall consumption indefinitely.
+	// Each DLQ attempt is bounded; retry until success or pump cancellation.
 	oversizedDLQTimeout = 30 * time.Second
 )
 
@@ -689,25 +688,20 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 	if c.opts.TLSConfig != nil {
 		kopts = append(kopts, kgo.DialTLSConfig(c.opts.TLSConfig))
 	}
-	// Raw franz-go options (SASL, custom dialers, TLS overrides) apply to
 	var tracker *watermarkTracker
+	var subCl *kgo.Client
 	if hasGroup {
+		tracker = newWatermarkTrackerWithLimit(c.opts.MaxPendingPerPartition, func(commitCtx context.Context, rec *kgo.Record) error { return subCl.CommitRecords(commitCtx, rec) })
 		kopts = append(kopts, kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
-			if tracker != nil {
-				tracker.revoke(revoked)
-			}
+			tracker.revoke(revoked)
 		}))
 	}
-	// subscribe clients exactly as they do to the producer client.
+	// Apply the same SASL, dialer and TLS options as the producer.
 	kopts = append(kopts, c.opts.ClientOpts...)
-	subCl, err := kgo.NewClient(kopts...)
+	var err error
+	subCl, err = kgo.NewClient(kopts...)
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed to create Kafka subscribe client", err)
-	}
-	if hasGroup {
-		tracker = newWatermarkTracker(func(commitCtx context.Context, rec *kgo.Record) error {
-			return subCl.CommitRecords(commitCtx, rec)
-		})
 	}
 
 	pktCh := make(chan *transport.Packet, 64)
@@ -747,7 +741,9 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 			for !iter.Done() {
 				rec := iter.Next()
 				if tracker != nil {
-					tracker.track(rec)
+					if !tracker.waitAndTrack(subCtx, rec) {
+						return
+					}
 				}
 				if len(rec.Value) > maxRecv {
 					skipOversizedRecord(subCtx, subCl, tracker, rec, hasGroup, dlqTopic, opts)
@@ -1115,9 +1111,9 @@ func (t *watermarkTracker) untrack(rec *kgo.Record) {
 	if !ok {
 		return
 	}
-	delete(pw.settled, rec.Offset)
 	for i := len(pw.pending) - 1; i >= 0; i-- {
-		if pw.pending[i].Offset == rec.Offset {
+		if pw.pending[i] == rec {
+			delete(pw.settled, rec.Offset)
 			pw.pending = append(pw.pending[:i], pw.pending[i+1:]...)
 			t.notifyLocked()
 			return
@@ -1158,6 +1154,12 @@ func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
 	if t.partitions[tp] != pw {
 		t.mu.Unlock()
 		return nil // partition was revoked while waiting
+	}
+	// Offsets can be redelivered after reassignment. Only the exact
+	// polled record belonging to this window may advance its watermark.
+	if !slices.Contains(pw.pending, rec) {
+		t.mu.Unlock()
+		return nil
 	}
 	pw.settled[rec.Offset] = rec
 	var highRec *kgo.Record
@@ -1366,8 +1368,8 @@ func (d *kafkaDelivery) deadLetterLocked(ctx context.Context, reason error) erro
 	return nil
 }
 
-// skipOversizedRecord removes a record exceeding MaxRecvMsgSize without
-// stopping consumption: it is dead-lettered when a DLQ topic is configured
+// skipOversizedRecord retries until cancellation if a configured DLQ is unavailable.
+// Oversized records are dead-lettered when a DLQ topic is configured
 // (and the record is not itself on the DLQ topic, to avoid loops), and settled
 // through the partition watermark tracker so an earlier in-flight record's
 // offset is never skipped.
@@ -1380,14 +1382,21 @@ func skipOversizedRecord(ctx context.Context, cl *kgo.Client, tracker *watermark
 	}
 	var dlqErr error
 	if dlqTopic != "" && rec.Topic != dlqTopic {
-		dlqCtx, cancel := context.WithTimeout(ctx, oversizedDLQTimeout)
+		var retry fetchBackoff
 		d := &kafkaDelivery{cl: cl, tracker: tracker, rec: rec, dlqTopic: dlqTopic, hasGroup: hasGroup}
-		dlqErr = d.DeadLetter(dlqCtx, errors.Newf(errors.CodeResourceExhausted,
-			"Kafka record size %d exceeds limit %d", len(rec.Value), opts.MaxRecvMsgSize))
-		cancel()
-		if dlqErr == nil {
-			logger.Warn("argos/kafka: oversized record dead-lettered", append(attrs, "dlq_topic", dlqTopic)...)
-			return
+		for {
+			dlqCtx, cancel := context.WithTimeout(ctx, oversizedDLQTimeout)
+			dlqErr = d.DeadLetter(dlqCtx, errors.Newf(errors.CodeResourceExhausted,
+				"Kafka record size %d exceeds limit %d", len(rec.Value), opts.MaxRecvMsgSize))
+			cancel()
+			if dlqErr == nil {
+				logger.Warn("argos/kafka: oversized record dead-lettered", append(attrs, "dlq_topic", dlqTopic)...)
+				return
+			}
+			logger.Warn("argos/kafka: retaining oversized record after DLQ failure", append(attrs, "error", dlqErr)...)
+			if !retry.wait(ctx) {
+				return
+			}
 		}
 	}
 	var commitErr error

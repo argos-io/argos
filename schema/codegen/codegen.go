@@ -227,7 +227,7 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(&body, "var rawContractDocJSON = %q\n\n", string(docJSON))
+	fmt.Fprintf(&body, "const rawContractDocJSON = %q\n\n", string(docJSON))
 	fmt.Fprintf(&body, "// ContractDocument returns the compiled Canonical IR for this schema.\n")
 	fmt.Fprintf(&body, "func ContractDocument() *contract.Document {\n")
 	fmt.Fprintf(&body, "\tvar doc contract.Document\n")
@@ -1016,8 +1016,23 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 	fmt.Fprintf(b, "\treturn nil\n}\n\n")
 
 	// Typed Client
-	fmt.Fprintf(b, "type %sClient struct {\n\tcli *client.Client\n}\n\n", svcGo)
-	fmt.Fprintf(b, "func New%sClient(cli *client.Client) *%sClient {\n\treturn &%sClient{cli: cli}\n}\n\n", svcGo, svcGo, svcGo)
+	fmt.Fprintf(b, "type %sClient struct { cli *client.Client; streams map[string]*contract.OperationSpec }\n", svcGo)
+	fmt.Fprintf(b, "func New%sClient(cli *client.Client) *%sClient { c:=&%sClient{cli:cli}\n", svcGo, svcGo, svcGo)
+	hasStreams := false
+	for _, m := range svc.Methods {
+		if m == nil || !(m.ClientStreaming || m.ServerStreaming) {
+			continue
+		}
+		if !hasStreams {
+			fmt.Fprintln(b, "c.streams=make(map[string]*contract.OperationSpec); for _,svc:=range ContractDocument().Services {for _,op:=range svc.Operations {switch op.FullMethod(){")
+			hasStreams = true
+		}
+		fmt.Fprintf(b, "case %q: c.streams[%q]=&contract.OperationSpec{Operation:op, NewRequest:func()any{return new(%s)}, NewResponse:func()any{return new(%s)}}\n", fullSvc+"/"+m.Name, m.Name, goRPCMessageType(s, m.InputType, externalTypes, extPkgs), goRPCMessageType(s, m.OutputType, externalTypes, extPkgs))
+	}
+	if hasStreams {
+		fmt.Fprintln(b, "}}}")
+	}
+	fmt.Fprintln(b, "return c }")
 	for _, m := range svc.Methods {
 		if m == nil {
 			continue
@@ -1027,6 +1042,7 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 		outGo := goRPCMessageType(s, m.OutputType, externalTypes, extPkgs)
 		if m.ClientStreaming || m.ServerStreaming {
 			fmt.Fprintf(b, "func (c *%sClient) %s(ctx context.Context, opts ...client.CallOption) (pipeline.Stream, error) {\n", svcGo, mGo)
+			fmt.Fprintf(b, "opts=append(opts,client.WithStreamSpec(c.streams[%q]))\n", m.Name)
 			fmt.Fprintf(b, "\treturn c.cli.OpenStream(ctx, %q, %q, nil, opts...)\n}\n\n", fullSvc, m.Name)
 		} else {
 			fmt.Fprintf(b, "func (c *%sClient) %s(ctx context.Context, req *%s, opts ...client.CallOption) (*%s, error) {\n", svcGo, mGo, inGo, outGo)

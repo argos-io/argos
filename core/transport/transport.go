@@ -339,3 +339,13 @@ type ClientTransport interface {
 	IsSingleSession() bool
 	Close(ctx context.Context) error
 }
+
+// AcceptStopper stops new accepts without waiting for active connection handlers.
+// Server calls Close after draining admitted work and closing idle streams.
+type AcceptStopper interface{ StopAccept(context.Context) error }
+
+// MultiplexedServer can enforce admission before splitting a physical
+// connection into virtual streams. A non-positive limit disables admission limits.
+type MultiplexedServer interface {
+	ServeWithLimit(context.Context, func(context.Context, ByteStream), int) error
+}

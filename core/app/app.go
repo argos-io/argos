@@ -124,11 +124,22 @@ func WithServers(srvs ...*server.Server) Option {
 	}
 }
 
-// WithClient registers a named Client instance managed by this App.
+// WithClient borrows a named Client for filter orchestration; the caller owns its resources.
 func WithClient(name string, cli *client.Client) Option {
 	return func(a *App) {
 		if cli != nil {
 			a.clients[name] = cli
+		}
+	}
+}
+
+// WithManagedClient transfers ownership of the client, its selector and transport
+// to this App. Use WithClient for shared or externally managed resources.
+func WithManagedClient(name string, cli *client.Client) Option {
+	return func(a *App) {
+		if cli != nil {
+			a.clients[name] = cli
+			a.managedClients[cli] = true
 		}
 	}
 }
@@ -225,6 +236,7 @@ type App struct {
 	preboundDeps      map[plugin.Ref][]plugin.Ref
 	servers           []*server.Server
 	clients           map[string]*client.Client
+	managedClients    map[*client.Client]bool
 	peers             []*peer.Peer
 	appFilters        []pipeline.FilterSpec
 	appPacketFilters  []transport.PacketFilterSpec
@@ -290,6 +302,7 @@ func New(opts ...Option) *App {
 		prebound:             make(map[plugin.Ref]plugin.Instance),
 		preboundDeps:         make(map[plugin.Ref][]plugin.Ref),
 		clients:              make(map[string]*client.Client),
+		managedClients:       make(map[*client.Client]bool),
 		telemetry:            telemetry.NoopProvider(nil),
 		drainTimeout:         5 * time.Second,
 		instances:            make(map[plugin.Ref]plugin.Instance),
@@ -318,6 +331,7 @@ func New(opts ...Option) *App {
 		if desc == nil {
 			continue
 		}
+		registerDescriptorFields(a.config, desc, false)
 		if paths := sensitiveSchemaPaths(configPrefix(desc), desc.ConfigSchema); len(paths) > 0 {
 			a.config.MarkSensitive(paths...)
 		}
@@ -423,6 +437,7 @@ func (a *App) Start(ctx context.Context) error {
 			return errors.Newf(errors.CodeInvalidArgument, "plugin %s has no factory", desc.Ref.String()).
 				WithRemediation("Set Descriptor.New or bind an instance with WithPluginInstance.")
 		}
+		registerDescriptorFields(a.config, desc, false)
 		if paths := sensitiveSchemaPaths(configPrefix(desc), desc.ConfigSchema); len(paths) > 0 {
 			a.config.MarkSensitive(paths...)
 		}
@@ -605,7 +620,7 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 		return errAppStopped()
 	}
 
-	return a.config.Reload(ctx, prepare, func(reloadCtx context.Context, _ []string, next *config.Store) error {
+	return a.config.Reload(ctx, prepare, func(reloadCtx context.Context, changed []string, next *config.Store) error {
 		a.mu.RLock()
 		order := append([]*plugin.Descriptor(nil), a.order...)
 		a.mu.RUnlock()
@@ -613,6 +628,10 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 		for _, desc := range order {
 			inst, ok := a.Resolve(desc.Ref)
 			if !ok {
+				continue
+			}
+			prefix := strings.ToLower(configPrefix(desc))
+			if !slices.ContainsFunc(changed, func(path string) bool { return path == prefix || strings.HasPrefix(path, prefix+".") }) {
 				continue
 			}
 			if rl, ok := inst.(plugin.Reloader); ok {
@@ -718,6 +737,10 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 			recordErr(errors.Wrap(errors.CodeDeadlineExceeded,
 				"timed out waiting for servers to stop serving", ctx.Err()))
 		}
+	}
+
+	for c := range a.managedClients {
+		recordErr(c.Close(ctx))
 	}
 
 	// Stop factory-created filter instances before their backing plugins shut down.

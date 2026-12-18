@@ -162,7 +162,7 @@ func TestCLIInitRelativeWorkDirForceAndCompilesAgainstArgos(t *testing.T) {
 		if err := os.WriteFile(gmPath, append(gmRaw, []byte(replaceBlock)...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("go", "build", "./...")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "./...")
 		cmd.Dir = projDir
 		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -324,5 +324,13 @@ import (
 	}
 	if len(env.Diagnostics) < 2 {
 		t.Fatalf("expected 2 DDD violations (database/sql and net/http), got %+v", env.Diagnostics)
+	}
+}
+
+func TestDoctorMissingRoot(t *testing.T) {
+	t.Parallel()
+	code, env := runJSON(t, []string{"doctor", "--root", filepath.Join(t.TempDir(), "missing"), "--json"}, cli.Options{})
+	if code != cli.ExitDoctorFailed || env.OK || !hasDiagCode(env.Diagnostics, "INVALID_ROOT") {
+		t.Fatalf("code=%d envelope=%+v", code, env)
 	}
 }

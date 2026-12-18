@@ -27,7 +27,7 @@ Argos 初期在 `core/pipeline` 提供了对称 `Interceptor`（`WrapUnary` / `W
 3. **Plugin 级双接口结合（严格隔离于 `*app.App`，零全局单例）**：
    - `core/plugin` 定义 `KindFilter`（`KindInterceptor` 别名）与可选能力接口：`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory`。
    - **严格解耦生命周期 DAG（`DependsOn`）与请求执行序（`Priority` / 配置列表）**：例如 `recovery` 依赖 `telemetry` Logger 初始化，但请求链中 `recovery` 必须包裹在 `telemetry` 外层。
-   - **有状态热更保护**：`App.Reload` 基于规则键与子配置指纹做 Diff——未变更规则直接复用实例（保留限流桶/熔断窗口），变更规则优先调用 `plugin.Reloader`，需要重建时先原子切换 `FilterChain` 再对旧实例调用 `plugin.Stopper`。
+   - **有状态热更保护**：`App.Reload` 基于规则键与子配置指纹做 Diff——未变更规则直接复用实例（保留限流桶/熔断窗口），按 [ADR-0012](0012-runtime-ownership-and-failure-semantics.md)，工厂子配置变更时独立创建新实例，先原子切换 `FilterChain` 再对旧实例调用 `plugin.Stopper`。
 
 4. **显式隔离的可选低层 `PacketFilter`（`core/transport`）**：
    - 在 Level 2 `core/transport` 提供 `PacketFilter`、`PacketMatcher`（仅匹配 `protocols` / `directions`）与 `PacketFilterChain`（未配置时零包装、零开销），由 `filters.packet` 独立配置。

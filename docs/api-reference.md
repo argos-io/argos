@@ -21,7 +21,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/config` | `SourceKind`、`Mutability`、`FieldMeta`、`Entry`、`Decoder`（`Duration` 返回 `(time.Duration, error)`）、`Parser`、`Store` | `SourceDefault` / `SourceFile` / `SourceFlag` / `SourceOverride`（零环境变量层）、`MutabilityStatic` / `MutabilityDynamic`、`MaxConfigFileSize`、`NewStore`、`NewMapDecoder`、`ParseDuration`、`IsSensitiveName`、`(*Store).MarkSensitive`、`MaxListIndex` |
+| `core/config` | `SourceKind`、`Mutability`、`FieldMeta`、`Entry`、`Decoder`（`Duration` 返回 `(time.Duration, error)`）、`Parser`、`Store` | `SourceDefault` / `SourceFile` / `SourceFlag` / `SourceOverride`（零环境变量层）、`MutabilityStatic` / `MutabilityDynamic`、`MaxConfigFileSize`、`NewStore`、`NewMapDecoder`、`NewMapDecoderChecked`（拒绝重复路径）、`ParseDuration`、`IsSensitiveName`、`(*Store).MarkSensitive`、`MaxListIndex` |
 | `core/telemetry` | `SpanKind`、`Attr`、`SpanContext`、`Span`、`Tracer`、`Meter`、`Propagator`、`Provider` | `WithSpanContext`、`SpanContextFromContext`、`WrapSlogHandler`、`NoopProvider` |
 | `core/naming` | `Endpoint`、`Event`、`Feedback`、`Registry`、`Router`、`LoadBalancer`、`Selector` | `(*Selector).Select`（惰性 `Watch` 内存快照缓存 + `Resolve` 回退） / `(*Selector).Report` / `(*Selector).Close` |
 
@@ -29,7 +29,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/transport` | `StreamHead`、`Packet`、`ByteStream`、`PacketStream`、`Framer`、`ByteStreamFramer`、`EarlyResponseObserver`、`Target`、`ServerTransport`、`ClientTransport`、`PacketDirection`、`PacketInfo`、`PacketHandler`、`PacketFilter`、`FuncPacketFilter`、`PacketMatcher`、`PacketFilterSpec`、`PacketFilterChain` | `DefaultMaxRecvMsgSize` / `DefaultMaxSendMsgSize` / `DefaultMaxDecompressedSize`、`WithStreamHead`、`StreamHeadFromContext`、`HasEarlyResponse`、`Frame`（流级惰性 `*bufio.Reader` 封装）、`LimitRecv`、`PeekByteStream`、`PacketDirectionInbound`/`Outbound`、`SortPacketFilterSpecs`、`NewPacketFilterChain`（`Replace` 按 `Priority` 升序稳定排序） |
+| `core/transport` | `StreamHead`、`Packet`、`ByteStream`、`PacketStream`、`Framer`、`ByteStreamFramer`、`EarlyResponseObserver`、`Target`、`ServerTransport`、`AcceptStopper`、`MultiplexedServer`、`ClientTransport`、`PacketDirection`、`PacketInfo`、`PacketHandler`、`PacketFilter`、`FuncPacketFilter`、`PacketMatcher`、`PacketFilterSpec`、`PacketFilterChain` | `DefaultMaxRecvMsgSize` / `DefaultMaxSendMsgSize` / `DefaultMaxDecompressedSize`、`WithStreamHead`、`StreamHeadFromContext`、`HasEarlyResponse`、`Frame`（流级惰性 `*bufio.Reader` 封装）、`LimitRecv`、`PeekByteStream`、`PacketDirectionInbound`/`Outbound`、`SortPacketFilterSpecs`、`NewPacketFilterChain`（`Replace` 按 `Priority` 升序稳定排序） |
 | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`Registry`、`EnvelopeCodec`、`IdentityCompressor`、`RawSerializer`<br>可选流扩展：`StreamHeadResolver`、`StreamFinalizer`、`StreamEOFHandler`、`StreamHeadPreparer` | `NewRegistry` |
 | `core/pipeline` | `Handler`、`Middleware`、`Stream`、`StreamHandler`、`StreamMiddleware`、`Interceptor`、`FuncInterceptor`<br>编排扩展：`Stage`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter` | `StageServer`、`StageClientLogical`、`StageClientAttempt`、`StagePeerInbound`、`StagePeerOutbound`、`PriorityRecovery`..`PriorityRedact`、`WithStreamContext`、`WithCallInfo`、`CallInfoFromContext`、`Chain`、`ChainStream`、`NewFilterChain` |
 
@@ -46,7 +46,7 @@
 | 包路径 | 核心类型 / 接口 | 主要导出函数 |
 | :--- | :--- | :--- |
 | `core/server` | `Option`、`Server`（支持 `OneWay` 与解码异常对未决 `message.Delivery` 的自动 `Ack`/`Nack`/`DeadLetter` 结算） | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
-| `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`CloseStream`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
+| `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`(*Client).Close`、`WithStreamSpec`、`CloseStream`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
 | `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`DefaultMaxConcurrentRequestsPerConn`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithMaxConcurrentRequestsPerConn`、`WithClassifier`、`WithLogger`、`WithExposeInternalErrors` |
 
 ### Level 5（静态插件与容器）
@@ -54,7 +54,7 @@
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
 | `core/plugin` | `Kind`、`Ref`、`Instance`、`Resolver`、`Factory`、`Descriptor`、`Catalog`<br>生命周期/扩展：`Starter`、`ReadyChecker`、`Reloader`、`Stopper`、`Inspector`、`FilterProvider`、`FilterFactory`、`PacketFilterProvider`、`PacketFilterFactory` | `KindTransport`/`Framer`/`Codec`/`Serializer`/`Compressor`/`Interceptor`/`Filter`/`Registry`/`Router`/`LoadBalancer`/`ConfigSource`/`Telemetry`/`Security`/`Admin`、`NewCatalog`、`TopoSort` |
-| `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`（仅注册不隐式切白名单）、`WithEnabledPlugins`（白名单过滤并自动拉起传递 `DependsOn` 依赖）、`WithPluginInstance`（预绑定实例与 `WithEnabledPlugins` 正交叠加）、`WithServers`、`WithClient`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
+| `core/app` | `Option`、`ReadyStatus`、`Manifest`、`PluginManifest`、`App` | `New`、`FromConfig`、`WithName`、`WithVersion`、`WithConfig`、`WithCatalog`、`WithPluginDescriptors`（仅注册不隐式切白名单）、`WithEnabledPlugins`（白名单过滤并自动拉起传递 `DependsOn` 依赖）、`WithPluginInstance`（预绑定实例与 `WithEnabledPlugins` 正交叠加）、`WithServers`、`WithClient`（借用）、`WithManagedClient`（接管资源）、`RegisterDescriptorFields`、`WithPeers`、`WithFilters`、`WithPacketFilters`、`WithTelemetry`、`WithDeregisterHook`、`WithDrainTimings` |
 
 ---
 

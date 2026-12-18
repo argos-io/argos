@@ -1028,6 +1028,10 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	checks := make(map[string]any)
 	failed := false
 
+	if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		return emit(stdout, stderr, jsonOut, "doctor", ExitDoctorFailed, nil, []Diag{{Severity: "error", Code: "INVALID_ROOT", Path: root, Message: "doctor requires an existing readable directory"}})
+	}
+
 	// 1. Go version check (>= 1.27)
 	goVerOut, err := exec.CommandContext(ctx, "go", "version").CombinedOutput()
 	goVerStr := strings.TrimSpace(string(goVerOut))
@@ -1129,6 +1133,10 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 	//    - Optional DDD internal/domain boundary isolation
 	scan := scanWorkspace(root)
 
+	if scan.readErr != nil {
+		failed = true
+		diags = append(diags, Diag{Severity: "error", Code: "SCAN_FAILED", Message: scan.readErr.Error()})
+	}
 	if len(scan.syntaxErrors) > 0 {
 		failed = true
 		checks["go_syntax"] = "fail"
@@ -1143,7 +1151,13 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 		}
 	}
 
-	checks["zero_framework_wrappers"] = len(scan.wrapperHits) == 0
+	if err := checkWorkspaceDeps(ctx, root); err != nil {
+		failed = true
+		checks["zero_framework_wrappers"] = false
+		diags = append(diags, Diag{Severity: "error", Code: "DEPENDENCY_GRAPH_FAILED", Message: err.Error()})
+	} else {
+		checks["zero_framework_wrappers"] = len(scan.wrapperHits) == 0 && scan.readErr == nil
+	}
 	if len(scan.wrapperHits) > 0 {
 		failed = true
 		for _, hit := range scan.wrapperHits {
@@ -1243,64 +1257,11 @@ func defaultRuntimeSchemaStore() *config.Store {
 			continue
 		}
 		_ = cat.Register(desc)
-		registerDescriptorFields(s, desc)
+		app.RegisterDescriptorFields(s, desc)
 	}
 	// Delegate filter schema registration and ConfigSchema sensitive path extraction to app.New.
 	_ = app.New(app.WithConfig(s), app.WithCatalog(cat))
 	return s
-}
-
-func registerDescriptorFields(s *config.Store, desc *plugin.Descriptor) {
-	if s == nil || desc == nil || len(desc.ConfigSchema) == 0 {
-		return
-	}
-	prefix := desc.ConfigPrefix
-	if prefix == "" {
-		prefix = string(desc.Ref.Kind) + "." + desc.Ref.Name
-	}
-	var root map[string]any
-	if err := json.Unmarshal(desc.ConfigSchema, &root); err != nil {
-		return
-	}
-	props, ok := root["properties"].(map[string]any)
-	if !ok {
-		return
-	}
-	keys := make([]string, 0, len(props))
-	for k := range props {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		propMap, ok := props[k].(map[string]any)
-		if !ok {
-			continue
-		}
-		typ, _ := propMap["type"].(string)
-		if typ == "" {
-			typ = "object"
-		}
-		description, _ := propMap["description"].(string)
-		sens := false
-		if v, ok := propMap["x-sensitive"].(bool); ok && v {
-			sens = true
-		}
-		if v, ok := propMap["writeOnly"].(bool); ok && v {
-			sens = true
-		}
-		mut := config.MutabilityStatic
-		if desc.Ref.Kind == plugin.KindFilter || desc.Ref.Kind == plugin.KindInterceptor || desc.Ref.Kind == plugin.KindSecurity {
-			mut = config.MutabilityDynamic
-		}
-		s.RegisterSchema(config.FieldMeta{
-			Path:        prefix + "." + k,
-			Type:        typ,
-			Description: description,
-			Mutability:  mut,
-			Default:     propMap["default"],
-			Sensitive:   sens,
-		})
-	}
 }
 
 func resolveImportPaths(paths []string, workDir string) []string {
@@ -1938,6 +1899,7 @@ type dddViolation struct {
 }
 
 type workspaceScan struct {
+	readErr       error
 	syntaxErrors  []syntaxViolation
 	wrapperHits   []string
 	envViolations []envViolation
@@ -1956,9 +1918,9 @@ func scanWorkspace(root string) workspaceScan {
 	var res workspaceScan
 	fset := token.NewFileSet()
 
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	res.readErr = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		if d.IsDir() {
 			if d.Name() == ".git" || d.Name() == "vendor" {
@@ -1981,7 +1943,7 @@ func scanWorkspace(root string) workspaceScan {
 			}
 			raw, err := os.ReadFile(p)
 			if err != nil {
-				return nil
+				return err
 			}
 			for _, mod := range parseGoModRequires(string(raw)) {
 				if isForbiddenRPCWrapper(mod) {

@@ -87,8 +87,8 @@ func (r *Registry) Set(target string, eps []naming.Endpoint) {
 		r.targets = make(map[string][]naming.Endpoint)
 	}
 	r.targets[target] = list
-	subs := slices.Clone(r.watchers[target])
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	subs := r.watchers[target]
 
 	for _, w := range subs {
 		cp := make([]naming.Endpoint, len(list))
@@ -104,8 +104,12 @@ func (r *Registry) Resolve(_ context.Context, target string) ([]naming.Endpoint,
 		return []naming.Endpoint{{Address: target}}, nil
 	}
 	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.resolveLocked(target)
+}
+
+func (r *Registry) resolveLocked(target string) ([]naming.Endpoint, error) {
 	eps, ok := r.targets[target]
-	r.mu.RUnlock()
 	if !ok {
 		if target == "" {
 			return nil, errors.New(errors.CodeNotFound, "empty target")
@@ -123,24 +127,28 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	eps, err := r.Resolve(ctx, target)
+	if r == nil {
+		r = NewRegistry(nil)
+	}
+	canceled := ctx.Err() != nil
+	r.mu.Lock()
+	eps, err := r.resolveLocked(target)
 	if err != nil {
+		r.mu.Unlock()
 		return nil, err
 	}
 	w := &staticWatcher{ch: make(chan naming.Event, 1)}
 	w.ch <- naming.Event{Endpoints: eps}
-	if ctx.Err() != nil {
+	if canceled {
+		r.mu.Unlock()
 		w.close()
 		return w.ch, nil
 	}
-	if r != nil {
-		r.mu.Lock()
-		if r.watchers == nil {
-			r.watchers = make(map[string][]*staticWatcher)
-		}
-		r.watchers[target] = append(r.watchers[target], w)
-		r.mu.Unlock()
+	if r.watchers == nil {
+		r.watchers = make(map[string][]*staticWatcher)
 	}
+	r.watchers[target] = append(r.watchers[target], w)
+	r.mu.Unlock()
 	context.AfterFunc(ctx, func() {
 		if r != nil {
 			r.mu.Lock()

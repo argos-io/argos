@@ -518,28 +518,15 @@ func (a *App) buildStageFilters(
 						ic = cur.interceptor
 					} else {
 						var reused bool
-						if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
-							if prev.fingerprint == fp {
-								ic = prev.interceptor
-								reused = true
-							} else if rl, canReload := prev.interceptor.(plugin.Reloader); canReload {
-								if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
-									return nil, true, err
-								}
-								prev.fingerprint = fp
-								ic = prev.interceptor
-								reused = true
-							} else {
-								var err error
-								ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
-								if err != nil {
-									return nil, true, err
-								}
-								*newlyCreated = append(*newlyCreated, ic)
-							}
+						if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() && prev.fingerprint == fp {
+							ic = prev.interceptor
+							reused = true
 						} else {
-							var err error
-							ic, err = ff.NewFilter(ctx, config.NewMapDecoder(rule.Config))
+							dec, err := config.NewMapDecoderChecked(rule.Config)
+							if err != nil {
+								return nil, true, err
+							}
+							ic, err = ff.NewFilter(ctx, dec)
 							if err != nil {
 								return nil, true, err
 							}
@@ -751,28 +738,15 @@ func (a *App) buildPacketFilters(
 					}
 					var pf transport.PacketFilter
 					var reused bool
-					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() {
-						if prev.fingerprint == fp {
-							pf = prev.filter
-							reused = true
-						} else if rl, canReload := prev.filter.(plugin.Reloader); canReload {
-							if err := rl.Reload(ctx, config.NewMapDecoder(rule.Config)); err != nil {
-								return nil, true, err
-							}
-							prev.fingerprint = fp
-							pf = prev.filter
-							reused = true
-						} else {
-							var err error
-							pf, err = pff.NewPacketFilter(ctx, config.NewMapDecoder(rule.Config))
-							if err != nil {
-								return nil, true, err
-							}
-							*newlyCreated = append(*newlyCreated, pf)
-						}
+					if prev, exists := prevFactory[trackKey]; exists && prev.pluginRef == ref.String() && prev.fingerprint == fp {
+						pf = prev.filter
+						reused = true
 					} else {
-						var err error
-						pf, err = pff.NewPacketFilter(ctx, config.NewMapDecoder(rule.Config))
+						dec, err := config.NewMapDecoderChecked(rule.Config)
+						if err != nil {
+							return nil, true, err
+						}
+						pf, err = pff.NewPacketFilter(ctx, dec)
 						if err != nil {
 							return nil, true, err
 						}

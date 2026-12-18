@@ -23,8 +23,9 @@ type ServerTransport struct {
 	network  string
 	listener net.Listener
 
-	mu     sync.Mutex
-	closed bool
+	mu               sync.Mutex
+	closed           bool
+	acceptingStopped bool
 	// conns tracks every accepted connection that still has a running
 	// handler; the channel is closed when that handler returns.
 	conns map[net.Conn]chan struct{}
@@ -113,7 +114,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 		conn, err := ln.Accept()
 		if err != nil {
 			s.mu.Lock()
-			closed := s.closed
+			closed := s.closed || s.acceptingStopped
 			s.mu.Unlock()
 			if closed || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
@@ -123,7 +124,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 
 		done := make(chan struct{})
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.acceptingStopped {
 			s.mu.Unlock()
 			_ = conn.Close()
 			return nil
@@ -159,6 +160,22 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 func (s *ServerTransport) ServePackets(context.Context, func(context.Context, transport.PacketStream)) error {
 	return errors.New(errors.CodeUnimplemented, "tcptransport is a native ByteStream transport")
 }
+
+// StopAccept releases only the listener; active calls can still complete.
+func (s *ServerTransport) StopAccept(context.Context) error {
+	s.mu.Lock()
+	s.acceptingStopped = true
+	ln := s.listener
+	s.mu.Unlock()
+	if ln != nil {
+		if err := ln.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+			return errors.Wrap(errors.CodeInternal, "failed to stop TCP listener", err)
+		}
+	}
+	return nil
+}
+
+func (t *Transport) StopAccept(ctx context.Context) error { return t.srv.StopAccept(ctx) }
 
 // Close stops accepting new connections and waits for in-flight connection
 // handlers to return until ctx is done; it then cancels handler contexts and
@@ -531,4 +548,3 @@ func (t *Transport) Inspect() any {
 
 func (s *ServerTransport) Stop(ctx context.Context) error { return s.Close(ctx) }
 func (c *ClientTransport) Stop(ctx context.Context) error { return c.Close(ctx) }
-

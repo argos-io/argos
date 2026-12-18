@@ -141,7 +141,7 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **Transport**：`testing/argostest` In-Memory Broker（M2）与 `plugin/transport/{nats,kafka}`（M4），入站帧统一受 `transport.LimitRecv` 大小边界保护。
 - **Codec Pipeline**：`CloudEventsCodec`（`structured` 或 `binary` 模式，规范映射 `ce_id`, `ce_source`, `ce_type`, `ce_traceparent`）+ `proto`/`json` Serializer
 - **投递语义、水位线提交与回复安全边界**：
-  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，并受 `WithMaxRedeliveries` 保护避免毒丸无限重投；对于未显式调用 `Delivery` 的强类型 `OneWay` Handler 及解码/路由异常，`core/server` 自动执行默认结算（成功 → `Ack`；`IsRetryable(err)` → `Nack(Requeue: true)`；不可重试或解码异常 → `DeadLetter` 或 `Nack(Requeue: false)`），同时对显式调用过 `Delivery` 的 Handler 保持幂等不重复结算；
+  - 入站 `Envelope.Delivery` 绑定底层 `Ack`/`Nack(Requeue/Delay)`/`Extend`/`DeadLetter`，并受 `WithMaxRedeliveries` 保护避免毒丸无限重投；对于未显式调用 `Delivery` 的强类型 `OneWay` Handler 及解码/路由异常，`core/server` 自动执行默认结算（成功 → `Ack`；`IsRetryable(err)` → `Nack(Requeue: true)`；不可重试或解码异常 → `DeadLetter`，仅明确返回 `UNIMPLEMENTED` 时回退为 `Nack(Requeue: false)`；临时故障保留未结算消息），同时对显式调用过 `Delivery` 的 Handler 保持幂等不重复结算；
   - **Kafka 分区连续水位线提交与有界反压**：`plugin/transport/kafka` 内置按 `(Topic, Partition)` 追踪的 `watermarkTracker`，允许消息并发乱序处理，但**仅提交从最低未完成 offset 起连续已确认的前缀**（并在分区 Rebalance `OnPartitionsRevoked` 时清理状态），且受 `WithMaxPendingPerPartition`（默认 `1024`）有界反压保护防止慢消息卡住水位线引发无界积压；
   - **NATS JetStream 校验不覆盖**：启动时若目标 Stream 已存在，默认仅校验其 `Subjects` 是否覆盖当前订阅主题（不覆盖则以 `CodeFailedPrecondition` + `Remediation` 快速失败），**绝不静默调用 `UpdateStream` 覆盖运维侧保留策略/副本数**（仅当显式配置 `WithStreamUpdate(true)` 时才自动更新）；
   - **服务端 `reply_to` 目标前缀白名单（防消息重定向滥用）**：Request-Reply 模式下，服务端向 `mq.reply_to` 回包前强制校验目标主题是否命中 `WithAllowedReplyPrefixes`（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`），未命中目标将被拒绝并记告警日志，防止恶意生产者把响应重定向到任意内部命令主题。

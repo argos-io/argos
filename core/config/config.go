@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -101,20 +102,29 @@ type Decoder interface {
 	Keys() []string
 }
 
-// NewMapDecoder constructs an isolated read-only Decoder backed by nested map data.
+// NewMapDecoder returns an isolated decoder, empty on conflicting paths.
+// Use NewMapDecoderChecked when loading user configuration.
 func NewMapDecoder(data map[string]any) Decoder {
+	d, err := NewMapDecoderChecked(data)
+	if err != nil {
+		return NewStore().Sub("")
+	}
+	return d
+}
+
+// NewMapDecoderChecked rejects duplicate normalized paths before publishing any values.
+func NewMapDecoderChecked(data map[string]any) (Decoder, error) {
+	flat := make(map[string]any)
+	if err := flattenMap("", data, flat); err != nil {
+		return nil, err
+	}
 	s := NewStore()
-	if len(data) > 0 {
-		flat := make(map[string]any)
-		flattenMap("", data, flat)
-		for k, v := range flat {
-			p := normalizePath(k)
-			if p != "" {
-				s.defaults[p] = layerValue{value: cloneConfigValue(v), source: SourceDefault, location: "map"}
-			}
+	for k, v := range flat {
+		if k != "" {
+			s.defaults[k] = layerValue{value: cloneConfigValue(v), source: SourceDefault, location: "map"}
 		}
 	}
-	return s.Sub("")
+	return s.Sub(""), nil
 }
 
 type layerValue struct {
@@ -259,12 +269,20 @@ func (s *Store) RegisterFlagAlias(flagName, path string) {
 }
 
 // RegisterSchema registers FieldMeta descriptors and optionally seeds their defaults.
-func (s *Store) RegisterSchema(fields ...FieldMeta) {
+func (s *Store) RegisterSchema(fields ...FieldMeta) { s.registerSchema(false, fields...) }
+
+// RegisterSchemaIfAbsent preserves explicitly configured field metadata.
+func (s *Store) RegisterSchemaIfAbsent(fields ...FieldMeta) { s.registerSchema(true, fields...) }
+
+func (s *Store) registerSchema(onlyMissing bool, fields ...FieldMeta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, f := range fields {
 		p := normalizePath(f.Path)
 		if p == "" {
+			continue
+		}
+		if _, exists := s.schema[p]; onlyMissing && exists {
 			continue
 		}
 		f.Path = p
@@ -312,7 +330,9 @@ func (s *Store) LoadBytes(parser Parser, data []byte, location string) error {
 			WithRemediation("Verify YAML syntax and types, or run argos config explain.")
 	}
 	flat := make(map[string]any)
-	flattenMap("", raw, flat)
+	if err := flattenMap("", raw, flat); err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -664,7 +684,8 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
-	draft := s.Clone()
+	base := s.Clone()
+	draft := base.Clone()
 	draft.liveParent = s
 	defer draft.draftDone.Store(true)
 
@@ -676,7 +697,7 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 
 	draft.mu.RLock()
 	s.mu.RLock()
-	changed := diffStores(s, draft)
+	changed := diffStores(base, draft)
 	var staticViolations []string
 	for _, p := range changed {
 		if !s.isDynamicPathLocked(p) {
@@ -701,11 +722,14 @@ func (s *Store) Reload(ctx context.Context, prepare func(draft *Store) error, on
 		}
 	}
 
+	draft.mu.RLock()
+	defer draft.mu.RUnlock()
 	s.mu.Lock()
-	s.defaults = draft.defaults
-	s.file = draft.file
-	s.flags = draft.flags
-	s.override = draft.override
+	// Apply only edits made on the draft, preserving unrelated direct writes.
+	mergeLayer(s.defaults, base.defaults, draft.defaults)
+	mergeLayer(s.file, base.file, draft.file)
+	mergeLayer(s.flags, base.flags, draft.flags)
+	mergeLayer(s.override, base.override, draft.override)
 	s.mu.Unlock()
 	return nil
 }
@@ -804,6 +828,20 @@ func isCanonicalInt(raw string) bool {
 	return !(digits == "0" && raw != "0") // reject "-0"
 }
 
+func mergeLayer(dst, base, next map[string]layerValue) {
+	for k := range base {
+		if _, ok := next[k]; !ok {
+			delete(dst, k)
+		}
+	}
+	for k, v := range next {
+		if old, ok := base[k]; !ok || !reflect.DeepEqual(old, v) {
+			v.value = cloneConfigValue(v.value)
+			dst[k] = v
+		}
+	}
+}
+
 func diffStores(cur, next *Store) []string {
 	seen := make(map[string]struct{})
 	for _, p := range cur.allPathsLocked() {
@@ -816,7 +854,7 @@ func diffStores(cur, next *Store) []string {
 	for p := range seen {
 		lv1, ok1 := cur.resolveLocked(p)
 		lv2, ok2 := next.resolveLocked(p)
-		if ok1 != ok2 || fmt.Sprintf("%#v", lv1.value) != fmt.Sprintf("%#v", lv2.value) {
+		if ok1 != ok2 || !reflect.DeepEqual(lv1.value, lv2.value) {
 			changed = append(changed, p)
 		}
 	}
@@ -838,18 +876,25 @@ func normalizePath(p string) string {
 	return strings.Trim(s, ".")
 }
 
-func flattenMap(prefix string, m map[string]any, out map[string]any) {
+func flattenMap(prefix string, m map[string]any, out map[string]any) error {
 	for k, v := range m {
 		full := k
 		if prefix != "" {
 			full = prefix + "." + k
 		}
 		if sub, ok := v.(map[string]any); ok {
-			flattenMap(full, sub, out)
+			if err := flattenMap(full, sub, out); err != nil {
+				return err
+			}
 		} else {
-			out[full] = v
+			key := normalizePath(full)
+			if _, exists := out[key]; exists {
+				return errors.Newf(errors.CodeInvalidArgument, "duplicate configuration path %q", key)
+			}
+			out[key] = v
 		}
 	}
+	return nil
 }
 
 type storeDecoder struct {

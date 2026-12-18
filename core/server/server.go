@@ -132,8 +132,8 @@ func WithHandshakeTimeout(d time.Duration) Option {
 const DefaultMaxConcurrentRequestsPerConn = 1024
 
 // WithMaxConcurrentRequestsPerConn bounds concurrently executing unary requests
-// per connection. When the bound is reached the Server stops reading from that
-// connection (backpressure) until a request completes; no request is dropped.
+// per connection. Plain connections pause reads. Multiplexed transports may
+// reject new work with RESOURCE_EXHAUSTED to keep existing streams moving.
 // n <= 0 disables the bound.
 func WithMaxConcurrentRequestsPerConn(n int) Option {
 	return func(s *Server) {
@@ -404,9 +404,11 @@ func (s *Server) Serve(ctx context.Context) error {
 		t := tr
 		go func() {
 			defer s.serveWg.Done()
-			report(t.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
-				s.handleByteStream(sCtx, bs)
-			}))
+			if mux, ok := t.(transport.MultiplexedServer); ok {
+				report(mux.ServeWithLimit(ctx, s.handleByteStream, s.maxConnConcurrency))
+				return
+			}
+			report(t.Serve(ctx, s.handleByteStream))
 		}()
 		go func() {
 			defer s.serveWg.Done()
@@ -447,8 +449,20 @@ func (s *Server) Drain(ctx context.Context) error {
 	s.admitMu.Lock()
 	s.draining.Store(true)
 	s.admitMu.Unlock()
+	var pending []transport.ServerTransport
+	var closeErr error
+	record := func(err error) {
+		if err != nil && closeErr == nil {
+			closeErr = errors.From(err)
+		}
+	}
 	for _, tr := range s.transports {
-		_ = tr.Close(ctx)
+		if listener, ok := tr.(transport.AcceptStopper); ok {
+			record(listener.StopAccept(ctx))
+			pending = append(pending, tr)
+		} else {
+			record(tr.Close(ctx))
+		}
 	}
 
 	inFlightDone := make(chan struct{})
@@ -460,11 +474,17 @@ func (s *Server) Drain(ctx context.Context) error {
 	case <-inFlightDone:
 	case <-ctx.Done():
 		s.forceCloseConns()
+		for _, tr := range pending {
+			_ = tr.Close(ctx)
+		}
 		return errors.Wrap(errors.CodeDeadlineExceeded, "server drain timed out with in-flight work remaining", ctx.Err())
 	}
 
 	// No new work can be admitted; the remaining connections are idle.
 	s.forceCloseConns()
+	for _, tr := range pending {
+		record(tr.Close(ctx))
+	}
 	serveDone := make(chan struct{})
 	go func() {
 		s.serveWg.Wait()
@@ -472,7 +492,7 @@ func (s *Server) Drain(ctx context.Context) error {
 	}()
 	select {
 	case <-serveDone:
-		return nil
+		return closeErr
 	case <-ctx.Done():
 		return errors.Wrap(errors.CodeDeadlineExceeded, "server drain timed out waiting for transports to stop", ctx.Err())
 	}
@@ -668,7 +688,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		}
 		if reqEnv != nil {
 			if td, ok := reqEnv.Delivery.(*trackedDelivery); ok {
-				autoSettleDelivery(errCtx, td, outErr)
+				s.autoSettleDelivery(errCtx, td, outErr)
 			}
 		}
 		if cid != "" {
@@ -685,8 +705,8 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		if encTarget == nil {
 			encTarget = reqEnv
 		}
-		respPkt, encErr := proto.Codec().EncodeResponse(errCtx, encTarget, s.wireErr(outErr, info), reqSpec, reg)
-		if encErr == nil && respPkt != nil {
+		respPkt := s.encodeUnaryResponse(errCtx, proto.Codec(), encTarget, s.wireErr(outErr, info), reqSpec, reg, cid)
+		if respPkt != nil {
 			if cid != "" {
 				if respPkt.Headers == nil {
 					respPkt.Headers = make(message.Metadata)
@@ -701,14 +721,22 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	}
 
 	finalizeStream := func(streamCtx context.Context, streamErr error, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, reg *codec.Registry) {
+		streamCtx, cancel := context.WithTimeout(streamCtx, 5*time.Second)
+		defer cancel()
 		if sf, ok := proto.Codec().(codec.StreamFinalizer); ok {
 			writeMu.Lock()
 			hw := headWritten
 			writeMu.Unlock()
 			endPkt, encErr := sf.EncodeStreamEnd(streamCtx, ps, hw, s.wireErr(streamErr, callInfoOf(streamCtx)), reqSpec, reg)
-			if encErr == nil && endPkt != nil {
+			if encErr != nil {
+				s.logger.Error("argos: stream end encoding failed", "code", errors.CodeOf(encErr))
+				return
+			}
+			if endPkt != nil {
 				writeMu.Lock()
-				_ = writeResponsePacket(streamCtx, ps, endPkt, &headWritten)
+				if err := writeResponsePacket(streamCtx, ps, endPkt, &headWritten); err != nil {
+					s.logger.Error("argos: stream finalization failed", "code", errors.CodeOf(err))
+				}
 				writeMu.Unlock()
 			}
 			return
@@ -781,7 +809,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				return streamH(hCtx, sw)
 			})
 			streamErr := s.callStream(callCtx, wrapped, st, callInfo)
-			finalizeStream(st.Context(), streamErr, headEnv, headSpec, reg)
+			finalizeStream(pipeline.WithCallInfo(ctx, callInfo), streamErr, headEnv, headSpec, reg)
 			s.inFlight.Done()
 			return
 		}
@@ -873,7 +901,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				return streamH(hCtx, sw)
 			})
 			streamErr := s.callStream(streamCtx, wrapped, st, callInfo)
-			finalizeStream(st.Context(), streamErr, env, spec, reg)
+			finalizeStream(callCtx, streamErr, env, spec, reg)
 			cancelDl()
 			s.inFlight.Done()
 			return true
@@ -915,7 +943,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			respEnv, respErr := s.callUnary(dlCtx, wrapped, reqEnv, info)
 			if reqEnv.Pattern == message.PatternOneWay {
 				if td, ok := reqEnv.Delivery.(*trackedDelivery); ok {
-					autoSettleDelivery(dlCtx, td, respErr)
+					s.autoSettleDelivery(dlCtx, td, respErr)
 				}
 				return
 			}
@@ -929,8 +957,8 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
 				}
 			}
-			respPkt, encErr := proto.Codec().EncodeResponse(dlCtx, respEnv, s.wireErr(respErr, info), reqSpec, reg)
-			if encErr != nil || respPkt == nil {
+			respPkt := s.encodeUnaryResponse(dlCtx, proto.Codec(), respEnv, s.wireErr(respErr, info), reqSpec, reg, cid)
+			if respPkt == nil {
 				return
 			}
 			if cid != "" {
@@ -941,7 +969,9 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				respPkt.Headers.Set(peer.HeaderFrameKind, peer.KindResponse)
 			}
 			writeMu.Lock()
-			_ = writeResponsePacket(dlCtx, ps, respPkt, &headWritten)
+			if err := writeResponsePacket(dlCtx, ps, respPkt, &headWritten); err != nil {
+				s.logger.Error("argos: response write failed", "code", errors.CodeOf(err))
+			}
 			writeMu.Unlock()
 		}(callCtx, callInfo, env, spec, unaryH, corrID)
 		return false
@@ -1053,6 +1083,36 @@ func buildServerCallInfo(protoName string, env *message.Envelope, spec *contract
 		}
 	}
 	return info
+}
+
+// encodeUnaryResponse checks the payload before committing success headers.
+// A small send budget may not even fit the protocol's normal error body.
+func (s *Server) encodeUnaryResponse(ctx context.Context, c codec.EnvelopeCodec, env *message.Envelope, callErr error, spec *contract.OperationSpec, reg *codec.Registry, cid string) *transport.Packet {
+	pkt, err := c.EncodeResponse(ctx, env, callErr, spec, reg)
+	maxSend := reg.EffectiveMaxSendSize()
+	if err == nil && (pkt == nil || len(pkt.Payload) <= maxSend) {
+		return pkt
+	}
+
+	failure := errors.New(errors.CodeInternal, "response encoding failed")
+	status := "500"
+	if err == nil || errors.CodeOf(err) == errors.CodeResourceExhausted {
+		failure = errors.New(errors.CodeResourceExhausted, "response exceeds send limit")
+		status = "429"
+	}
+	s.logger.Error("argos: response encoding failed", "code", failure.Code)
+	fallback := &message.Envelope{}
+	if cid != "" {
+		fallback.Meta = message.Metadata{peer.HeaderCorrelationID: {cid}}
+	}
+	pkt, err = c.EncodeResponse(ctx, fallback, failure, spec, reg)
+	if err == nil && pkt != nil && len(pkt.Payload) <= maxSend {
+		return pkt
+	}
+	if head, ok := transport.StreamHeadFromContext(ctx); ok && head.Method != "" {
+		return &transport.Packet{Attrs: map[string]string{"http.status": status, "http.skip_empty_write": "true"}}
+	}
+	return nil
 }
 
 func writeResponsePacket(ctx context.Context, ps transport.PacketStream, respPkt *transport.Packet, headWritten *bool) error {
@@ -1298,20 +1358,25 @@ func (t *trackedDelivery) DeadLetter(ctx context.Context, reason error) error {
 	return nil
 }
 
-func autoSettleDelivery(ctx context.Context, td *trackedDelivery, callErr error) {
+func (s *Server) autoSettleDelivery(ctx context.Context, td *trackedDelivery, callErr error) {
 	if td == nil || td.settled.Load() {
 		return
 	}
-	settleCtx := context.WithoutCancel(ctx)
-	if callErr == nil {
-		_ = td.Ack(settleCtx)
-		return
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var err error
+	switch {
+	case callErr == nil:
+		err = td.Ack(settleCtx)
+	case errors.IsRetryable(callErr):
+		err = td.Nack(settleCtx, message.NackOptions{Requeue: true, Reason: callErr})
+	default:
+		err = td.DeadLetter(settleCtx, callErr)
+		if errors.CodeOf(err) == errors.CodeUnimplemented {
+			err = td.Nack(settleCtx, message.NackOptions{Reason: callErr})
+		}
 	}
-	if errors.IsRetryable(callErr) {
-		_ = td.Nack(settleCtx, message.NackOptions{Requeue: true, Reason: callErr})
-		return
-	}
-	if dlErr := td.DeadLetter(settleCtx, callErr); dlErr != nil {
-		_ = td.Nack(settleCtx, message.NackOptions{Requeue: false, Reason: callErr})
+	if err != nil {
+		s.logger.Error("argos: delivery remains unsettled", "code", errors.CodeOf(err))
 	}
 }

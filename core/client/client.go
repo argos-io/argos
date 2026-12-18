@@ -159,7 +159,13 @@ func WithTelemetry(tp telemetry.Provider) Option {
 // CallOption customizes a single outbound Call or Invoke.
 type CallOption func(*callConfig)
 
+// WithStreamSpec supplies generated operation metadata when no registry entry exists.
+func WithStreamSpec(spec *contract.OperationSpec) CallOption {
+	return func(cc *callConfig) { cc.streamSpec = spec }
+}
+
 type callConfig struct {
+	streamSpec *contract.OperationSpec
 	meta       message.Metadata
 	idempotent *bool
 	pattern    message.Pattern
@@ -245,6 +251,21 @@ func New(opts ...Option) *Client {
 		c.packetFilters.Append(c.localPacket...)
 	}
 	return c
+}
+
+// Close releases the selector watches and transport owned by the caller.
+// Do not call it on clients borrowing resources still in use elsewhere.
+func (c *Client) Close(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	_ = c.selector.Close()
+	if c.transport != nil {
+		if err := c.transport.Close(ctx); err != nil {
+			return errors.From(err)
+		}
+	}
+	return nil
 }
 
 // LogicalFilterChain returns the Client's outer Logical Call FilterChain.
@@ -738,6 +759,9 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 	var spec *contract.OperationSpec
 	if c.contracts != nil {
 		spec, _ = c.contracts.LookupOperation(service, method)
+	}
+	if spec == nil {
+		spec = cc.streamSpec
 	}
 	mergedMeta := meta.Clone()
 	if len(cc.meta) > 0 {

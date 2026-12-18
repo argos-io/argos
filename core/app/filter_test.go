@@ -290,7 +290,7 @@ func TestAppFilterProviderDecoupledDAGVsPriorityAndHotReload(t *testing.T) {
 	// Reload:
 	// - Disable otel-server
 	// - Keep rl-destructive unchanged -> MUST reuse same stateful instance (still at count 2 -> next hits limit!)
-	// - Update rel-rule config tag=v2 -> Reloadable filter reloads in-place without reconstructing!
+	// - Update rel-rule config tag=v2 -> Changed rules are staged independently.
 	err := a.Reload(t.Context(), func(draft *config.Store) error {
 		draft.SetOverride("filters.server", []map[string]any{
 			{
@@ -318,8 +318,8 @@ func TestAppFilterProviderDecoupledDAGVsPriorityAndHotReload(t *testing.T) {
 		t.Fatalf("Reload failed: %v", err)
 	}
 
-	if rlFactory.created.Load() != 1 || relFactory.created.Load() != 1 {
-		t.Fatalf("expected unchanged/reloadable rules to preserve instances: rl=%d rel=%d", rlFactory.created.Load(), relFactory.created.Load())
+	if rlFactory.created.Load() != 1 || relFactory.created.Load() != 2 {
+		t.Fatalf("expected only changed rules to be replaced: rl=%d rel=%d", rlFactory.created.Load(), relFactory.created.Load())
 	}
 
 	// Verify otel disabled and rel-rule updated in-place to v2 while rl still enforces existing state
@@ -328,7 +328,7 @@ func TestAppFilterProviderDecoupledDAGVsPriorityAndHotReload(t *testing.T) {
 	})
 	_, _ = hAfter(t.Context(), &message.Envelope{})
 	if len(reloadTrace) == 0 || reloadTrace[len(reloadTrace)-1] != "reloadable:v2" {
-		t.Fatalf("expected reloadable filter updated to tag v2, trace=%v", reloadTrace)
+		t.Fatalf("expected reloadable filter replaced with tag v2, trace=%v", reloadTrace)
 	}
 	for _, sp := range a.Inspect().Filters["server"] {
 		if sp.Name == "otel-server" {

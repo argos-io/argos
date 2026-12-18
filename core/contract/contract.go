@@ -255,6 +255,20 @@ type OperationLookup interface {
 	MatchHTTPRoute(httpMethod, path string) (*OperationSpec, map[string]string, bool)
 }
 
+func cloneSpec(spec *OperationSpec) *OperationSpec {
+	if spec == nil {
+		return nil
+	}
+	cp := *spec
+	cp.Operation = spec.Operation.Clone()
+	return &cp
+}
+
+type routeBucket struct {
+	method string
+	depth  int
+}
+
 type httpRoute struct {
 	method   string
 	template string
@@ -267,13 +281,13 @@ type httpRoute struct {
 type Registry struct {
 	mu     sync.RWMutex
 	ops    map[string]*OperationSpec
-	routes []httpRoute
+	routes map[routeBucket][]httpRoute
 }
 
 // NewRegistry returns an isolated empty Operation registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		ops: make(map[string]*OperationSpec),
+		ops: make(map[string]*OperationSpec), routes: make(map[routeBucket][]httpRoute),
 	}
 }
 
@@ -304,6 +318,7 @@ func (r *Registry) Register(spec *OperationSpec) error {
 		return fmt.Errorf("%w: operation service and name must be valid non-empty identifiers", ErrInvalidSpec)
 	}
 	key := opKey(svc, name)
+	spec = cloneSpec(spec)
 
 	var route *httpRoute
 	if spec.Operation.HTTP != nil && spec.Operation.HTTP.Path != "" {
@@ -347,7 +362,7 @@ func (r *Registry) Register(spec *OperationSpec) error {
 	}
 	if route != nil {
 		shape := routeShape(route.segments)
-		for _, existing := range r.routes {
+		for _, existing := range r.routes[routeBucket{route.method, len(route.segments)}] {
 			if existing.method == route.method && routeShape(existing.segments) == shape {
 				return fmt.Errorf("%w: %s %s conflicts with %s %s (%s)", ErrDuplicateRoute,
 					route.method, route.template, existing.method, existing.template,
@@ -358,17 +373,15 @@ func (r *Registry) Register(spec *OperationSpec) error {
 	r.ops[key] = spec
 
 	if route != nil {
-		r.routes = append(r.routes, *route)
-		// Prioritize more literal segments, then longer templates, then stable template order.
-		sort.SliceStable(r.routes, func(i, j int) bool {
-			if r.routes[i].literals != r.routes[j].literals {
-				return r.routes[i].literals > r.routes[j].literals
+		bucket := routeBucket{route.method, len(route.segments)}
+		routes := r.routes[bucket]
+		pos := sort.Search(len(routes), func(i int) bool {
+			if routes[i].literals != route.literals {
+				return routes[i].literals < route.literals
 			}
-			if len(r.routes[i].segments) != len(r.routes[j].segments) {
-				return len(r.routes[i].segments) > len(r.routes[j].segments)
-			}
-			return r.routes[i].template < r.routes[j].template
+			return routes[i].template > route.template
 		})
+		r.routes[bucket] = slices.Insert(routes, pos, *route)
 	}
 	return nil
 }
@@ -394,9 +407,9 @@ func (r *Registry) LookupOperation(service, method string) (*OperationSpec, bool
 		return nil, false
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	spec, ok := r.ops[opKey(service, method)]
-	return spec, ok
+	r.mu.RUnlock()
+	return cloneSpec(spec), ok
 }
 
 // MatchHTTPRoute matches an incoming HTTP method and path against registered HTTP bindings.
@@ -409,12 +422,9 @@ func (r *Registry) MatchHTTPRoute(httpMethod, path string) (*OperationSpec, map[
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, rt := range r.routes {
-		if rt.method != method {
-			continue
-		}
+	for _, rt := range r.routes[routeBucket{method, len(pathSegs)}] {
 		if params, ok := matchSegments(rt.segments, pathSegs); ok {
-			return rt.spec, params, true
+			return cloneSpec(rt.spec), params, true
 		}
 	}
 	return nil, nil, false
@@ -429,7 +439,7 @@ func (r *Registry) Operations() []*OperationSpec {
 	defer r.mu.RUnlock()
 	out := make([]*OperationSpec, 0, len(r.ops))
 	for _, spec := range r.ops {
-		out = append(out, spec)
+		out = append(out, cloneSpec(spec))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Operation.FullMethod() < out[j].Operation.FullMethod()
@@ -488,14 +498,19 @@ func matchSegments(tmpl, actual []string) (map[string]string, bool) {
 			if a == "" {
 				return nil, false
 			}
-			if params == nil {
-				params = make(map[string]string)
-			}
-			params[t[1:len(t)-1]] = a
 			continue
 		}
 		if t != a {
 			return nil, false
+		}
+	}
+	// Allocate parameters only once the whole template has matched.
+	for i, t := range tmpl {
+		if isParamSegment(t) {
+			if params == nil {
+				params = make(map[string]string)
+			}
+			params[t[1:len(t)-1]] = actual[i]
 		}
 	}
 	return params, true

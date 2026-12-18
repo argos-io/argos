@@ -158,7 +158,7 @@ $$\text{Code Defaults} < \text{Optional YAML File (\texttt{--config})} < \text{C
 
 | 变更分类 | 典型配置项 | 热更新触发时的行为 |
 | :--- | :--- | :--- |
-| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表、`filters.*` / `filters.packet` 编排规则 | `config.Store.Reload` 在克隆草稿上验证并计算 Diff，先验证无 `static` 冲突，再在回调中通知匹配路径且实现 `plugin.Reloader` 的插件并原子重组 `FilterChain` / `PacketFilterChain`；**未变更的 Filter 规则自动复用原实例以保留限流桶/熔断窗口**，变更且不可复用者先原子切换再停机销毁旧实例 |
+| **`dynamic`（可热更新）** | 日志级别、采样率、限流阈值、熔断阈值、超时默认值、路由权重、AuthZ 策略表、`filters.*` / `filters.packet` 编排规则 | `config.Store.Reload` 在克隆草稿上验证并计算 Diff，先验证无 `static` 冲突，再在回调中通知匹配路径且实现 `plugin.Reloader` 的插件并原子重组 `FilterChain` / `PacketFilterChain`；**未变更的 Filter 规则自动复用原实例以保留限流桶/熔断窗口**，工厂子配置变更时创建独立候选实例，全部验证通过后切链并停止旧实例；变更规则的限流桶和熔断窗口会重置 |
 | **`static`（仅启动期生效）** | 监听端口/网络协议类型、启用/卸载的底层传输插件拓扑、mTLS 根运行模式 | 检测到 `static` 字段变更时，**拒绝静默生效**，在审计日志与 reload 返回错误中明确提示需重启或重建实例，确保运行时一致性 |
 
 > **活视图 `Decoder` 与 Best-Effort 热更契约**：

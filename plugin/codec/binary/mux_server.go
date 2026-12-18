@@ -21,7 +21,7 @@ import (
 var _ transport.ServerTransport = (*MuxServerTransport)(nil)
 
 // MuxServerTransport adapts a ByteStream ServerTransport (TCP/TLS/UDS/MemPipe)
-// so a single physical connection can multiplex unlimited concurrent Unary RPCs,
+// so a single physical connection can multiplex concurrent Unary RPCs,
 // ServerStreams, ClientStreams, BidiStreams, and L2 Ping/Pong frames while
 // remaining backward-compatible with non-multiplexed binary and non-binary streams.
 type MuxServerTransport struct {
@@ -86,7 +86,12 @@ func (m *MuxServerTransport) Close(ctx context.Context) error {
 	return m.underlying.Close(ctx)
 }
 
-func (m *MuxServerTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
+func (m *MuxServerTransport) Serve(ctx context.Context, onStream func(context.Context, transport.ByteStream)) error {
+	return m.ServeWithLimit(ctx, onStream, 0)
+}
+
+// ServeWithLimit enforces a shared cap before spawning virtual stream handlers.
+func (m *MuxServerTransport) ServeWithLimit(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream), limit int) error {
 	if m == nil || m.underlying == nil {
 		return errors.New(errors.CodeFailedPrecondition, "mux underlying server transport is nil")
 	}
@@ -109,6 +114,7 @@ func (m *MuxServerTransport) Serve(ctx context.Context, onStream func(ctx contex
 		}
 
 		sc := newSrvMuxConn(connCtx, peekedBS, m.maxRecv, m.maxSend)
+		sc.limit = limit
 		m.mu.Lock()
 		if m.closing {
 			m.mu.Unlock()
@@ -150,6 +156,8 @@ type srvMuxConn struct {
 	closed   bool
 	streams  map[uint64]*srvVirtualStream
 	active   int
+	controls int
+	limit    int
 	streamWg sync.WaitGroup
 }
 
@@ -185,6 +193,13 @@ func (sc *srvMuxConn) startDrain() {
 	if idle {
 		_ = sc.rawBS.Close()
 	}
+}
+
+// serve is the sole creator; other goroutines can only release slots.
+func (sc *srvMuxConn) full() bool {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.limit > 0 && sc.active-sc.controls >= sc.limit
 }
 
 func (sc *srvMuxConn) isDraining() bool {
@@ -280,6 +295,9 @@ func (sc *srvMuxConn) onVirtualStreamDone(v *srvVirtualStream) {
 		delete(sc.streams, v.sid)
 	}
 	sc.active--
+	if v.control {
+		sc.controls--
+	}
 	if sc.draining && sc.active == 0 && !sc.closed {
 		sc.closed = true
 		closeRaw = true
@@ -348,11 +366,19 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 		switch ftype {
 		case FramePing, FramePong:
 			v := sc.createStream(sid, nil, false)
+			v.control = true
+			sc.mu.Lock()
+			sc.controls++
+			sc.mu.Unlock()
 			v.enqueueFrame(pkt.Payload)
 			v.closeRemoteWrite()
 			go sc.runVirtualStream(v, onStream)
 
 		case FrameStreamOpen:
+			if sc.full() {
+				sc.writeRejectError(sc.baseCtx, sid, errors.New(errors.CodeResourceExhausted, "physical connection concurrency limit reached"))
+				continue
+			}
 			if sc.isDraining() {
 				sc.writeRejectError(sc.baseCtx, sid, errors.New(errors.CodeUnavailable, "server is draining").
 					WithDomain(errors.DomainFramework).WithRetryable(true))
@@ -369,8 +395,17 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 
 		case FrameRequest, FrameStreamChunk:
 			v := sc.getStream(sid)
+			// Mux stream chunks must follow an admitted Open. A rejected or
+			// closed stream must not be re-created by a late data frame.
+			if v == nil && ftype == FrameStreamChunk && sid != 0 {
+				continue
+			}
 			if v != nil {
 				v.enqueueFrame(pkt.Payload)
+				continue
+			}
+			if sc.full() {
+				sc.writeRejectError(sc.baseCtx, sid, errors.New(errors.CodeResourceExhausted, "physical connection concurrency limit reached"))
 				continue
 			}
 			if sc.isDraining() {
@@ -400,6 +435,7 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 }
 
 type srvVirtualStream struct {
+	control     bool
 	parent      *srvMuxConn
 	ctx         context.Context
 	cancel      context.CancelFunc
