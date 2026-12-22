@@ -6,6 +6,7 @@ package kafkatransport
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/peer"
 	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/transport"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -304,20 +306,22 @@ func (s *ServerTransport) Start(_ context.Context) error {
 	if group == "" {
 		group = "argos-consumer"
 	}
+	onRevoke := func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+		s.mu.Lock()
+		tr := s.tracker
+		s.mu.Unlock()
+		if tr != nil {
+			tr.revoke(revoked)
+		}
+	}
 	kopts := []kgo.Opt{
 		kgo.SeedBrokers(s.opts.Brokers...),
 		kgo.ConsumerGroup(group),
 		kgo.DisableAutoCommit(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AllowAutoTopicCreation(),
-		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
-			s.mu.Lock()
-			tr := s.tracker
-			s.mu.Unlock()
-			if tr != nil {
-				tr.revoke(revoked)
-			}
-		}),
+		kgo.OnPartitionsRevoked(onRevoke),
+		kgo.OnPartitionsLost(onRevoke),
 	}
 	if s.opts.Topic != "" {
 		kopts = append(kopts, kgo.ConsumeTopics(s.opts.Topic))
@@ -536,8 +540,9 @@ func (s *ServerTransport) Stop(ctx context.Context) error {
 type ClientTransport struct {
 	opts Options
 
-	mu sync.Mutex
-	cl *kgo.Client
+	mu             sync.Mutex
+	cl             *kgo.Client
+	replyConsumers map[string]*sharedReplyConsumer
 }
 
 var (
@@ -546,6 +551,200 @@ var (
 	_ plugin.ReadyChecker       = (*ClientTransport)(nil)
 	_ plugin.Stopper            = (*ClientTransport)(nil)
 )
+
+const headerCloudEventsCorrID = "ce-correlationid"
+
+func extractCorrID(md message.Metadata) string {
+	if len(md) == 0 {
+		return ""
+	}
+	if id := md.Get(peer.HeaderCorrelationID); id != "" {
+		return id
+	}
+	return md.Get(headerCloudEventsCorrID)
+}
+
+type replyWaiter struct {
+	ch      chan *transport.Packet
+	corrIDs []string
+	closed  bool
+}
+
+type sharedReplyConsumer struct {
+	topic     string
+	cl        *kgo.Client
+	cancel    context.CancelFunc
+	done      chan struct{}
+	readyCh   chan struct{}
+	readyOnce sync.Once
+	logger    *slog.Logger
+
+	mu         sync.Mutex
+	closed     bool
+	byCorrID   map[string]*replyWaiter
+	unkeyed    map[*replyWaiter]struct{}
+	allWaiters map[*replyWaiter]struct{}
+}
+
+func (r *sharedReplyConsumer) register(corrID string) (*replyWaiter, error) {
+	w := &replyWaiter{ch: make(chan *transport.Packet, 64)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, errors.New(errors.CodeUnavailable, "Kafka shared reply consumer closed").
+			WithRetryable(true)
+	}
+	r.allWaiters[w] = struct{}{}
+	if corrID != "" {
+		w.corrIDs = append(w.corrIDs, corrID)
+		r.byCorrID[corrID] = w
+	} else {
+		r.unkeyed[w] = struct{}{}
+	}
+	return w, nil
+}
+
+func (r *sharedReplyConsumer) bindCorrID(w *replyWaiter, corrID string) {
+	if r == nil || w == nil || corrID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || w.closed {
+		return
+	}
+	delete(r.unkeyed, w)
+	if !slices.Contains(w.corrIDs, corrID) {
+		w.corrIDs = append(w.corrIDs, corrID)
+	}
+	r.byCorrID[corrID] = w
+}
+
+func (r *sharedReplyConsumer) unregister(w *replyWaiter) {
+	if r == nil || w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	delete(r.allWaiters, w)
+	delete(r.unkeyed, w)
+	for _, cid := range w.corrIDs {
+		if r.byCorrID[cid] == w {
+			delete(r.byCorrID, cid)
+		}
+	}
+	w.corrIDs = nil
+	close(w.ch)
+}
+
+func (r *sharedReplyConsumer) dispatch(pkt *transport.Packet) {
+	cid := extractCorrID(pkt.Headers)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	var target *replyWaiter
+	if cid != "" {
+		if w, ok := r.byCorrID[cid]; ok && !w.closed {
+			target = w
+		}
+	}
+	if target == nil && len(r.allWaiters) == 1 {
+		for w := range r.allWaiters {
+			if !w.closed {
+				target = w
+			}
+		}
+	} else if target == nil && cid == "" && len(r.unkeyed) == 1 {
+		for w := range r.unkeyed {
+			if !w.closed {
+				target = w
+			}
+		}
+	}
+	if target == nil {
+		return
+	}
+	select {
+	case target.ch <- pkt:
+	default:
+		r.logger.Warn("argos/kafka: dropping reply packet due to full waiter buffer", "topic", r.topic, "corr_id", cid)
+	}
+}
+
+func (r *sharedReplyConsumer) run(ctx context.Context, dlqTopic string, opts Options) {
+	defer close(r.done)
+	defer r.closeWaiters()
+	maxRecv := opts.MaxRecvMsgSize
+	var backoff fetchBackoff
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		fetches := r.cl.PollRecords(ctx, 16)
+		if ctx.Err() != nil {
+			return
+		}
+		closed, fetchErr := pollErrors(fetches)
+		if closed {
+			return
+		}
+		if fetchErr != nil && fetches.NumRecords() == 0 {
+			opts.logger().Warn("argos/kafka: reply fetch failed, backing off", "topic", r.topic, "error", fetchErr)
+			if !backoff.wait(ctx) {
+				return
+			}
+			continue
+		}
+		backoff.reset()
+		iter := fetches.RecordIter()
+		for !iter.Done() {
+			rec := iter.Next()
+			if len(rec.Value) > maxRecv {
+				opts.logger().Warn("argos/kafka: dropping oversized reply record",
+					"code", errors.CodeResourceExhausted.String(), "topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset,
+					"size", len(rec.Value), "limit", maxRecv)
+				continue
+			}
+			pkt := packetFromKafkaRecord(rec, r.cl, nil, dlqTopic, false, opts.MaxRedeliveries)
+			r.dispatch(pkt)
+		}
+	}
+}
+
+func (r *sharedReplyConsumer) closeWaiters() {
+	r.mu.Lock()
+	r.closed = true
+	for w := range r.allWaiters {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+	}
+	clear(r.allWaiters)
+	clear(r.unkeyed)
+	clear(r.byCorrID)
+	r.mu.Unlock()
+}
+
+func (r *sharedReplyConsumer) close(ctx context.Context) {
+	r.closeWaiters()
+	r.cancel()
+	r.cl.Close()
+	if ctx == nil {
+		<-r.done
+		return
+	}
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+	}
+}
 
 // NewClientTransport creates a Kafka ClientTransport producer client.
 func NewClientTransport(opts ...Option) (*ClientTransport, error) {
@@ -652,21 +851,121 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 	}, nil
 }
 
+// replyReadyHook signals readyCh once franz-go completes Metadata and
+// ListOffsets(AtEnd) and writes the first Fetch request (Kafka API key 1).
+// Direct (non-group) consumers cannot use kgo.OnPartitionsAssigned.
+type replyReadyHook struct {
+	once    *sync.Once
+	readyCh chan struct{}
+}
+
+func (h *replyReadyHook) OnBrokerWrite(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+	const kafkaFetchAPIKey = 1
+	if err == nil && key == kafkaFetchAPIKey {
+		h.once.Do(func() { close(h.readyCh) })
+	}
+}
+
+func (c *ClientTransport) getOrCreateReplyConsumer(subTopic string, opts Options) (*sharedReplyConsumer, error) {
+	c.mu.Lock()
+	if c.cl == nil {
+		c.mu.Unlock()
+		return nil, errors.New(errors.CodeUnavailable, "Kafka ClientTransport is closed").
+			WithRetryable(true)
+	}
+	if rc, ok := c.replyConsumers[subTopic]; ok {
+		c.mu.Unlock()
+		return rc, nil
+	}
+	c.mu.Unlock()
+
+	readyCh := make(chan struct{})
+	rc := &sharedReplyConsumer{
+		topic:      subTopic,
+		done:       make(chan struct{}),
+		readyCh:    readyCh,
+		logger:     opts.logger(),
+		byCorrID:   make(map[string]*replyWaiter),
+		unkeyed:    make(map[*replyWaiter]struct{}),
+		allWaiters: make(map[*replyWaiter]struct{}),
+	}
+	kopts := []kgo.Opt{
+		kgo.SeedBrokers(opts.Brokers...),
+		kgo.ConsumeTopics(subTopic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+		kgo.AllowAutoTopicCreation(),
+		kgo.WithHooks(&replyReadyHook{once: &rc.readyOnce, readyCh: readyCh}),
+	}
+	if opts.TLSConfig != nil {
+		kopts = append(kopts, kgo.DialTLSConfig(opts.TLSConfig))
+	}
+	// Apply the same SASL, dialer and TLS options as the producer.
+	kopts = append(kopts, opts.ClientOpts...)
+	subCl, err := kgo.NewClient(kopts...)
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeUnavailable, "failed to create Kafka shared reply client", err)
+	}
+	rc.cl = subCl
+
+	c.mu.Lock()
+	if c.cl == nil {
+		c.mu.Unlock()
+		subCl.Close()
+		return nil, errors.New(errors.CodeUnavailable, "Kafka ClientTransport is closed").
+			WithRetryable(true)
+	}
+	if existing, ok := c.replyConsumers[subTopic]; ok {
+		c.mu.Unlock()
+		subCl.Close()
+		return existing, nil
+	}
+	if c.replyConsumers == nil {
+		c.replyConsumers = make(map[string]*sharedReplyConsumer)
+	}
+	subCtx, subCancel := context.WithCancel(context.Background())
+	rc.cancel = subCancel
+	c.replyConsumers[subTopic] = rc
+	c.mu.Unlock()
+
+	dlqTopic := subTopic + ".dlq"
+	if opts.DLQTopic != "" && subTopic == opts.Topic {
+		dlqTopic = opts.DLQTopic
+	}
+	go rc.run(subCtx, dlqTopic, opts)
+	return rc, nil
+}
+
 func (c *ClientTransport) openReplyStream(ctx context.Context, prodCl *kgo.Client, pubTopic, subTopic string, head transport.StreamHead, opts Options) (*kafkaPacketStream, error) {
-	subPS, err := c.Subscribe(ctx, subTopic, "")
+	rc, err := c.getOrCreateReplyConsumer(subTopic, opts)
 	if err != nil {
 		return nil, err
 	}
-	ks := subPS.(*kafkaPacketStream)
+	w, err := rc.register(extractCorrID(head.Headers))
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-rc.readyCh:
+	case <-rc.done:
+		rc.unregister(w)
+		return nil, errors.New(errors.CodeUnavailable, "Kafka shared reply consumer stopped before ready").
+			WithRetryable(true)
+	case <-ctx.Done():
+		rc.unregister(w)
+		return nil, errors.From(ctx.Err())
+	}
 	return &kafkaPacketStream{
-		ctx:      ctx,
-		cl:       prodCl,
-		topic:    pubTopic,
-		maxSend:  opts.MaxSendMsgSize,
-		head:     head.Clone(),
-		pktCh:    ks.pktCh,
-		errCh:    ks.errCh,
-		closeFun: ks.closeFun,
+		ctx:           ctx,
+		cl:            prodCl,
+		topic:         pubTopic,
+		maxSend:       opts.MaxSendMsgSize,
+		head:          head.Clone(),
+		pktCh:         w.ch,
+		replyConsumer: rc,
+		replyWaiter:   w,
+		closeFun: func() {
+			rc.unregister(w)
+		},
 	}, nil
 }
 
@@ -692,9 +991,10 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 	var subCl *kgo.Client
 	if hasGroup {
 		tracker = newWatermarkTrackerWithLimit(c.opts.MaxPendingPerPartition, func(commitCtx context.Context, rec *kgo.Record) error { return subCl.CommitRecords(commitCtx, rec) })
-		kopts = append(kopts, kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+		onRevoke := func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
 			tracker.revoke(revoked)
-		}))
+		}
+		kopts = append(kopts, kgo.OnPartitionsRevoked(onRevoke), kgo.OnPartitionsLost(onRevoke))
 	}
 	// Apply the same SASL, dialer and TLS options as the producer.
 	kopts = append(kopts, c.opts.ClientOpts...)
@@ -780,14 +1080,19 @@ func (c *ClientTransport) Subscribe(ctx context.Context, topic, group string) (t
 	}, nil
 }
 
-// Close flushes buffered records and closes the producer client. The flush is
-// bounded by ctx, or by defaultFlushTimeout when ctx has no deadline, so an
-// unreachable broker cannot block shutdown forever.
+// Close flushes buffered records and closes the producer and shared reply consumers.
+// The flush is bounded by ctx, or by defaultFlushTimeout when ctx has no deadline,
+// so an unreachable broker cannot block shutdown forever.
 func (c *ClientTransport) Close(ctx context.Context) error {
 	c.mu.Lock()
 	cl := c.cl
 	c.cl = nil
+	consumers := c.replyConsumers
+	c.replyConsumers = nil
 	c.mu.Unlock()
+	for _, rc := range consumers {
+		rc.close(ctx)
+	}
 	if cl != nil {
 		_ = boundedFlush(ctx, cl)
 		cl.Close()
@@ -814,12 +1119,104 @@ func (c *ClientTransport) Stop(ctx context.Context) error {
 	return c.Close(ctx)
 }
 
+var kafkaConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"brokers": {
+			"type": "array",
+			"items": { "type": "string" },
+			"x-mutability": "static",
+			"description": "Kafka seed broker addresses."
+		},
+		"topic": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "Primary Kafka topic for consumption or production."
+		},
+		"group": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "Kafka consumer group ID."
+		},
+		"dlq_topic": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "Dead-letter topic for failed records (defaults to <topic>.dlq)."
+		},
+		"max_recv_msg_size": {
+			"type": "integer",
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum accepted inbound Kafka record payload size in bytes."
+		},
+		"max_send_msg_size": {
+			"type": "integer",
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum outbound Kafka record payload size in bytes."
+		},
+		"max_redeliveries": {
+			"type": "integer",
+			"default": 5,
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum Nack(Requeue) republishes per record before dead-lettering."
+		},
+		"max_pending_per_partition": {
+			"type": "integer",
+			"default": 1024,
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum uncommitted in-flight records tracked per partition."
+		},
+		"allowed_reply_prefixes": {
+			"type": "array",
+			"items": { "type": "string" },
+			"x-mutability": "static",
+			"description": "Permitted server-side reply_to destination topic prefixes."
+		}
+	}
+}`)
+
+func stringList(cfg config.Decoder, key string) []string {
+	v, ok := cfg.Get(key)
+	if !ok || v == nil {
+		return nil
+	}
+	var out []string
+	add := func(s string) {
+		for _, tok := range strings.Split(s, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	switch vv := v.(type) {
+	case string:
+		add(vv)
+	case []string:
+		for _, s := range vv {
+			add(s)
+		}
+	case []any:
+		for _, e := range vv {
+			if s, ok := e.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
 // Descriptor exposes Kafka transport registration metadata for plugin.Catalog.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindTransport, Name: "kafka"},
-		Version:     "0.1.0",
-		Description: "Pure-Go Apache Kafka PacketStream transport via franz-go",
+		Ref:          plugin.Ref{Kind: plugin.KindTransport, Name: "kafka"},
+		Version:      "0.1.0",
+		Description:  "Pure-Go Apache Kafka PacketStream transport via franz-go",
+		ConfigSchema: kafkaConfigSchema,
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			var opts []Option
 			if cfg != nil {
@@ -852,6 +1249,9 @@ func Descriptor() *plugin.Descriptor {
 				if n := cfg.Int("max_pending_per_partition", 0); n > 0 {
 					opts = append(opts, WithMaxPendingPerPartition(n))
 				}
+				if prefixes := stringList(cfg, "allowed_reply_prefixes"); len(prefixes) > 0 {
+					opts = append(opts, WithAllowedReplyPrefixes(prefixes...))
+				}
 			}
 			return &ServerTransport{
 				opts:    defaultOptions(opts...),
@@ -874,6 +1274,8 @@ type kafkaPacketStream struct {
 	trailers             message.Metadata
 	pktCh                <-chan *transport.Packet
 	errCh                <-chan error
+	replyConsumer        *sharedReplyConsumer
+	replyWaiter          *replyWaiter
 	closeFun             func()
 	mu                   sync.Mutex
 	closed               bool
@@ -982,6 +1384,11 @@ func (s *kafkaPacketStream) WritePacket(ctx context.Context, pkt *transport.Pack
 		Topic: topic,
 	}
 	if pkt != nil {
+		if s.replyConsumer != nil && s.replyWaiter != nil {
+			if cid := extractCorrID(pkt.Headers); cid != "" {
+				s.replyConsumer.bindCorrID(s.replyWaiter, cid)
+			}
+		}
 		rec.Value = slices.Clone(pkt.Payload)
 		if pkt.Attrs != nil && pkt.Attrs["mq.key"] != "" {
 			rec.Key = []byte(pkt.Attrs["mq.key"])
@@ -1018,10 +1425,11 @@ type topicPartition struct {
 }
 
 type partitionWindow struct {
-	revoked  chan struct{} // allocated only for deferred deliveries
-	commitMu sync.Mutex
-	pending  []*kgo.Record
-	settled  map[int64]*kgo.Record
+	revoked   chan struct{} // allocated only for deferred deliveries
+	commitMu  sync.Mutex
+	isRevoked bool
+	pending   []*kgo.Record
+	settled   map[int64]*kgo.Record
 }
 
 // watermarkTracker enforces at-least-once Kafka offset commits under concurrent
@@ -1126,18 +1534,28 @@ func (t *watermarkTracker) revoke(revoked map[string][]int32) {
 	if t == nil {
 		return
 	}
+	var detached []*partitionWindow
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	for topic, parts := range revoked {
 		for _, p := range parts {
 			tp := topicPartition{topic: topic, partition: p}
-			if w := t.partitions[tp]; w != nil && w.revoked != nil {
-				close(w.revoked)
+			if w := t.partitions[tp]; w != nil {
+				if w.revoked != nil {
+					close(w.revoked)
+				}
+				detached = append(detached, w)
 			}
 			delete(t.partitions, tp)
 		}
 	}
 	t.notifyLocked()
+	t.mu.Unlock()
+
+	for _, pw := range detached {
+		pw.commitMu.Lock()
+		pw.isRevoked = true
+		pw.commitMu.Unlock()
+	}
 }
 
 func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
@@ -1154,6 +1572,9 @@ func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
 
 	pw.commitMu.Lock()
 	defer pw.commitMu.Unlock()
+	if pw.isRevoked {
+		return nil
+	}
 
 	t.mu.Lock()
 	if t.partitions[tp] != pw {
@@ -1178,6 +1599,9 @@ func (t *watermarkTracker) settle(ctx context.Context, rec *kgo.Record) error {
 
 	if highRec == nil {
 		return nil // earlier record(s) still unsettled; buffered until watermark advances
+	}
+	if pw.isRevoked {
+		return nil
 	}
 	if err := t.commitFn(ctx, highRec); err != nil {
 		// Keep the failed caller's gap open. Otherwise the next record's
@@ -1353,6 +1777,19 @@ func (d *kafkaDelivery) Nack(ctx context.Context, opts message.NackOptions) erro
 }
 
 func (d *kafkaDelivery) Extend(context.Context, int64) error { return nil }
+
+var _ message.DrainReleaser = (*kafkaDelivery)(nil)
+
+func (d *kafkaDelivery) ReleaseOnDrain(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
+		return nil
+	}
+	d.tracker.untrack(d.rec)
+	d.done = true
+	return nil
+}
 
 func (d *kafkaDelivery) DeadLetter(ctx context.Context, reason error) error {
 	d.mu.Lock()

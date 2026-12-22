@@ -4,10 +4,7 @@ go 1.27
 
 require (
 	github.com/argos-io/argos/core v0.0.0
-	github.com/argos-io/argos/plugin v0.0.0
-	github.com/argos-io/argos/testing/argostest v0.0.0
 	github.com/twmb/franz-go v1.22.4
-	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261211165111-71d1224d973d
 )
 
 require (
