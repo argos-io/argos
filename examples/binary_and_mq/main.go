@@ -160,6 +160,7 @@ func runDemo(ctx context.Context) (*demoResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer pub.Close()
 	pkt, err := ceProto.Codec().EncodeRequest(ctx, &message.Envelope{
 		Service: eventSpec.Operation.Service,
 		Method:  eventSpec.Operation.Name,
@@ -172,8 +173,16 @@ func runDemo(ctx context.Context) (*demoResult, error) {
 	if err := pub.WritePacket(ctx, pkt); err != nil {
 		return nil, err
 	}
+	if err := pub.CloseWrite(); err != nil {
+		return nil, err
+	}
 
-	gotID := <-ackedID
+	var gotID string
+	select {
+	case gotID = <-ackedID:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return &demoResult{
 		TCPMultiplexCalls: success.Load(),
 		MQNackedCount:     broker.NackedCount(),

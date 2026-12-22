@@ -20,11 +20,33 @@ func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{orders: make(map[string]*domain.Order)}
 }
 
+func cloneOrder(agg *domain.Order) *domain.Order {
+	if agg == nil {
+		return nil
+	}
+	return &domain.Order{
+		ID:         agg.ID,
+		CustomerID: agg.CustomerID,
+		Item:       agg.Item,
+		Status:     agg.Status,
+		CreatedAt:  agg.CreatedAt,
+		UpdatedAt:  agg.UpdatedAt,
+	}
+}
+
 func (r *MemoryRepository) Save(_ context.Context, agg *domain.Order) error {
+	if agg == nil || agg.ID == "" {
+		return domain.ErrInvalidOrder
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cp := *agg
-	r.orders[agg.ID] = &cp
+	if r.orders == nil {
+		r.orders = make(map[string]*domain.Order)
+	}
+	if existing, ok := r.orders[agg.ID]; ok && existing.Status == domain.StatusCanceled {
+		return domain.ErrOrderAlreadyCanceled
+	}
+	r.orders[agg.ID] = cloneOrder(agg)
 	return nil
 }
 
@@ -35,6 +57,5 @@ func (r *MemoryRepository) FindByID(_ context.Context, id string) (*domain.Order
 	if !ok {
 		return nil, domain.ErrOrderNotFound
 	}
-	cp := *agg
-	return &cp, nil
+	return cloneOrder(agg), nil
 }
