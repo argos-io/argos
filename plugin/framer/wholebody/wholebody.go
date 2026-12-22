@@ -3,6 +3,8 @@
 package wholebody
 
 import (
+	"context"
+	stderrors "errors"
 	"io"
 
 	"github.com/argos-io/argos/core/errors"
@@ -34,8 +36,7 @@ func (f *Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error
 	limited := io.LimitReader(r, int64(maxBytes)+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, errors.Wrap(errors.CodeUnavailable, "failed reading HTTP body", err).
-			WithDomain(errors.DomainProtocol)
+		return nil, wrapIOErr("failed reading HTTP body", err)
 	}
 	if len(data) > maxBytes {
 		return nil, errors.Newf(errors.CodeResourceExhausted,
@@ -62,14 +63,27 @@ func (f *Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) e
 	for len(b) > 0 {
 		n, err := w.Write(b)
 		if err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "failed writing HTTP body", err).
-				WithDomain(errors.DomainProtocol)
+			return wrapIOErr("failed writing HTTP body", err)
 		}
 		if n <= 0 {
-			return errors.Wrap(errors.CodeUnavailable, "failed writing HTTP body", io.ErrShortWrite).
-				WithDomain(errors.DomainProtocol)
+			return wrapIOErr("failed writing HTTP body", io.ErrShortWrite)
 		}
 		b = b[n:]
 	}
 	return nil
+}
+
+func wrapIOErr(msg string, err error) error {
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return ae
+	}
+	switch {
+	case stderrors.Is(err, context.Canceled):
+		return errors.Wrap(errors.CodeCanceled, msg, err).WithDomain(errors.DomainProtocol)
+	case stderrors.Is(err, context.DeadlineExceeded):
+		return errors.Wrap(errors.CodeDeadlineExceeded, msg, err).WithDomain(errors.DomainProtocol)
+	default:
+		return errors.Wrap(errors.CodeUnavailable, msg, err).WithDomain(errors.DomainProtocol)
+	}
 }

@@ -2,6 +2,8 @@ package sse_test
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"testing"
 
 	"github.com/argos-io/argos/core/errors"
@@ -99,20 +101,30 @@ func TestSSEKeepaliveResetAndCommentLineBound(t *testing.T) {
 	t.Parallel()
 
 	f := sse.Framer{}
-	// 200 keepalive comment/blank lines (> 1600 bytes total) before a small event
-	// must succeed under maxBytes=32 because idle keepalives reset totalRead.
-	var stream bytes.Buffer
-	for range 200 {
-		stream.WriteString(": ping\r\n\n")
-	}
-	stream.WriteString("data: ok\n\n")
-
-	pkt, err := f.ReadPacket(&stream, 32)
+	// Small number of keepalives within maxBytes succeeds before the event.
+	small := bytes.NewBufferString(": ok\r\n\ndata: ok\n\n")
+	pkt, err := f.ReadPacket(small, 32)
 	if err != nil {
-		t.Fatalf("expected keepalives to not exhaust maxBytes, got %v", err)
+		t.Fatalf("expected small keepalive within maxBytes to succeed, got %v", err)
 	}
 	if string(pkt.Payload) != "ok" {
-		t.Fatalf("unexpected payload after keepalives: %q", pkt.Payload)
+		t.Fatalf("unexpected payload after keepalive: %q", pkt.Payload)
+	}
+
+	// Cumulative keepalive bytes exceeding maxBytes must fail with CodeResourceExhausted.
+	var byteFlood bytes.Buffer
+	for range 10 {
+		byteFlood.WriteString(": ping\r\n\n")
+	}
+	byteFlood.WriteString("data: ok\n\n")
+	if _, err = f.ReadPacket(&byteFlood, 32); errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected CodeResourceExhausted on keepalive byte flood, got %v", err)
+	}
+
+	// Cumulative non-dispatching lines exceeding 4096 (even under maxBytes) must fail.
+	lineFlood := append(bytes.Repeat([]byte("\n"), 4097), []byte("data: ok\n\n")...)
+	if _, err = f.ReadPacket(bytes.NewReader(lineFlood), 1<<20); errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected CodeResourceExhausted on keepalive line flood, got %v", err)
 	}
 
 	// Single oversized comment line must still fail with CodeResourceExhausted.
@@ -131,5 +143,57 @@ func TestSSEKeepaliveResetAndCommentLineBound(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("expected zero partial bytes written on RESOURCE_EXHAUSTED, got %d", out.Len())
+	}
+}
+
+type failRW struct{ err error }
+
+func (f failRW) Read([]byte) (int, error)  { return 0, f.err }
+func (f failRW) Write([]byte) (int, error) { return 0, f.err }
+
+func TestSSEBOMNullIDEmptyDataAndErrorCodes(t *testing.T) {
+	t.Parallel()
+	f := sse.Framer{}
+
+	// Leading UTF-8 BOM stripped, id with NUL ignored, event without data dropped and reset.
+	in := bytes.NewBufferString("\xEF\xBB\xBFevent: stale\n\nid: bad\x00id\nid: good\ndata: hello\n\n")
+	pkt, err := f.ReadPacket(in, 4096)
+	if err != nil {
+		t.Fatalf("ReadPacket: %v", err)
+	}
+	if pkt.Attrs["sse.event"] != "" {
+		t.Fatalf("expected stale event name reset on empty-data blank line, got %q", pkt.Attrs["sse.event"])
+	}
+	if pkt.Attrs["sse.id"] != "good" || string(pkt.Payload) != "hello" {
+		t.Fatalf("unexpected packet: attrs=%+v payload=%q", pkt.Attrs, pkt.Payload)
+	}
+
+	// Event-only block at EOF must return io.EOF (not dispatch empty event).
+	if _, err := f.ReadPacket(bytes.NewBufferString("event: lonely\n\n"), 4096); err != io.EOF {
+		t.Fatalf("expected io.EOF for data-less event, got %v", err)
+	}
+
+	// Explicit empty data field dispatches.
+	emptyData, err := f.ReadPacket(bytes.NewBufferString("data:\n\n"), 4096)
+	if err != nil || len(emptyData.Payload) != 0 {
+		t.Fatalf("expected empty data dispatch, got pkt=%+v err=%v", emptyData, err)
+	}
+
+	// Read/Write preserve *errors.Error and context errors.
+	perm := errors.New(errors.CodePermissionDenied, "nope")
+	for _, tc := range []struct {
+		err  error
+		code errors.Code
+	}{
+		{context.Canceled, errors.CodeCanceled},
+		{context.DeadlineExceeded, errors.CodeDeadlineExceeded},
+		{perm, errors.CodePermissionDenied},
+	} {
+		if _, err := f.ReadPacket(failRW{err: tc.err}, 64); errors.CodeOf(err) != tc.code {
+			t.Fatalf("read(%v): got %v, want %v", tc.err, err, tc.code)
+		}
+		if err := f.WritePacket(failRW{err: tc.err}, &transport.Packet{Payload: []byte("x")}, 64); errors.CodeOf(err) != tc.code {
+			t.Fatalf("write(%v): got %v, want %v", tc.err, err, tc.code)
+		}
 	}
 }

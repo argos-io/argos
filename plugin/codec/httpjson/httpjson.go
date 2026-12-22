@@ -33,8 +33,9 @@ const (
 	attrHTTPQuery  = "http.query"
 	attrHTTPStatus = "http.status"
 	attrHTTPNoBody = "http.no_body"
-	attrFraming    = "http.framing"
-	framingSSE     = "sse"
+	attrFraming      = "http.framing"
+	framingSSE       = "sse"
+	detailHTTPStatus = "argos.http/status"
 )
 
 // Option configures the httpjson Protocol.
@@ -75,6 +76,7 @@ func NewProtocol(opts ...Option) *Protocol {
 			opt(p)
 		}
 	}
+	p.codec = EnvelopeCodec{clientSSE: p.clientSSE}
 	return p
 }
 
@@ -148,11 +150,14 @@ type ErrorBody struct {
 }
 
 // EnvelopeCodec translates between HTTP/SSE Packets and message.Envelopes.
-type EnvelopeCodec struct{}
+type EnvelopeCodec struct {
+	clientSSE bool
+}
 
 var (
-	_ codec.EnvelopeCodec   = EnvelopeCodec{}
-	_ codec.StreamFinalizer = EnvelopeCodec{}
+	_ codec.EnvelopeCodec      = EnvelopeCodec{}
+	_ codec.StreamFinalizer    = EnvelopeCodec{}
+	_ codec.StreamHeadPreparer = EnvelopeCodec{}
 )
 
 func (EnvelopeCodec) Name() string { return "httpjson" }
@@ -175,12 +180,31 @@ func resolveSerializer(ct string, reg *codec.Registry) (codec.Serializer, bool) 
 	if reg != nil {
 		return reg.ResolveSerializer(ct)
 	}
-	base, _, _ := strings.Cut(ct, ";")
-	mt := strings.ToLower(strings.TrimSpace(base))
-	if mt == "" || mt == "application/json" || strings.HasSuffix(mt, "+json") {
+	if isEmptyOrJSONContentType(ct) {
 		return jsoncodec.Serializer{}, true
 	}
 	return nil, false
+}
+
+func isEmptyOrJSONContentType(ct string) bool {
+	base, _, _ := strings.Cut(ct, ";")
+	mt := strings.ToLower(strings.TrimSpace(base))
+	return mt == "" || mt == "application/json" || strings.HasSuffix(mt, "+json")
+}
+
+func httpStatusDetail(ae *errors.Error) (int, bool) {
+	if ae == nil {
+		return 0, false
+	}
+	for _, d := range ae.Details {
+		if d.Type != detailHTTPStatus {
+			continue
+		}
+		if n, err := strconv.Atoi(string(d.Value)); err == nil && n >= 100 && n <= 599 {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
@@ -199,18 +223,20 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 	}
 
 	var (
-		spec       *contract.OperationSpec
-		pathParams map[string]string
-		found      bool
+		spec         *contract.OperationSpec
+		pathParams   map[string]string
+		found        bool
+		usedFallback bool
 	)
 	if lookup != nil {
 		if head.Method != "" {
 			spec, pathParams, found = lookup.MatchHTTPRoute(head.Method, head.Path)
 		}
-		if !found {
+		if !found && (head.Method == "" || strings.EqualFold(head.Method, http.MethodPost)) {
 			svc, meth := splitFullMethod(head.Path)
-			if svc != "" && meth != "" {
+			if svc != "" && meth != "" && svc != "_mcp" && !strings.HasPrefix(svc, "_mcp/") {
 				spec, found = lookup.LookupOperation(svc, meth)
+				usedFallback = found
 			}
 		}
 	}
@@ -224,6 +250,11 @@ func (EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream,
 	var payload []byte
 	if pkt != nil {
 		payload = pkt.Payload
+	}
+	if usedFallback && len(payload) > 0 && !isEmptyOrJSONContentType(head.Headers.Get("content-type")) {
+		return nil, spec, errors.Newf(errors.CodeInvalidArgument, "unsupported content-type %q for POST RPC fallback", head.Headers.Get("content-type")).
+			WithDomain(errors.DomainProtocol).
+			WithDetails(errors.Detail{Type: detailHTTPStatus, Value: []byte(strconv.Itoa(http.StatusUnsupportedMediaType))})
 	}
 	if enc := head.Headers.Get("content-encoding"); enc != "" && len(payload) > 0 {
 		comp, ok := reg.ResolveCompressor(enc)
@@ -322,6 +353,9 @@ func (EnvelopeCodec) EncodeResponse(ctx context.Context, env *message.Envelope, 
 	if respErr != nil {
 		ae := errors.From(respErr)
 		status := CodeToHTTPStatus(ae.Code)
+		if s, ok := httpStatusDetail(ae); ok {
+			status = s
+		}
 		headers.Set("content-type", "application/json")
 		bodyBytes, err := marshalErrorBody(ae)
 		if err != nil {
@@ -499,6 +533,96 @@ func isHopByHopOrFramingHeader(k string) bool {
 	return strings.HasPrefix(k, ":")
 }
 
+func (c EnvelopeCodec) PrepareStreamHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry, head *transport.StreamHead) error {
+	if head == nil {
+		return nil
+	}
+	if env != nil {
+		if env.Body != nil {
+			encEnv := env
+			if len(env.Meta) == 0 && len(head.Headers) > 0 {
+				encEnv = env.Clone()
+				encEnv.Meta = head.Headers.Clone()
+			}
+			pkt, err := c.EncodeRequest(ctx, encEnv, spec, reg)
+			if err != nil {
+				return err
+			}
+			if m := pkt.Attrs[attrHTTPMethod]; m != "" {
+				head.Method = m
+			}
+			if p := pkt.Attrs[attrHTTPPath]; p != "" {
+				head.Path = p
+			}
+			if q := pkt.Attrs[attrHTTPQuery]; q != "" {
+				if parsed, err := url.ParseQuery(q); err == nil {
+					head.Query = parsed
+				}
+			}
+			head.Headers = message.EnsureMetadata(nil)
+			for k, vals := range pkt.Headers {
+				head.Headers.Set(k, vals...)
+			}
+			if pkt.Attrs[attrHTTPNoBody] == "true" {
+				if head.Attrs == nil {
+					head.Attrs = make(map[string]string)
+				}
+				head.Attrs[attrHTTPNoBody] = "true"
+			}
+		} else {
+			if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
+				if spec.Operation.HTTP.Method != "" {
+					head.Method = strings.ToUpper(spec.Operation.HTTP.Method)
+				}
+				if spec.Operation.HTTP.Path != "" {
+					head.Path = spec.Operation.HTTP.Path
+				}
+			} else if head.Path == "" {
+				head.Path = env.FullMethod()
+			}
+			if head.Method == "" {
+				head.Method = http.MethodPost
+			}
+			srcMeta := env.Meta
+			if len(srcMeta) == 0 && len(head.Headers) > 0 {
+				srcMeta = head.Headers
+			}
+			cleaned := make(message.Metadata, len(srcMeta))
+			for k, vals := range srcMeta {
+				if isHopByHopOrFramingHeader(k) {
+					continue
+				}
+				cleaned.Set(k, vals...)
+			}
+			head.Headers = cleaned
+			if head.Method == http.MethodGet || head.Method == http.MethodHead || head.Method == http.MethodDelete {
+				if head.Attrs == nil {
+					head.Attrs = make(map[string]string)
+				}
+				head.Attrs[attrHTTPNoBody] = "true"
+			}
+		}
+	}
+	head.Headers = message.EnsureMetadata(head.Headers)
+	if c.clientSSE || (spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternServerStream) {
+		if head.Headers.Get("accept") == "" {
+			head.Headers.Set("accept", "text/event-stream")
+		}
+	}
+	if head.Headers.Get("accept-encoding") == "" {
+		acceptEnc := "identity"
+		if comp := defaultCompressor(reg); comp != nil && comp.Name() != "" && comp.Name() != "identity" {
+			acceptEnc = comp.Name()
+		}
+		head.Headers.Set("accept-encoding", acceptEnc)
+	}
+	if head.Attrs[attrHTTPNoBody] != "true" && head.Headers.Get("content-type") == "" &&
+		(c.clientSSE || (env != nil && env.Body != nil) || (spec != nil && spec.Operation != nil && spec.Operation.Pattern == contract.PatternServerStream)) {
+		head.Headers.Set("content-type", defaultSerializer(reg).ContentType())
+	}
+	return nil
+}
+
 func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
 	if env == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "httpjson: nil request envelope").WithDomain(errors.DomainProtocol)
@@ -557,6 +681,32 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 					}
 					fkey, val, ok := lookupParamField(fields, pb)
 					if !ok {
+						if pb.Source == contract.ParamPath && pb.Required {
+							return nil, errors.Newf(errors.CodeInvalidArgument, "missing required path parameter %q", pb.Name).
+								WithDomain(errors.DomainProtocol)
+						}
+						continue
+					}
+					if pb.Source == contract.ParamPath {
+						if val == nil {
+							if pb.Required {
+								return nil, errors.Newf(errors.CodeInvalidArgument, "missing required path parameter %q", pb.Name).
+									WithDomain(errors.DomainProtocol)
+							}
+							continue
+						}
+						sv := stringifyParam(val)
+						if err := validatePathParamValue(pb.Name, sv); err != nil {
+							return nil, err
+						}
+						updated, err := replacePathParam(path, pb.Name, sv)
+						if err != nil {
+							return nil, err
+						}
+						delete(fields, fkey)
+						stripped = true
+						path = updated
+						attrs[attrHTTPPath] = path
 						continue
 					}
 					delete(fields, fkey)
@@ -568,9 +718,6 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 						continue
 					}
 					switch pb.Source {
-					case contract.ParamPath:
-						path = replacePathParam(path, pb.Name, stringifyParam(val))
-						attrs[attrHTTPPath] = path
 					case contract.ParamQuery:
 						for _, sv := range stringifyParamValues(val) {
 							query.Add(pb.Name, sv)
@@ -603,7 +750,11 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 
 				if strings.Contains(path, "{") {
 					var usedPathKeys []string
-					path, usedPathKeys = expandPathTemplate(path, fields)
+					var err error
+					path, usedPathKeys, err = expandPathTemplate(path, fields)
+					if err != nil {
+						return nil, err
+					}
 					attrs[attrHTTPPath] = path
 					for _, k := range usedPathKeys {
 						delete(fields, k)
@@ -639,8 +790,12 @@ func (EnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, spe
 		} else {
 			payload = raw
 		}
-	} else if method == http.MethodGet || method == http.MethodHead {
+	} else if isBodylessMethod {
 		attrs[attrHTTPNoBody] = "true"
+	}
+
+	if err := validateExpandedPath(path); err != nil {
+		return nil, err
 	}
 
 	if len(query) > 0 {
@@ -1037,7 +1192,40 @@ func toSnakeCase(s string) string {
 	return b.String()
 }
 
-func replacePathParam(tmpl, name, val string) string {
+func validatePathParamValue(name, val string) error {
+	if val == "" {
+		return errors.Newf(errors.CodeInvalidArgument, "path parameter %q must not be empty", name).
+			WithDomain(errors.DomainProtocol)
+	}
+	if val == "." || val == ".." {
+		return errors.Newf(errors.CodeInvalidArgument, "path parameter %q must not be %q", name, val).
+			WithDomain(errors.DomainProtocol)
+	}
+	if strings.Contains(val, "/") {
+		return errors.Newf(errors.CodeInvalidArgument, "path parameter %q must not contain '/'", name).
+			WithDomain(errors.DomainProtocol)
+	}
+	if strings.Contains(strings.ToLower(val), "%2f") {
+		return errors.Newf(errors.CodeInvalidArgument, "path parameter %q must not contain encoded slash", name).
+			WithDomain(errors.DomainProtocol)
+	}
+	return nil
+}
+
+func validateExpandedPath(path string) error {
+	for _, seg := range strings.Split(path, "/") {
+		if len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
+			return errors.Newf(errors.CodeInvalidArgument, "unexpanded path template segment %q in %q", seg, path).
+				WithDomain(errors.DomainProtocol)
+		}
+	}
+	return nil
+}
+
+func replacePathParam(tmpl, name, val string) (string, error) {
+	if err := validatePathParamValue(name, val); err != nil {
+		return "", err
+	}
 	placeholder := "{" + name + "}"
 	segs := strings.Split(tmpl, "/")
 	for i, seg := range segs {
@@ -1045,22 +1233,29 @@ func replacePathParam(tmpl, name, val string) string {
 			segs[i] = url.PathEscape(val)
 		}
 	}
-	return strings.Join(segs, "/")
+	return strings.Join(segs, "/"), nil
 }
 
-func expandPathTemplate(tmpl string, fields map[string]any) (string, []string) {
+func expandPathTemplate(tmpl string, fields map[string]any) (string, []string, error) {
 	var used []string
 	segs := strings.Split(tmpl, "/")
 	for i, seg := range segs {
 		if len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
 			key := seg[1 : len(seg)-1]
 			if val, ok := fields[key]; ok && val != nil {
-				segs[i] = url.PathEscape(stringifyParam(val))
+				sv := stringifyParam(val)
+				if err := validatePathParamValue(key, sv); err != nil {
+					return "", nil, err
+				}
+				segs[i] = url.PathEscape(sv)
 				used = append(used, key)
+			} else {
+				return "", nil, errors.Newf(errors.CodeInvalidArgument, "missing path parameter %q for template %q", key, tmpl).
+					WithDomain(errors.DomainProtocol)
 			}
 		}
 	}
-	return strings.Join(segs, "/"), used
+	return strings.Join(segs, "/"), used, nil
 }
 
 func stringifyParamValues(v any) []string {

@@ -331,3 +331,29 @@ func TestAdminReadyzSanitizationUnixSocketDoubleStartAndStopError(t *testing.T) 
 	}
 }
 
+func TestAdminDescriptor(t *testing.T) {
+	t.Parallel()
+
+	desc := admin.Descriptor()
+	if desc.Ref.Kind != plugin.KindAdmin || desc.Ref.Name != "admin" {
+		t.Fatalf("unexpected admin Descriptor Ref: %+v", desc.Ref)
+	}
+	inst, err := desc.New(t.Context(), config.NewMapDecoder(map[string]any{
+		"listen_addr":  "127.0.0.1:0",
+		"enable_pprof": false,
+	}), nil)
+	if err != nil {
+		t.Fatalf("admin Descriptor.New failed: %v", err)
+	}
+	srv, ok := inst.(*admin.Server)
+	if !ok {
+		t.Fatalf("expected *admin.Server, got %T", inst)
+	}
+	if err := srv.Start(t.Context()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := srv.Stop(t.Context()); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+}
+

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/argos-io/argos/core/transport"
 	"github.com/argos-io/argos/plugin/framer/ndjson"
@@ -169,5 +170,65 @@ func TestStdioClientConcurrentStreamSerializationAndClose(t *testing.T) {
 	stdCli := stdio.NewClient(os.Stdin, os.Stderr)
 	if err := stdCli.Close(context.Background()); err != nil {
 		t.Fatalf("stdCli.Close: %v", err)
+	}
+}
+
+type deadlineTrackingReader struct {
+	r        io.Reader
+	deadline atomic.Bool
+	closed   atomic.Bool
+}
+
+func (d *deadlineTrackingReader) Read(p []byte) (int, error) { return d.r.Read(p) }
+func (d *deadlineTrackingReader) Close() error {
+	d.closed.Store(true)
+	return nil
+}
+func (d *deadlineTrackingReader) SetReadDeadline(time.Time) error {
+	d.deadline.Store(true)
+	return nil
+}
+
+func TestStdioServerSharedMutexAndReadDeadline(t *testing.T) {
+	t.Parallel()
+	in := &deadlineTrackingReader{r: bytes.NewBufferString("{\"a\":1}\n{\"b\":2}\n")}
+	var outBuf bytes.Buffer
+	out := &trackingCloser{ReadWriter: &outBuf}
+	srv := stdio.NewServer(in, out)
+
+	err := srv.Serve(t.Context(), func(ctx context.Context, bs transport.ByteStream) {
+		if err := bs.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		if out.closed.Load() != 0 {
+			t.Fatalf("CloseWrite on shared ServerTransport stream must not close writer")
+		}
+		ps := transport.Frame(bs, ndjson.Framer{}, 1024, 1024)
+		var wg sync.WaitGroup
+		wg.Add(4)
+		for range 2 {
+			go func() {
+				defer wg.Done()
+				if err := ps.WritePacket(ctx, &transport.Packet{Payload: []byte(`{"ok":true}`)}); err != nil {
+					t.Errorf("WritePacket: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if _, err := ps.ReadPacket(ctx); err != nil {
+					t.Errorf("ReadPacket: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if err := srv.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !in.deadline.Load() || !in.closed.Load() {
+		t.Fatalf("expected SetReadDeadline and Close on non-std reader, got deadline=%v closed=%v", in.deadline.Load(), in.closed.Load())
 	}
 }

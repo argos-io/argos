@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/argos-io/argos/core/app"
+	"github.com/argos-io/argos/core/config"
 	argoserr "github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/plugin"
 )
@@ -311,6 +312,7 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	if srv != nil {
 		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = srv.Close()
 			if ln != nil {
 				_ = ln.Close()
 			}
@@ -352,6 +354,49 @@ func (s *Server) Inspect() any {
 	return map[string]any{
 		"listen_addr": s.Addr(),
 		"pprof":       s.opts.EnablePprof,
+	}
+}
+
+var adminConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"network": {
+			"type": "string",
+			"default": "tcp",
+			"description": "Listener network (\"tcp\" or \"unix\")."
+		},
+		"listen_addr": {
+			"type": "string",
+			"default": "127.0.0.1:0",
+			"description": "Admin HTTP listen address (e.g. \"127.0.0.1:9090\" or \"unix:///path.sock\")."
+		},
+		"enable_pprof": {
+			"type": "boolean",
+			"default": false,
+			"description": "Whether to mount /debug/pprof/* handlers on the admin listener."
+		}
+	}
+}`)
+
+// Descriptor returns the immutable plugin.Descriptor registering the isolated admin server.
+func Descriptor() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Ref:          plugin.Ref{Kind: plugin.KindAdmin, Name: "admin"},
+		Version:      "0.1.0",
+		Description:  "Isolated HTTP runtime introspection, health, readiness, and optional pprof server",
+		ConfigPrefix: "admin",
+		ConfigSchema: append(json.RawMessage(nil), adminConfigSchema...),
+		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
+			var opts Options
+			if cfg != nil {
+				opts.Network = cfg.String("network", "")
+				opts.ListenAddr = cfg.String("listen_addr", "")
+				opts.EnablePprof = cfg.Bool("enable_pprof", false)
+			}
+			return NewServer(opts), nil
+		},
 	}
 }
 

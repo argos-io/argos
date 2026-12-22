@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -26,11 +27,13 @@ func ensureBufferedReader(r io.Reader) io.Reader {
 
 // ServerTransport serves a single ByteStream from an io.Reader/io.Writer pair (defaults to Stdin/Stdout).
 type ServerTransport struct {
-	r      io.Reader
-	origR  io.Reader
-	w      io.Writer
-	mu     sync.Mutex
-	closed bool
+	r       io.Reader
+	origR   io.Reader
+	w       io.Writer
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	closed  bool
 }
 
 // NewServer creates a stdio ServerTransport. Nil r/w default to os.Stdin/os.Stdout.
@@ -54,9 +57,14 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 		return nil
 	}
 	bs := &stdioByteStream{
-		ctx: ctx,
-		r:   s.r,
-		w:   s.w,
+		ctx:     ctx,
+		r:       &lockedReader{mu: &s.readMu, r: s.r},
+		w:       &lockedWriter{mu: &s.writeMu, w: s.w},
+		rawR:    s.r,
+		rawW:    s.w,
+		readMu:  &s.readMu,
+		writeMu: &s.writeMu,
+		shared:  true,
 		head: transport.StreamHead{
 			Scheme: "stdio",
 		},
@@ -84,8 +92,13 @@ func (s *ServerTransport) Close(context.Context) error {
 	if closeTarget == nil {
 		closeTarget = s.r
 	}
-	if c, ok := closeTarget.(io.Closer); ok && !isStdStream(closeTarget) {
-		_ = c.Close()
+	if !isStdStream(closeTarget) {
+		if rd, ok := closeTarget.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = rd.SetReadDeadline(time.Now())
+		}
+		if c, ok := closeTarget.(io.Closer); ok {
+			_ = c.Close()
+		}
 	}
 	return nil
 }

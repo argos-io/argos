@@ -627,9 +627,10 @@ func TestMCPStreamableHTTPGETSSEServerPushAndDeleteTermination(t *testing.T) {
 	// sid2 remains active and still receives targeted notifications (including via Argos Client.OpenStream)!
 	httpCli := httptransport.NewClientTransport()
 	defer httpCli.Close(context.Background())
+	openedBS := make(chan transport.ByteStream, 1)
 	argosMCPCli := client.New(
 		client.WithTarget(httpSrv.Addr()),
-		client.WithTransport(httpCli),
+		client.WithTransport(&headWaitClientTransport{ClientTransport: httpCli, opened: openedBS}),
 		client.WithProtocol(mcp.NewStreamableHTTPProtocol()),
 		client.WithContracts(srv.Contracts()),
 		client.WithSelector(&naming.Selector{}),
@@ -641,6 +642,10 @@ func TestMCPStreamableHTTPGETSSEServerPushAndDeleteTermination(t *testing.T) {
 		t.Fatalf("Argos Client OpenStream GET /mcp failed: %v", err)
 	}
 	defer client.CloseStream(cliStream)
+	respHead := (<-openedBS).Head()
+	if respHead.Attrs["http.status"] != "200" || respHead.Headers.Get(mcp.HeaderMCPSessionID) != sid2 {
+		t.Fatalf("Argos Client GET /mcp unexpected response head: %+v", respHead)
+	}
 	if gotSid := cliStream.Meta().Get(mcp.HeaderMCPSessionID); gotSid != sid2 {
 		t.Fatalf("Argos Client GET /mcp response Mcp-Session-Id = %q, want %q", gotSid, sid2)
 	}
@@ -686,7 +691,7 @@ func TestMCPSSENotifyBackpressureAndIdleTTLSynctest(t *testing.T) {
 
 		// Create session via initialize.
 		initSt := &inMemStream{
-			head: transport.StreamHead{Method: http.MethodPost, Path: "/mcp", Headers: message.Metadata{"host": {"127.0.0.1:8080"}}},
+			head: transport.StreamHead{Method: http.MethodPost, Path: "/mcp", Headers: message.Metadata{"host": {"127.0.0.1:8080"}, "content-type": {"application/json"}}},
 			req:  &transport.Packet{Payload: []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)},
 			resp: make(chan *transport.Packet, 1),
 		}
@@ -707,7 +712,7 @@ func TestMCPSSENotifyBackpressureAndIdleTTLSynctest(t *testing.T) {
 			t.Fatalf("expected CodeResourceExhausted on full buffer, got %v", err)
 		}
 
-		// Open GET /mcp stream; drains 64 items, refreshes TTL on NotifySession at +3s, and closes cleanly after 5s idle.
+		// Open GET /mcp stream; drains 64 items. Server-side NotifySession at +3s must NOT refresh idle TTL.
 		sseSt := &sseCaptureStream{
 			head: transport.StreamHead{
 				Method:  http.MethodGet,
@@ -728,8 +733,8 @@ func TestMCPSSENotifyBackpressureAndIdleTTLSynctest(t *testing.T) {
 		}
 		<-sseSt.events
 
-		// At +3s more (6s total, 3s since last NotifySession), stream must still be open.
-		time.Sleep(3 * time.Second)
+		// At +1s more (4s total, < 5s idle TTL), stream must still be open.
+		time.Sleep(1 * time.Second)
 		synctest.Wait()
 		select {
 		case <-sseSt.closed:
@@ -737,8 +742,8 @@ func TestMCPSSENotifyBackpressureAndIdleTTLSynctest(t *testing.T) {
 		default:
 		}
 
-		// Advance past 5s idle TTL (+3s more = 6s idle) -> stream handler exits cleanly!
-		time.Sleep(3 * time.Second)
+		// Advance past 5s idle TTL (+2s more = 6s total; NotifySession did NOT extend TTL) -> stream closes cleanly!
+		time.Sleep(2 * time.Second)
 		<-sseSt.closed
 
 		cancel()
@@ -796,3 +801,18 @@ func (s *sseCaptureStream) Close() error {
 	return nil
 }
 
+type headWaitClientTransport struct {
+	transport.ClientTransport
+	opened chan transport.ByteStream
+}
+
+func (t *headWaitClientTransport) OpenByteStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.ByteStream, error) {
+	bs, err := t.ClientTransport.OpenByteStream(ctx, target, head)
+	if err == nil {
+		select {
+		case t.opened <- bs:
+		default:
+		}
+	}
+	return bs, err
+}

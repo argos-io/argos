@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"reflect"
@@ -103,15 +104,21 @@ func (r *Redactor) RedactMeta(sensitiveKeys []string, meta map[string][]string) 
 	return out
 }
 
-// ScrubError returns a cloned *errors.Error with Details[].Debug recursively redacted.
+// ScrubError returns a cloned *errors.Error with Message and Details recursively redacted.
 func (r *Redactor) ScrubError(err error, sensitiveFields []string) error {
 	if err == nil {
 		return nil
 	}
+	return scrubErrorWithSet(r.fieldSet(sensitiveFields), err)
+}
+
+func scrubErrorWithSet(set map[string]struct{}, err error) *errors.Error {
 	ae := errors.From(err).Clone()
-	set := r.fieldSet(sensitiveFields)
 	if len(set) == 0 {
 		return ae
+	}
+	if ae.Message != "" {
+		ae.Message = redactErrorText(set, ae.Message)
 	}
 	for i := range ae.Details {
 		if len(ae.Details[i].Debug) > 0 {
@@ -277,7 +284,12 @@ func parseJSONContainer(raw []byte) (any, bool) {
 		return nil, false
 	}
 	var generic any
-	if err := json.Unmarshal(trimmed, &generic); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
+		return nil, false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return nil, false
 	}
 	return generic, true
@@ -487,8 +499,9 @@ func WrapSlogHandler(inner slog.Handler, sensitiveKeys ...string) slog.Handler {
 }
 
 type redactingSlogHandler struct {
-	inner slog.Handler
-	set   map[string]struct{}
+	inner     slog.Handler
+	set       map[string]struct{}
+	redactAll bool
 }
 
 func (h *redactingSlogHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
@@ -509,14 +522,35 @@ func (h *redactingSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	for i, a := range attrs {
 		out[i] = h.redactAttr(a)
 	}
-	return &redactingSlogHandler{inner: h.inner.WithAttrs(out), set: maps.Clone(h.set)}
+	return &redactingSlogHandler{
+		inner:     h.inner.WithAttrs(out),
+		set:       maps.Clone(h.set),
+		redactAll: h.redactAll,
+	}
 }
 
 func (h *redactingSlogHandler) WithGroup(name string) slog.Handler {
-	return &redactingSlogHandler{inner: h.inner.WithGroup(name), set: maps.Clone(h.set)}
+	_, hit := h.set[normalizeKey(name)]
+	return &redactingSlogHandler{
+		inner:     h.inner.WithGroup(name),
+		set:       maps.Clone(h.set),
+		redactAll: h.redactAll || hit,
+	}
 }
 
 func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
+	if h.redactAll {
+		a.Value = a.Value.Resolve()
+		if a.Value.Kind() == slog.KindGroup {
+			grp := a.Value.Group()
+			out := make([]slog.Attr, len(grp))
+			for i, sub := range grp {
+				out[i] = h.redactAttr(sub)
+			}
+			return slog.Attr{Key: a.Key, Value: slog.GroupValue(out...)}
+		}
+		return slog.String(a.Key, Mask)
+	}
 	if _, hit := h.set[normalizeKey(a.Key)]; hit {
 		return slog.String(a.Key, Mask)
 	}
@@ -537,8 +571,15 @@ func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
 			return a
 		}
 		if errVal, ok := val.(error); ok {
-			// json.Marshal renders most errors as {}; keep the message text.
-			return slog.String(a.Key, errVal.Error())
+			// Scrub *errors.Error Details/Message and redact sensitive text patterns
+			// (e.g. Bearer tokens, key=value / key: value for sensitive keys, JSON objects).
+			var text string
+			if _, isArgos := errVal.(*errors.Error); isArgos {
+				text = scrubErrorWithSet(h.set, errVal).Error()
+			} else {
+				text = errVal.Error()
+			}
+			return slog.String(a.Key, redactErrorText(h.set, text))
 		}
 		// Redact []byte / json.RawMessage JSON objects/arrays before slog formats them.
 		switch bv := val.(type) {
@@ -563,4 +604,110 @@ func (h *redactingSlogHandler) redactAttr(a slog.Attr) slog.Attr {
 		}
 	}
 	return a
+}
+
+func redactErrorText(set map[string]struct{}, msg string) string {
+	if msg == "" || len(set) == 0 {
+		return msg
+	}
+	if b, ok := redactJSONBytesToBytes(set, []byte(msg), 0, make(map[visitKey]struct{})); ok {
+		return string(b)
+	}
+	var out strings.Builder
+	out.Grow(len(msg))
+	i := 0
+	for i < len(msg) {
+		// Redact "Bearer <token>" values regardless of preceding key name.
+		if i+7 <= len(msg) && strings.EqualFold(msg[i:i+7], "bearer ") && (i == 0 || isErrorDelim(msg[i-1])) {
+			out.WriteString(msg[i : i+7])
+			i += 7
+			for i < len(msg) && msg[i] == ' ' {
+				out.WriteByte(msg[i])
+				i++
+			}
+			start := i
+			for i < len(msg) && !isValueStop(msg[i]) {
+				i++
+			}
+			if i > start {
+				out.WriteString(Mask)
+			}
+			continue
+		}
+		if isKeyChar(msg[i]) {
+			kStart := i
+			for i < len(msg) && isKeyChar(msg[i]) {
+				i++
+			}
+			key := msg[kStart:i]
+			out.WriteString(key)
+			j := i
+			if j < len(msg) && (msg[j] == '"' || msg[j] == '\'') {
+				j++
+			}
+			if j < len(msg) && (msg[j] == '=' || msg[j] == ':') {
+				if _, hit := set[normalizeKey(key)]; hit {
+					out.WriteString(msg[i : j+1])
+					i = j + 1
+					for i < len(msg) && (msg[i] == ' ' || msg[i] == '\t') {
+						out.WriteByte(msg[i])
+						i++
+					}
+					if i < len(msg) && (msg[i] == '"' || msg[i] == '\'') {
+						quote := msg[i]
+						out.WriteByte(quote)
+						i++
+						for i < len(msg) && msg[i] != quote {
+							if msg[i] == '\\' && i+1 < len(msg) {
+								i += 2
+								continue
+							}
+							i++
+						}
+						out.WriteString(Mask)
+						if i < len(msg) && msg[i] == quote {
+							out.WriteByte(quote)
+							i++
+						}
+						continue
+					}
+					// Consume optional "Bearer " prefix before masking the token.
+					if i+7 <= len(msg) && strings.EqualFold(msg[i:i+7], "bearer ") {
+						out.WriteString(msg[i : i+7])
+						i += 7
+						for i < len(msg) && msg[i] == ' ' {
+							out.WriteByte(msg[i])
+							i++
+						}
+					}
+					for i < len(msg) && !isValueStop(msg[i]) {
+						i++
+					}
+					out.WriteString(Mask)
+					continue
+				}
+			}
+			continue
+		}
+		out.WriteByte(msg[i])
+		i++
+	}
+	return out.String()
+}
+
+func isKeyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func isErrorDelim(c byte) bool {
+	return !isKeyChar(c)
+}
+
+func isValueStop(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', ',', ';', '"', '\'', ')', '}', ']', '&':
+		return true
+	default:
+		return false
+	}
 }

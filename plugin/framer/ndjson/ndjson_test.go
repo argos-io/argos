@@ -2,6 +2,7 @@ package ndjson_test
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/argos-io/argos/core/errors"
@@ -55,5 +56,30 @@ func TestZeroMaxBytesWriteDefaultsToBound(t *testing.T) {
 	err := ndjson.Framer{}.WritePacket(nopWriter{}, &transport.Packet{Payload: big}, 0)
 	if errors.CodeOf(err) != errors.CodeResourceExhausted {
 		t.Fatalf("expected CodeResourceExhausted with maxBytes=0, got %v", err)
+	}
+}
+
+type failRW struct{ err error }
+
+func (f failRW) Read([]byte) (int, error)  { return 0, f.err }
+func (f failRW) Write([]byte) (int, error) { return 0, f.err }
+
+func TestNDJSONPreservesErrorCodes(t *testing.T) {
+	t.Parallel()
+	perm := errors.New(errors.CodePermissionDenied, "nope")
+	for _, tc := range []struct {
+		err  error
+		code errors.Code
+	}{
+		{context.Canceled, errors.CodeCanceled},
+		{context.DeadlineExceeded, errors.CodeDeadlineExceeded},
+		{perm, errors.CodePermissionDenied},
+	} {
+		if _, err := (ndjson.Framer{}).ReadPacket(failRW{err: tc.err}, 64); errors.CodeOf(err) != tc.code {
+			t.Fatalf("read(%v): got %v, want %v", tc.err, err, tc.code)
+		}
+		if err := (ndjson.Framer{}).WritePacket(failRW{err: tc.err}, &transport.Packet{Payload: []byte("x")}, 64); errors.CodeOf(err) != tc.code {
+			t.Fatalf("write(%v): got %v, want %v", tc.err, err, tc.code)
+		}
 	}
 }

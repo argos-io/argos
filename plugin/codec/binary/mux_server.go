@@ -18,7 +18,10 @@ import (
 	"github.com/argos-io/argos/plugin/framer/lengthprefixed"
 )
 
-var _ transport.ServerTransport = (*MuxServerTransport)(nil)
+var (
+	_ transport.ServerTransport = (*MuxServerTransport)(nil)
+	_ transport.AcceptStopper   = (*MuxServerTransport)(nil)
+)
 
 // MuxServerTransport adapts a ByteStream ServerTransport (TCP/TLS/UDS/MemPipe)
 // so a single physical connection can multiplex concurrent Unary RPCs,
@@ -66,6 +69,27 @@ func (m *MuxServerTransport) ServePackets(ctx context.Context, onPacketStream fu
 		return errors.New(errors.CodeFailedPrecondition, "mux underlying server transport is nil")
 	}
 	return m.underlying.ServePackets(ctx, onPacketStream)
+}
+
+func (m *MuxServerTransport) StopAccept(ctx context.Context) error {
+	if m == nil || m.underlying == nil {
+		return nil
+	}
+	m.mu.Lock()
+	m.closing = true
+	conns := make([]*srvMuxConn, 0, len(m.conns))
+	for sc := range m.conns {
+		conns = append(conns, sc)
+	}
+	m.mu.Unlock()
+
+	for _, sc := range conns {
+		sc.startDrain()
+	}
+	if stopper, ok := m.underlying.(transport.AcceptStopper); ok {
+		return stopper.StopAccept(ctx)
+	}
+	return m.underlying.Close(ctx)
 }
 
 func (m *MuxServerTransport) Close(ctx context.Context) error {
@@ -156,7 +180,6 @@ type srvMuxConn struct {
 	closed   bool
 	streams  map[uint64]*srvVirtualStream
 	active   int
-	controls int
 	limit    int
 	streamWg sync.WaitGroup
 }
@@ -199,7 +222,7 @@ func (sc *srvMuxConn) startDrain() {
 func (sc *srvMuxConn) full() bool {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	return sc.limit > 0 && sc.active-sc.controls >= sc.limit
+	return sc.limit > 0 && sc.active >= sc.limit
 }
 
 func (sc *srvMuxConn) isDraining() bool {
@@ -266,7 +289,9 @@ func (sc *srvMuxConn) buildVirtualHead(sid uint64, openHdr *wireHeader) transpor
 	}
 }
 
-func (sc *srvMuxConn) createStream(sid uint64, openHdr *wireHeader, register bool) *srvVirtualStream {
+// tryCreateStream atomically checks for duplicate active stream IDs when
+// register is true, then registers and returns the new virtual stream.
+func (sc *srvMuxConn) tryCreateStream(sid uint64, openHdr *wireHeader, register bool) (*srvVirtualStream, bool) {
 	sCtx, sCancel := context.WithCancel(sc.baseCtx)
 	v := &srvVirtualStream{
 		parent:      sc,
@@ -279,13 +304,18 @@ func (sc *srvMuxConn) createStream(sid uint64, openHdr *wireHeader, register boo
 		notify:      make(chan struct{}, 1),
 	}
 	sc.mu.Lock()
-	sc.active++
-	sc.streamWg.Add(1)
 	if register {
+		if existing := sc.streams[sid]; existing != nil {
+			sc.mu.Unlock()
+			sCancel()
+			return existing, false
+		}
 		sc.streams[sid] = v
 	}
+	sc.active++
+	sc.streamWg.Add(1)
 	sc.mu.Unlock()
-	return v
+	return v, true
 }
 
 func (sc *srvMuxConn) onVirtualStreamDone(v *srvVirtualStream) {
@@ -295,9 +325,6 @@ func (sc *srvMuxConn) onVirtualStreamDone(v *srvVirtualStream) {
 		delete(sc.streams, v.sid)
 	}
 	sc.active--
-	if v.control {
-		sc.controls--
-	}
 	if sc.draining && sc.active == 0 && !sc.closed {
 		sc.closed = true
 		closeRaw = true
@@ -329,6 +356,9 @@ func (sc *srvMuxConn) finishAllStreamsEOF() {
 }
 
 func (sc *srvMuxConn) abortAllStreams(cause error) {
+	abortErr := errors.Wrap(errors.CodeUnavailable, "mux peer disconnected", cause).
+		WithDomain(errors.DomainProtocol).
+		WithRetryable(true)
 	sc.mu.Lock()
 	list := make([]*srvVirtualStream, 0, len(sc.streams))
 	for _, v := range sc.streams {
@@ -337,7 +367,7 @@ func (sc *srvMuxConn) abortAllStreams(cause error) {
 	clear(sc.streams)
 	sc.mu.Unlock()
 	for _, v := range list {
-		v.abortConn(cause)
+		v.abortConn(abortErr)
 	}
 }
 
@@ -364,17 +394,24 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 		sid := binary.BigEndian.Uint64(pkt.Payload[7:15])
 
 		switch ftype {
-		case FramePing, FramePong:
-			v := sc.createStream(sid, nil, false)
-			v.control = true
-			sc.mu.Lock()
-			sc.controls++
-			sc.mu.Unlock()
-			v.enqueueFrame(pkt.Payload)
-			v.closeRemoteWrite()
-			go sc.runVirtualStream(v, onStream)
+		case FramePing:
+			_ = sc.writeFrame(sc.baseCtx, encodeRawFrame(FramePong, FlagMuxServer, sid, nil, nil))
+			continue
+
+		case FramePong:
+			continue
 
 		case FrameStreamOpen:
+			if sid == 0 {
+				sc.writeRejectError(sc.baseCtx, sid, errors.New(errors.CodeInvalidArgument, "mux stream id 0 is invalid").
+					WithDomain(errors.DomainProtocol))
+				continue
+			}
+			if sc.getStream(sid) != nil {
+				sc.writeRejectError(sc.baseCtx, sid, errors.Newf(errors.CodeAlreadyExists, "duplicate active mux stream id %d", sid).
+					WithDomain(errors.DomainProtocol))
+				continue
+			}
 			if sc.full() {
 				sc.writeRejectError(sc.baseCtx, sid, errors.New(errors.CodeResourceExhausted, "physical connection concurrency limit reached"))
 				continue
@@ -389,8 +426,18 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 				sc.writeRejectError(sc.baseCtx, sid, perr)
 				continue
 			}
-			_ = sc.writeFrame(sc.baseCtx, encodeRawFrame(FrameStreamOpen, FlagMuxServer, sid, nil, nil))
-			v := sc.createStream(sid, &hdr, true)
+			v, created := sc.tryCreateStream(sid, &hdr, true)
+			if !created {
+				sc.writeRejectError(sc.baseCtx, sid, errors.Newf(errors.CodeAlreadyExists, "duplicate active mux stream id %d", sid).
+					WithDomain(errors.DomainProtocol))
+				continue
+			}
+			if werr := sc.writeFrame(sc.baseCtx, encodeRawFrame(FrameStreamOpen, FlagMuxServer, sid, nil, nil)); werr != nil {
+				v.abortConn(errors.Wrap(errors.CodeUnavailable, "mux peer disconnected", werr).
+					WithDomain(errors.DomainProtocol).WithRetryable(true))
+				sc.onVirtualStreamDone(v)
+				continue
+			}
 			go sc.runVirtualStream(v, onStream)
 
 		case FrameRequest, FrameStreamChunk:
@@ -414,7 +461,12 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 				continue
 			}
 			oneShotUnary := ftype == FrameRequest && sid != 0
-			v = sc.createStream(sid, nil, !oneShotUnary)
+			var created bool
+			v, created = sc.tryCreateStream(sid, nil, sid != 0)
+			if !created {
+				v.enqueueFrame(pkt.Payload)
+				continue
+			}
 			v.enqueueFrame(pkt.Payload)
 			if oneShotUnary {
 				v.closeRemoteWrite()
@@ -435,7 +487,6 @@ func (sc *srvMuxConn) serve(onStream func(context.Context, transport.ByteStream)
 }
 
 type srvVirtualStream struct {
-	control     bool
 	parent      *srvMuxConn
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -571,6 +622,12 @@ func (v *srvVirtualStream) Read(p []byte) (int, error) {
 		select {
 		case <-v.notify:
 		case <-v.ctx.Done():
+			v.mu.Lock()
+			err := v.readErr
+			v.mu.Unlock()
+			if err != nil {
+				return 0, err
+			}
 			return 0, errors.From(v.ctx.Err())
 		}
 	}

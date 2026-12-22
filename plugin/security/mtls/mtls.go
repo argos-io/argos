@@ -3,15 +3,103 @@
 package mtls
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"os"
 	"strings"
 	"sync/atomic"
 
+	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/pipeline"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/security"
 )
+
+// Descriptor returns the immutable plugin Descriptor for mTLS peer-certificate authentication.
+func Descriptor() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Ref:          plugin.Ref{Kind: plugin.KindSecurity, Name: "mtls"},
+		Version:      "0.1.0",
+		Description:  "TLS 1.3 mTLS peer certificate identity extractor and certificate hot reloader",
+		ConfigPrefix: "security.mtls",
+		New: func(_ context.Context, _ config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
+			return &mtlsPlugin{}, nil
+		},
+	}
+}
+
+type mtlsPlugin struct{}
+
+var (
+	_ plugin.FilterProvider = (*mtlsPlugin)(nil)
+	_ plugin.FilterFactory  = (*mtlsPlugin)(nil)
+)
+
+// Filters implements plugin.FilterProvider on StageServer and StagePeerInbound at PriorityAuthN.
+func (*mtlsPlugin) Filters() []pipeline.FilterSpec {
+	return []pipeline.FilterSpec{
+		{
+			Name:        "mtls",
+			Plugin:      "security/mtls",
+			Priority:    pipeline.PriorityAuthN,
+			Stages:      []pipeline.Stage{pipeline.StageServer, pipeline.StagePeerInbound},
+			Interceptor: ServerInterceptor(),
+		},
+	}
+}
+
+// NewFilter implements plugin.FilterFactory.
+func (*mtlsPlugin) NewFilter(_ context.Context, _ config.Decoder) (pipeline.Interceptor, error) {
+	return ServerInterceptor(), nil
+}
+
+// ServerInterceptor reads the verified TLS peer leaf certificate from
+// security.PeerCertFromContext(ctx), maps it via IdentityFromPeerCert
+// (PrincipalService with SPIFFE URI / URI / DNS / Email / CN / IP SAN priority),
+// and injects the resulting *security.Identity into ctx (and Stream.Context).
+func ServerInterceptor() pipeline.Interceptor {
+	authenticate := func(ctx context.Context) (context.Context, error) {
+		cert, ok := security.PeerCertFromContext(ctx)
+		if !ok || cert == nil {
+			return nil, errors.New(errors.CodeUnauthenticated, "mtls: missing peer TLS certificate").
+				WithDomain(errors.DomainFramework)
+		}
+		id := IdentityFromPeerCert(cert)
+		if id == nil {
+			return nil, errors.New(errors.CodeUnauthenticated, "mtls: unable to derive identity from peer TLS certificate").
+				WithDomain(errors.DomainFramework)
+		}
+		return security.WithIdentity(ctx, id), nil
+	}
+
+	return pipeline.FuncInterceptor{
+		Unary: func(next pipeline.Handler) pipeline.Handler {
+			return func(ctx context.Context, req *message.Envelope) (*message.Envelope, error) {
+				idCtx, err := authenticate(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return next(idCtx, req)
+			}
+		},
+		Stream: func(next pipeline.StreamHandler) pipeline.StreamHandler {
+			return func(ctx context.Context, s pipeline.Stream) error {
+				idCtx, err := authenticate(ctx)
+				if err != nil {
+					return err
+				}
+				if s != nil {
+					s = pipeline.WithStreamContext(s, idCtx)
+				}
+				return next(idCtx, s)
+			}
+		},
+	}
+}
 
 // Reloader holds hot-swappable TLS certificates and root/client CA pools.
 type Reloader struct {
@@ -99,6 +187,9 @@ func (r *Reloader) ServerTLSConfig(clientAuth tls.ClientAuthType) *tls.Config {
 // ClientTLSConfig returns a TLS 1.3+ *tls.Config wired with hot-reloaded client certs and root CAs.
 // Server certificates are verified dynamically against the latest swapped CA pool on every handshake,
 // so live *tls.Config instances held by HTTP/gRPC transports pick up CA rotations without recreation.
+// When serverName is omitted on IP targets (where TLS omits SNI), certificate chain verification
+// still runs strictly against the dynamic CA pool without failing with a missing DNSName error;
+// explicit DNS names and IP literals (including bracketed IPv6) are verified against SANs.
 func (r *Reloader) ClientTLSConfig(serverName string) *tls.Config {
 	var cfg *tls.Config
 	cfg = &tls.Config{
@@ -116,12 +207,12 @@ func (r *Reloader) ClientTLSConfig(serverName string) *tls.Config {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New(errors.CodeUnauthenticated, "mtls: server presented no peer certificates")
 			}
-			dnsName := cs.ServerName
-			if dnsName == "" {
-				dnsName = serverName
+			target := strings.TrimSpace(cs.ServerName)
+			if target == "" {
+				target = strings.TrimSpace(serverName)
 			}
-			if dnsName == "" {
-				return errors.New(errors.CodeUnauthenticated, "mtls: missing TLS ServerName for certificate verification")
+			if trimmed := strings.Trim(target, "[]"); net.ParseIP(trimmed) != nil {
+				target = trimmed
 			}
 			roots := r.clientCAs.Load()
 			if roots == nil {
@@ -133,7 +224,7 @@ func (r *Reloader) ClientTLSConfig(serverName string) *tls.Config {
 			}
 			opts := x509.VerifyOptions{
 				Roots:         roots,
-				DNSName:       dnsName,
+				DNSName:       target,
 				Intermediates: intermediates,
 				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 			}

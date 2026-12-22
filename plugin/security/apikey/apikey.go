@@ -152,8 +152,9 @@ func WithTrustedDelegationHeader(trust bool) Option {
 // Authenticator validates API keys using fixed-length SHA-256 constant-time
 // digest comparisons and supports lock-free hot key rotation via atomic.Pointer.
 type Authenticator struct {
-	writeMu sync.Mutex
-	state   atomic.Pointer[authState]
+	writeMu  sync.Mutex
+	baseOpts []Option
+	state    atomic.Pointer[authState]
 }
 
 var (
@@ -172,7 +173,7 @@ func NewAuthenticator(opts ...Option) *Authenticator {
 			opt(st)
 		}
 	}
-	a := &Authenticator{}
+	a := &Authenticator{baseOpts: slices.Clone(opts)}
 	a.state.Store(st)
 	return a
 }
@@ -380,11 +381,11 @@ func (a *Authenticator) Reload(_ context.Context, cfg config.Decoder) error {
 
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	cur := a.currentState()
-	next := &authState{
-		headerName:      cur.headerName,
-		entries:         cur.entries,
-		trustDelegation: cur.trustDelegation,
+	next := &authState{headerName: "authorization"}
+	for _, opt := range a.baseOpts {
+		if opt != nil {
+			opt(next)
+		}
 	}
 	if h := strings.ToLower(strings.TrimSpace(cfg.String("header", ""))); h != "" {
 		next.headerName = h
@@ -494,8 +495,10 @@ func (f *apikeyRuleFilter) Reload(ctx context.Context, cfg config.Decoder) error
 		f.override.Store(nil)
 		return nil
 	}
-	child := &Authenticator{}
-	child.state.Store(cloneAuthState(f.parent.currentState()))
+	parentSnap := cloneAuthState(f.parent.currentState())
+	child := NewAuthenticator(func(st *authState) {
+		*st = *cloneAuthState(parentSnap)
+	})
 	if err := child.Reload(ctx, cfg); err != nil {
 		return err
 	}

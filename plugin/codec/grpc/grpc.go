@@ -408,6 +408,17 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	svc, meth := splitFullMethod(head.Path)
 	meta := sanitizeInboundMeta(head.Headers)
 
+	if head.Method != "" && !strings.EqualFold(head.Method, "POST") {
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+			errors.Newf(errors.CodeUnimplemented, "gRPC HTTP method %q not allowed; only POST is supported", head.Method).
+				WithDomain(errors.DomainProtocol)
+	}
+	if svc == "_mcp" {
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+			errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over gRPC").
+				WithDomain(errors.DomainProtocol)
+	}
+
 	if err := validateInboundBinaryHeaders(meta); err != nil {
 		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil, err
 	}
@@ -443,7 +454,7 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	}, spec, nil
 }
 
-func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+func (c EnvelopeCodec) DecodeRequest(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
 	var head transport.StreamHead
 	if ps != nil {
 		head = ps.Head()
@@ -455,30 +466,65 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 		}
 	}
 
-	svc, meth := splitFullMethod(head.Path)
-	meta := sanitizeInboundMeta(head.Headers)
-	if pkt != nil && len(pkt.Headers) > 0 && len(meta) == 0 {
-		meta = sanitizeInboundMeta(pkt.Headers)
-	}
-
-	var spec *contract.OperationSpec
-	if lookup != nil {
-		var ok bool
-		if svc != "" && meth != "" {
-			spec, ok = lookup.LookupOperation(svc, meth)
+	var (
+		svc  string
+		meth string
+		meta message.Metadata
+		spec *contract.OperationSpec
+	)
+	if rh, ok := codec.ResolvedHeadFromContext(ctx); ok {
+		svc = rh.Env.Service
+		meth = rh.Env.Method
+		meta = rh.Env.Meta.Clone()
+		if meta == nil {
+			meta = make(message.Metadata)
 		}
-		if !ok {
-			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
-				errors.Newf(errors.CodeUnimplemented, "unknown gRPC method %s/%s", svc, meth).
+		spec = rh.Spec
+		if head.Method != "" && !strings.EqualFold(head.Method, "POST") {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeUnimplemented, "gRPC HTTP method %q not allowed; only POST is supported", head.Method).
 					WithDomain(errors.DomainProtocol)
 		}
-	}
+		if svc == "_mcp" {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over gRPC").
+					WithDomain(errors.DomainProtocol)
+		}
+	} else {
+		svc, meth = splitFullMethod(head.Path)
+		meta = sanitizeInboundMeta(head.Headers)
+		if pkt != nil && len(pkt.Headers) > 0 && len(meta) == 0 {
+			meta = sanitizeInboundMeta(pkt.Headers)
+		}
+		if head.Method != "" && !strings.EqualFold(head.Method, "POST") {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+				errors.Newf(errors.CodeUnimplemented, "gRPC HTTP method %q not allowed; only POST is supported", head.Method).
+					WithDomain(errors.DomainProtocol)
+		}
+		if svc == "_mcp" {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+				errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over gRPC").
+					WithDomain(errors.DomainProtocol)
+		}
 
-	if err := validateInboundBinaryHeaders(meta); err != nil {
-		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
-	}
-	if err := applyInboundTimeout(head.Headers, meta); err != nil {
-		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		if lookup != nil {
+			var ok bool
+			if svc != "" && meth != "" {
+				spec, ok = lookup.LookupOperation(svc, meth)
+			}
+			if !ok {
+				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+					errors.Newf(errors.CodeUnimplemented, "unknown gRPC method %s/%s", svc, meth).
+						WithDomain(errors.DomainProtocol)
+			}
+		}
+
+		if err := validateInboundBinaryHeaders(meta); err != nil {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		}
+		if err := applyInboundTimeout(head.Headers, meta); err != nil {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		}
 	}
 	if pkt != nil && pkt.Attrs[attrMsgSeq] != "" && pkt.Attrs[attrMsgSeq] != "1" && !acceptsMultipleRequests(spec) {
 		// Unary and server-streaming RPCs carry exactly one request message;
@@ -512,12 +558,10 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 				errors.Newf(errors.CodeUnimplemented, "unsupported grpc-encoding %q", enc).
 					WithDomain(errors.DomainProtocol)
 		}
-		if len(payload) > 0 {
-			var err error
-			payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-			if err != nil {
-				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
-			}
+		var err error
+		payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+		if err != nil {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
 		}
 	}
 
@@ -694,6 +738,11 @@ func (c EnvelopeCodec) EncodeStreamEnd(_ context.Context, ps transport.PacketStr
 	if streamErr != nil {
 		trailers = encodeErrorTrailers(streamErr)
 	}
+	if ps != nil {
+		if custom := ps.Trailers(); len(custom) > 0 {
+			copyResponseHeaders(custom, trailers, ps.Head().Headers)
+		}
+	}
 
 	if isWeb {
 		var hdrs message.Metadata
@@ -824,13 +873,74 @@ func (c EnvelopeCodec) EncodeRequest(ctx context.Context, env *message.Envelope,
 	}, nil
 }
 
+func decodeGRPCWebTrailerPacket(pkt *transport.Packet, head transport.StreamHead, reg *codec.Registry) (message.Metadata, error) {
+	if pkt == nil {
+		return nil, nil
+	}
+	raw := pkt.Payload
+	if pkt.Flags&envelope5.FlagCompressed != 0 {
+		enc := head.Headers.Get("grpc-encoding")
+		if enc == "" {
+			enc = pkt.Headers.Get("grpc-encoding")
+		}
+		if enc == "" || strings.EqualFold(enc, "identity") {
+			return nil, errors.New(errors.CodeInvalidArgument, "gRPC-Web compressed trailer frame missing grpc-encoding").
+				WithDomain(errors.DomainProtocol)
+		}
+		comp, ok := reg.ResolveCompressor(enc)
+		if !ok {
+			return nil, errors.Newf(errors.CodeUnimplemented, "unsupported grpc-encoding %q", enc).
+				WithDomain(errors.DomainProtocol)
+		}
+		limit := reg.EffectiveMaxDecompressedSize()
+		if maxRecv := reg.EffectiveMaxRecvSize(); maxRecv > 0 && maxRecv < limit {
+			limit = maxRecv
+		}
+		var err error
+		raw, err = comp.Decompress(raw, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return parseGRPCWebTrailers(raw), nil
+}
+
 func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
 	streaming := spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern)
 
+	var head transport.StreamHead
+	if ps != nil {
+		head = ps.Head()
+	} else if pkt != nil {
+		head = transport.StreamHead{Headers: pkt.Headers, Attrs: pkt.Attrs}
+	}
+	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
+
 	if pkt != nil && pkt.Flags&envelope5.FlagGRPCWebTrailer != 0 {
-		wt := parseGRPCWebTrailers(pkt.Payload)
-		if err := statusErrorFromMeta(wt, 200); err != nil {
+		wt, err := decodeGRPCWebTrailerPacket(pkt, head, reg)
+		if err != nil {
 			return nil, err
+		}
+		if ps != nil && len(wt) > 0 {
+			_ = ps.WriteTrailers(wt)
+		}
+		effStatus := httpStatus
+		if effStatus == 0 {
+			effStatus = 200
+		}
+		if wt.Get("grpc-status") != "" {
+			if err := statusErrorFromMeta(wt, effStatus); err != nil {
+				return nil, err
+			}
+		} else if head.Headers.Get("grpc-status") != "" {
+			if err := statusErrorFromMeta(head.Headers, effStatus); err != nil {
+				return nil, err
+			}
+		} else if effStatus != 200 {
+			return nil, httpStatusToGRPCError(effStatus)
+		} else {
+			return nil, errors.New(errors.CodeInternal, "gRPC-Web trailer frame missing grpc-status").
+				WithDomain(errors.DomainProtocol)
 		}
 		if streaming {
 			return nil, io.EOF
@@ -839,14 +949,6 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 			WithDomain(errors.DomainProtocol)
 	}
 
-	var head transport.StreamHead
-	if ps != nil {
-		head = ps.Head()
-	} else if pkt != nil {
-		head = transport.StreamHead{Headers: pkt.Headers, Attrs: pkt.Attrs}
-	}
-
-	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
 	if err := statusErrorFromMeta(head.Headers, httpStatus); err != nil {
 		return nil, err
 	}
@@ -871,12 +973,10 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 			return nil, errors.Newf(errors.CodeUnimplemented, "unsupported response grpc-encoding %q", enc).
 				WithDomain(errors.DomainProtocol)
 		}
-		if len(payload) > 0 {
-			var err error
-			payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-			if err != nil {
-				return nil, err
-			}
+		var err error
+		payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -926,7 +1026,14 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 					continue
 				}
 				if extra.Flags&envelope5.FlagGRPCWebTrailer != 0 {
-					webTrl = parseGRPCWebTrailers(extra.Payload)
+					wt, wtErr := decodeGRPCWebTrailerPacket(extra, head, reg)
+					if wtErr != nil {
+						return nil, wtErr
+					}
+					webTrl = wt
+					if len(wt) > 0 {
+						_ = ps.WriteTrailers(wt)
+					}
 					continue
 				}
 				// A unary response carries exactly one message; a second data
@@ -942,24 +1049,46 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 			for k, vals := range webTrl {
 				meta[k] = append([]string(nil), vals...)
 			}
-			if len(webTrl) > 0 {
+			if webTrl.Get("grpc-status") != "" {
 				if err := statusErrorFromMeta(webTrl, httpStatus); err != nil {
 					return nil, err
 				}
-			} else if len(trl) > 0 {
+			} else if trl.Get("grpc-status") != "" {
 				if err := statusErrorFromMeta(trl, httpStatus); err != nil {
 					return nil, err
 				}
-			} else if st := head.Headers.Get("grpc-status"); st != "" {
+			} else if head.Headers.Get("grpc-status") != "" {
 				if err := statusErrorFromMeta(head.Headers, httpStatus); err != nil {
 					return nil, err
 				}
+			} else if httpStatus != 0 && httpStatus != 200 {
+				return nil, httpStatusToGRPCError(httpStatus)
 			} else {
-				return nil, errors.New(errors.CodeUnknown, "missing grpc-status trailer in gRPC unary response").
+				return nil, errors.New(errors.CodeInternal, "missing grpc-status trailer in gRPC unary response").
 					WithDomain(errors.DomainProtocol)
 			}
 		} else if pkt != nil {
-			if len(pkt.Trailers) > 0 {
+			var webTrl message.Metadata
+			for _, extra := range pkt.Extra {
+				if extra != nil && extra.Flags&envelope5.FlagGRPCWebTrailer != 0 {
+					wt, wtErr := decodeGRPCWebTrailerPacket(extra, head, reg)
+					if wtErr != nil {
+						return nil, wtErr
+					}
+					webTrl = wt
+				}
+			}
+			for k, vals := range pkt.Trailers {
+				meta[k] = append([]string(nil), vals...)
+			}
+			for k, vals := range webTrl {
+				meta[k] = append([]string(nil), vals...)
+			}
+			if webTrl.Get("grpc-status") != "" {
+				if err := statusErrorFromMeta(webTrl, httpStatus); err != nil {
+					return nil, err
+				}
+			} else if pkt.Trailers.Get("grpc-status") != "" {
 				if err := statusErrorFromMeta(pkt.Trailers, httpStatus); err != nil {
 					return nil, err
 				}
@@ -967,6 +1096,11 @@ func (c EnvelopeCodec) DecodeResponse(ctx context.Context, ps transport.PacketSt
 				if err := statusErrorFromMeta(pkt.Headers, httpStatus); err != nil {
 					return nil, err
 				}
+			} else if httpStatus != 0 && httpStatus != 200 {
+				return nil, httpStatusToGRPCError(httpStatus)
+			} else {
+				return nil, errors.New(errors.CodeInternal, "missing grpc-status trailer in gRPC unary response").
+					WithDomain(errors.DomainProtocol)
 			}
 		}
 	}
@@ -996,17 +1130,15 @@ func (c EnvelopeCodec) HandleEOF(_ context.Context, ps transport.PacketStream, s
 	httpStatus := parseHTTPStatus(head.Attrs[attrHTTPStatus])
 	trl := ps.Trailers()
 
-	if len(trl) > 0 {
+	if trl.Get("grpc-status") != "" {
 		if err := statusErrorFromMeta(trl, httpStatus); err != nil {
 			return nil, err
 		}
-		if st := trl.Get("grpc-status"); st == "0" {
-			if spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern) {
-				return nil, nil
-			}
-			return nil, errors.New(errors.CodeInternal, "gRPC unary response ended without message").
-				WithDomain(errors.DomainProtocol)
+		if spec != nil && spec.Operation != nil && isStreamingPattern(spec.Operation.Pattern) {
+			return nil, nil
 		}
+		return nil, errors.New(errors.CodeInternal, "gRPC unary response ended without message").
+			WithDomain(errors.DomainProtocol)
 	}
 
 	if st := head.Headers.Get("grpc-status"); st != "" {
@@ -1023,7 +1155,7 @@ func (c EnvelopeCodec) HandleEOF(_ context.Context, ps transport.PacketStream, s
 	if httpStatus != 0 && httpStatus != 200 {
 		return nil, httpStatusToGRPCError(httpStatus)
 	}
-	return nil, errors.New(errors.CodeUnknown, "gRPC stream ended without grpc-status trailer").
+	return nil, errors.New(errors.CodeInternal, "gRPC stream ended without grpc-status trailer").
 		WithDomain(errors.DomainProtocol)
 }
 
@@ -1349,17 +1481,17 @@ func statusErrorFromMeta(md message.Metadata, httpStatus int) error {
 		}
 		return nil
 	}
-	codeInt, err := strconv.Atoi(rawCode)
+	codeUint, err := strconv.ParseUint(rawCode, 10, 64)
 	if err != nil {
 		return errors.Newf(errors.CodeUnknown, "invalid grpc-status %q", rawCode).
 			WithDomain(errors.DomainProtocol)
 	}
-	if codeInt < int(errors.CodeOK) || codeInt > int(errors.CodeUnauthenticated) {
+	if codeUint > uint64(errors.CodeUnauthenticated) {
 		// Out-of-range status codes map to UNKNOWN per the gRPC spec.
 		return errors.Newf(errors.CodeUnknown, "invalid grpc-status %q", rawCode).
 			WithDomain(errors.DomainProtocol)
 	}
-	code := errors.Code(codeInt)
+	code := errors.Code(codeUint)
 	if code == errors.CodeOK {
 		return nil
 	}
@@ -1369,7 +1501,7 @@ func statusErrorFromMeta(md message.Metadata, httpStatus int) error {
 	if detBin := md.Get("grpc-status-details-bin"); detBin != "" {
 		if raw, err := binmeta.DecodeValue(detBin); err == nil {
 			if stCode, stMsg, stDetails, decErr := decodeStatusDetails(raw); decErr == nil {
-				if stCode > errors.CodeOK && stCode <= errors.CodeUnauthenticated {
+				if stCode > errors.CodeOK && stCode != errors.CodeUnknown && stCode <= errors.CodeUnauthenticated {
 					code = stCode
 				}
 				if msg == "" && stMsg != "" {

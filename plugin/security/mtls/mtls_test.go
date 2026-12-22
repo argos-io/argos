@@ -1,6 +1,7 @@
 package mtls_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
+	"github.com/argos-io/argos/core/pipeline"
+	"github.com/argos-io/argos/core/plugin"
 	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/plugin/security/mtls"
 )
@@ -218,4 +223,63 @@ func TestIdentityFromPeerCertSANPriorityAndEmptySubject(t *testing.T) {
 	if idCN.Subject != "legacy-cn" {
 		t.Fatalf("expected CN fallback, got %+v", idCN)
 	}
+}
+
+func TestMTLSDescriptorServerInterceptorAndEmptyServerName(t *testing.T) {
+	t.Parallel()
+
+	pool, leaf := genSelfSignedCAAndLeaf(t, 3003, "spiffe://argos.local/ns/prod/sa/worker")
+
+	// 1. Descriptor matches security/mtls convention and provides ServerInterceptor.
+	desc := mtls.Descriptor()
+	if desc.Ref.Kind != plugin.KindSecurity || desc.Ref.Name != "mtls" {
+		t.Fatalf("unexpected mtls Descriptor Ref: %+v", desc.Ref)
+	}
+	inst, err := desc.New(t.Context(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := inst.(plugin.FilterProvider).Filters()
+	if len(specs) != 1 || specs[0].Priority != pipeline.PriorityAuthN {
+		t.Fatalf("unexpected mtls FilterSpecs: %+v", specs)
+	}
+
+	h := specs[0].Interceptor.WrapUnary(func(ctx context.Context, _ *message.Envelope) (*message.Envelope, error) {
+		id, ok := security.IdentityFromContext(ctx)
+		if !ok {
+			t.Fatal("expected Identity populated from PeerCertFromContext")
+		}
+		return &message.Envelope{Body: id}, nil
+	})
+	if _, err := h(t.Context(), &message.Envelope{}); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected Unauthenticated when peer cert missing, got %v", err)
+	}
+	resp, err := h(security.WithPeerCert(t.Context(), leaf.Leaf), &message.Envelope{})
+	if err != nil {
+		t.Fatalf("expected authenticated call with peer cert, got %v", err)
+	}
+	id := resp.Body.(*security.Identity)
+	if id.Type != security.PrincipalService || id.Subject != "spiffe://argos.local/ns/prod/sa/worker" {
+		t.Fatalf("unexpected identity from ServerInterceptor: %+v", id)
+	}
+
+	// 2. ClientTLSConfig("") verifies chain on IP target without missing DNSName error.
+	reloader := mtls.NewReloader(&leaf, pool)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", reloader.ServerTLSConfig(tls.NoClientCert))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			_ = c.(*tls.Conn).Handshake()
+			_ = c.Close()
+		}
+	}()
+	conn, err := tls.Dial("tcp", ln.Addr().String(), reloader.ClientTLSConfig(""))
+	if err != nil {
+		t.Fatalf("expected empty serverName on trusted IP target to succeed, got %v", err)
+	}
+	_ = conn.Close()
 }

@@ -3,12 +3,16 @@ package sse
 
 import (
 	"bytes"
+	"context"
+	stderrors "errors"
 	"io"
 	"strings"
 
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/transport"
 )
+
+const maxIdleKeepaliveLines = 4096
 
 // Framer frames Packets as SSE events ("event:", "id:", "data:" lines ending in "\n\n").
 type Framer struct{}
@@ -39,7 +43,9 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 		eventID   string
 		dataLines []string
 		hasField  bool
+		firstLine = true
 		totalRead int
+		idleLines int
 	)
 
 	flushEvent := func() *transport.Packet {
@@ -59,9 +65,12 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	processLine := func(rawLine string) (done bool, isKeepalive bool) {
 		rawLine = strings.TrimSuffix(rawLine, "\r")
 		if rawLine == "" {
-			if hasField {
+			if len(dataLines) > 0 {
 				return true, false
 			}
+			// WHATWG SSE: blank line with no data resets event type and does not dispatch.
+			eventName = ""
+			hasField = false
 			return false, true
 		}
 		if strings.HasPrefix(rawLine, ":") {
@@ -76,8 +85,10 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 			eventName = val
 			hasField = true
 		case "id":
-			eventID = val
-			hasField = true
+			if !strings.ContainsRune(val, '\x00') {
+				eventID = val
+				hasField = true
+			}
 		case "data":
 			dataLines = append(dataLines, val)
 			hasField = true
@@ -107,13 +118,11 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 				skipLF = false
 				if b == '\n' {
 					// Second half of a CRLF terminator already processed.
-					if hasField {
-						totalRead++
-						if totalRead > maxBytes {
-							return nil, errors.Newf(errors.CodeResourceExhausted,
-								"sse event exceeded max size %d", maxBytes).
-								WithDomain(errors.DomainProtocol)
-						}
+					totalRead++
+					if totalRead > maxBytes {
+						return nil, errors.Newf(errors.CodeResourceExhausted,
+							"sse event exceeded max size %d", maxBytes).
+							WithDomain(errors.DomainProtocol)
 					}
 					continue
 				}
@@ -125,6 +134,7 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 					WithDomain(errors.DomainProtocol)
 			}
 			if b == '\n' || b == '\r' {
+				firstLine = false
 				// SSE terminates lines on CRLF, lone CR or lone LF.
 				skipLF = b == '\r'
 				done, isKeepalive := processLine(string(line))
@@ -133,7 +143,12 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 					return flushEvent(), nil
 				}
 				if !hasField && isKeepalive {
-					totalRead = 0
+					idleLines++
+					if idleLines > maxIdleKeepaliveLines {
+						return nil, errors.Newf(errors.CodeResourceExhausted,
+							"sse keepalive lines exceeded max %d", maxIdleKeepaliveLines).
+							WithDomain(errors.DomainProtocol)
+					}
 				}
 				continue
 			}
@@ -143,19 +158,25 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 					WithDomain(errors.DomainProtocol)
 			}
 			line = append(line, b)
+			if firstLine && len(line) == 3 {
+				firstLine = false
+				if totalRead == 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {
+					line = line[:0]
+					totalRead = 0
+				}
+			}
 		}
 		if err != nil {
 			if err == io.EOF {
 				if len(line) > 0 {
 					processLine(string(line))
 				}
-				if hasField {
+				if len(dataLines) > 0 {
 					return flushEvent(), nil
 				}
 				return nil, io.EOF
 			}
-			return nil, errors.Wrap(errors.CodeUnavailable, "sse read failed", err).
-				WithDomain(errors.DomainProtocol)
+			return nil, wrapIOErr("sse read failed", err)
 		}
 	}
 }
@@ -229,12 +250,10 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 	for len(out) > 0 {
 		n, err := w.Write(out)
 		if err != nil {
-			return errors.Wrap(errors.CodeUnavailable, "sse write failed", err).
-				WithDomain(errors.DomainProtocol)
+			return wrapIOErr("sse write failed", err)
 		}
 		if n <= 0 {
-			return errors.Wrap(errors.CodeUnavailable, "sse write failed", io.ErrShortWrite).
-				WithDomain(errors.DomainProtocol)
+			return wrapIOErr("sse write failed", io.ErrShortWrite)
 		}
 		out = out[n:]
 	}
@@ -246,3 +265,18 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 var fieldSanitizer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
 
 func sanitizeField(v string) string { return fieldSanitizer.Replace(v) }
+
+func wrapIOErr(msg string, err error) error {
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return ae
+	}
+	switch {
+	case stderrors.Is(err, context.Canceled):
+		return errors.Wrap(errors.CodeCanceled, msg, err).WithDomain(errors.DomainProtocol)
+	case stderrors.Is(err, context.DeadlineExceeded):
+		return errors.Wrap(errors.CodeDeadlineExceeded, msg, err).WithDomain(errors.DomainProtocol)
+	default:
+		return errors.Wrap(errors.CodeUnavailable, msg, err).WithDomain(errors.DomainProtocol)
+	}
+}

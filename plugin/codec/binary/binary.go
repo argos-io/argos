@@ -283,15 +283,8 @@ func connStreamKey(ctx context.Context, ps transport.PacketStream) string {
 	} else if h, ok := transport.StreamHeadFromContext(ctx); ok {
 		head = h
 	}
-	if len(head.Attrs) == 0 {
-		return ""
-	}
 	if cid := head.Attrs[attrMuxConnID]; cid != "" {
 		return "mux:" + cid
-	}
-	ra, la := head.Attrs["remote_addr"], head.Attrs["local_addr"]
-	if ra != "" || la != "" {
-		return "addr:" + ra + "->" + la
 	}
 	return ""
 }
@@ -342,6 +335,10 @@ func (EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketStr
 	}
 	svc := head.Attrs[attrBinService]
 	meth := head.Attrs[attrBinMethod]
+	if svc == "_mcp" {
+		return nil, nil, errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over binary protocol").
+			WithDomain(errors.DomainProtocol)
+	}
 	patInt, _ := strconv.Atoi(head.Attrs[attrBinPattern])
 	pat := message.Pattern(patInt)
 	if !isStreamingMsgPattern(pat) {
@@ -398,6 +395,10 @@ func (c EnvelopeCodec) DecodeRequest(ctx context.Context, ps transport.PacketStr
 		if hdr.Method == "" {
 			hdr.Method = head.Attrs[attrBinMethod]
 		}
+	}
+	if hdr.Service == "_mcp" {
+		return nil, nil, errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over binary protocol").
+			WithDomain(errors.DomainProtocol)
 	}
 
 	if flags&FlagCompressed != 0 {
@@ -1393,7 +1394,7 @@ func (m *MuxClientTransport) OpenPacketStream(ctx context.Context, target transp
 		mux:      m,
 		conn:     c,
 		sid:      sid,
-		head:     head,
+		head:     head.Clone(),
 		isStream: isStream,
 		state:    st,
 	}, nil
@@ -1459,7 +1460,7 @@ type muxPacketStream struct {
 }
 
 func (s *muxPacketStream) Context() context.Context                              { return s.ctx }
-func (s *muxPacketStream) Head() transport.StreamHead                            { return s.head }
+func (s *muxPacketStream) Head() transport.StreamHead                            { return s.head.Clone() }
 func (s *muxPacketStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
 func (s *muxPacketStream) Trailers() message.Metadata                            { return nil }
 func (s *muxPacketStream) WriteTrailers(message.Metadata) error                  { return nil }

@@ -4,6 +4,8 @@ package ndjson
 
 import (
 	"bytes"
+	"context"
+	stderrors "errors"
 	"io"
 
 	"github.com/argos-io/argos/core/errors"
@@ -65,8 +67,7 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 				return nil, errors.New(errors.CodeDataLoss, "unterminated ndjson frame at EOF").
 					WithDomain(errors.DomainProtocol)
 			}
-			return nil, errors.Wrap(errors.CodeUnavailable, "ndjson read failed", err).
-				WithDomain(errors.DomainProtocol)
+			return nil, wrapIOErr("ndjson read failed", err)
 		}
 	}
 }
@@ -106,7 +107,7 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 	copy(frame, pkt.Payload)
 	frame[len(pkt.Payload)] = '\n'
 	if err := writeAll(w, frame); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "ndjson payload write failed", err).WithDomain(errors.DomainProtocol)
+		return wrapIOErr("ndjson payload write failed", err)
 	}
 	return nil
 }
@@ -123,4 +124,19 @@ func writeAll(w io.Writer, b []byte) error {
 		b = b[n:]
 	}
 	return nil
+}
+
+func wrapIOErr(msg string, err error) error {
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return ae
+	}
+	switch {
+	case stderrors.Is(err, context.Canceled):
+		return errors.Wrap(errors.CodeCanceled, msg, err).WithDomain(errors.DomainProtocol)
+	case stderrors.Is(err, context.DeadlineExceeded):
+		return errors.Wrap(errors.CodeDeadlineExceeded, msg, err).WithDomain(errors.DomainProtocol)
+	default:
+		return errors.Wrap(errors.CodeUnavailable, msg, err).WithDomain(errors.DomainProtocol)
+	}
 }

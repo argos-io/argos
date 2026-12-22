@@ -98,7 +98,15 @@ type entry struct {
 	halfOpenInFlight int
 	halfOpenSuccess  int
 	lastAccess       time.Time
+	protected        bool
 	lruElem          *list.Element
+}
+
+func hardKeyCap(maxKeys int) int {
+	if maxKeys > math.MaxInt/2 {
+		return math.MaxInt
+	}
+	return maxKeys * 2
 }
 
 func (e *entry) transitionLocked(to State, now time.Time) {
@@ -167,7 +175,8 @@ type Breaker struct {
 	numBuckets int
 	bucketDur  time.Duration
 	entries    map[string]*entry
-	lru        *list.List
+	idleLRU    *list.List
+	activeLRU  *list.List
 }
 
 // New creates an isolated Breaker instance with defaults for omitted Policy fields.
@@ -180,7 +189,8 @@ func New(policy Policy) *Breaker {
 		numBuckets: nb,
 		bucketDur:  bd,
 		entries:    make(map[string]*entry),
-		lru:        list.New(),
+		idleLRU:    list.New(),
+		activeLRU:  list.New(),
 	}
 }
 
@@ -236,7 +246,8 @@ func (b *Breaker) UpdatePolicy(policy Policy) {
 	now := time.Now()
 	if policy.Scope != b.policy.Scope {
 		b.entries = make(map[string]*entry)
-		b.lru = list.New()
+		b.idleLRU = list.New()
+		b.activeLRU = list.New()
 	}
 	nb, bd := computeBuckets(policy)
 	if nb != b.numBuckets || bd != b.bucketDur {
@@ -248,7 +259,7 @@ func (b *Breaker) UpdatePolicy(policy Policy) {
 		}
 	}
 	b.policy = policy
-	b.evictLocked(now)
+	b.evictLocked(now, 0)
 }
 
 func defaultShouldTrip(err error) bool {
@@ -263,6 +274,9 @@ func defaultShouldTrip(err error) bool {
 		errors.CodeAlreadyExists,
 		errors.CodePermissionDenied,
 		errors.CodeFailedPrecondition,
+		errors.CodeOutOfRange,
+		errors.CodeUnimplemented,
+		errors.CodeAborted,
 		errors.CodeUnauthenticated:
 		return false
 	default:
@@ -290,56 +304,111 @@ func (b *Breaker) isProtectedLocked(e *entry, now time.Time) bool {
 	return false
 }
 
-func (b *Breaker) evictLocked(now time.Time) {
-	// 1. Evict idle entries past IdleTTL (scanning from least-recently-used back).
-	for el := b.lru.Back(); el != nil; {
+func (b *Breaker) syncProtectionLocked(e *entry, now time.Time) {
+	if e.lruElem == nil || b.entries[e.key] != e {
+		return
+	}
+	want := b.isProtectedLocked(e, now)
+	if want == e.protected {
+		return
+	}
+	if e.protected {
+		b.activeLRU.Remove(e.lruElem)
+		e.protected = false
+		e.lruElem = b.idleLRU.PushFront(e)
+	} else {
+		b.idleLRU.Remove(e.lruElem)
+		e.protected = true
+		e.lruElem = b.activeLRU.PushFront(e)
+	}
+}
+
+func (b *Breaker) deleteEntryLocked(e *entry) {
+	if e.lruElem != nil {
+		if e.protected {
+			b.activeLRU.Remove(e.lruElem)
+		} else {
+			b.idleLRU.Remove(e.lruElem)
+		}
+		e.lruElem = nil
+	}
+	delete(b.entries, e.key)
+}
+
+func (b *Breaker) evictLocked(now time.Time, reserve int) {
+	maxAllowed := max(0, b.policy.MaxKeys-reserve)
+	hardAllowed := max(0, hardKeyCap(b.policy.MaxKeys)-reserve)
+	// 1. Evict idle entries past IdleTTL in O(evicted) time.
+	for el := b.idleLRU.Back(); el != nil; {
 		prev := el.Prev()
 		e := el.Value.(*entry)
 		if now.Sub(e.lastAccess) < b.policy.IdleTTL {
 			break // list is ordered by lastAccess; newer entries follow
 		}
-		if !b.isProtectedLocked(e, now) {
-			b.lru.Remove(el)
-			delete(b.entries, e.key)
-		}
+		b.deleteEntryLocked(e)
 		el = prev
 	}
-	// 2. Enforce MaxKeys LRU cap while skipping protected open/probing entries.
-	if len(b.entries) <= b.policy.MaxKeys {
-		return
-	}
-	for el := b.lru.Back(); el != nil && len(b.entries) > b.policy.MaxKeys; {
+	// 2. Demote or evict cooled-down/non-probing entries from activeLRU past IdleTTL.
+	for el := b.activeLRU.Back(); el != nil; {
 		prev := el.Prev()
 		e := el.Value.(*entry)
+		if now.Sub(e.lastAccess) < b.policy.IdleTTL {
+			break
+		}
 		if !b.isProtectedLocked(e, now) {
-			b.lru.Remove(el)
-			delete(b.entries, e.key)
+			b.deleteEntryLocked(e)
 		}
 		el = prev
+	}
+	// 3. Enforce MaxKeys by evicting least-recently-used idle entries first.
+	for len(b.entries) > maxAllowed && b.idleLRU.Len() > 0 {
+		e := b.idleLRU.Back().Value.(*entry)
+		b.deleteEntryLocked(e)
+	}
+	// 4. If still over MaxKeys, reclaim any activeLRU entries whose protection expired.
+	if len(b.entries) > maxAllowed {
+		for el := b.activeLRU.Back(); el != nil && len(b.entries) > maxAllowed; {
+			prev := el.Prev()
+			e := el.Value.(*entry)
+			if !b.isProtectedLocked(e, now) {
+				b.deleteEntryLocked(e)
+			}
+			el = prev
+		}
+	}
+	// 5. Enforce hard upper bound (2 * MaxKeys) even if all tracked keys are active/open.
+	for len(b.entries) > hardAllowed && b.activeLRU.Len() > 0 {
+		e := b.activeLRU.Back().Value.(*entry)
+		b.deleteEntryLocked(e)
 	}
 }
 
 func (b *Breaker) touchLocked(e *entry, now time.Time) {
 	e.lastAccess = now
 	if e.lruElem != nil {
-		b.lru.MoveToFront(e.lruElem)
+		if e.protected {
+			b.activeLRU.MoveToFront(e.lruElem)
+		} else {
+			b.idleLRU.MoveToFront(e.lruElem)
+		}
 	}
 }
 
 func (b *Breaker) getOrCreateLocked(key string, now time.Time) *entry {
 	if e, ok := b.entries[key]; ok {
 		b.touchLocked(e, now)
+		b.syncProtectionLocked(e, now)
 		return e
 	}
+	b.evictLocked(now, 1)
 	e := &entry{
 		key:        key,
 		state:      StateClosed,
 		buckets:    make([]windowBucket, b.numBuckets),
 		lastAccess: now,
 	}
-	e.lruElem = b.lru.PushFront(e)
+	e.lruElem = b.idleLRU.PushFront(e)
 	b.entries[key] = e
-	b.evictLocked(now)
 	return e
 }
 
@@ -418,6 +487,7 @@ func (b *Breaker) acquire(key string) (*permit, error) {
 		}
 		e.transitionLocked(StateHalfOpen, now)
 		e.halfOpenInFlight = 1
+		b.syncProtectionLocked(e, now)
 		return &permit{b: b, key: key, gen: e.gen, probe: true}, nil
 	case StateHalfOpen:
 		if e.halfOpenInFlight >= b.policy.HalfOpenMaxProbes {
@@ -427,6 +497,7 @@ func (b *Breaker) acquire(key string) (*permit, error) {
 				WithRetryAfter(100 * time.Millisecond)
 		}
 		e.halfOpenInFlight++
+		b.syncProtectionLocked(e, now)
 		return &permit{b: b, key: key, gen: e.gen, probe: true}, nil
 	default: // StateClosed
 		return &permit{b: b, key: key, gen: e.gen}, nil
@@ -471,6 +542,7 @@ func (b *Breaker) applyLocked(e *entry, now time.Time, out outcome) {
 		reqs, errs := e.windowTotalsLocked(bid)
 		if reqs >= b.policy.MinRequests && float64(errs)/float64(reqs) >= b.policy.FailureRatio {
 			e.transitionLocked(StateOpen, now)
+			b.syncProtectionLocked(e, now)
 		}
 	case StateHalfOpen:
 		if e.halfOpenInFlight > 0 {
@@ -478,15 +550,18 @@ func (b *Breaker) applyLocked(e *entry, now time.Time, out outcome) {
 		}
 		switch out {
 		case outcomeNeutral:
+			b.syncProtectionLocked(e, now)
 			return
 		case outcomeFailure:
 			e.transitionLocked(StateOpen, now)
+			b.syncProtectionLocked(e, now)
 			return
 		}
 		e.halfOpenSuccess++
 		if e.halfOpenSuccess >= b.policy.HalfOpenMaxProbes {
 			e.transitionLocked(StateClosed, now)
 		}
+		b.syncProtectionLocked(e, now)
 	}
 }
 
@@ -569,6 +644,9 @@ func (b *Breaker) keyFrom(ctx context.Context, req *message.Envelope) string {
 	if scope == ScopeEndpoint && ok && ci.Endpoint != nil && ci.Endpoint.Address != "" {
 		return ci.Endpoint.Address
 	}
+	if ok && ci.Operation == nil {
+		return "_unmatched"
+	}
 	if ok && ci.FullMethod() != "/" && ci.FullMethod() != "" {
 		return ci.FullMethod()
 	}
@@ -583,7 +661,7 @@ func (b *Breaker) Inspect() any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	b.evictLocked(now)
+	b.evictLocked(now, 0)
 	bid := b.bucketIDLocked(now)
 	out := make(map[string]CircuitSnapshot, len(b.entries))
 	for k, e := range b.entries {
@@ -610,15 +688,15 @@ func (b *Breaker) Inspect() any {
 var breakerConfigSchema = []byte(`{
   "type": "object",
   "properties": {
-    "window": {"type": "string", "description": "Rolling statistical window duration (e.g. \"10s\")."},
-    "buckets": {"type": "integer", "default": 10, "description": "Number of sub-buckets spanning the rolling window."},
-    "min_requests": {"type": "integer", "description": "Minimum request volume before evaluating failure_ratio."},
-    "failure_ratio": {"type": "number", "description": "Failure ratio threshold in [0, 1] tripping the circuit."},
-    "open_timeout": {"type": "string", "description": "Cooldown duration in Open state before probing Half-Open (e.g. \"5s\")."},
-    "half_open_max_probes": {"type": "integer", "description": "Maximum concurrent probe requests allowed in Half-Open state."},
-    "max_keys": {"type": "integer", "default": 10000, "description": "Maximum tracked circuit keys before LRU eviction."},
-    "idle_ttl": {"type": "string", "default": "10m0s", "description": "Idle TTL after which inactive non-open circuit keys are evicted."},
-    "scope": {"type": "string", "default": "logical", "description": "Circuit tracking scope (\"logical\" or \"endpoint\")."}
+    "window": {"type": "string", "x-mutability": "dynamic", "description": "Rolling statistical window duration (e.g. \"10s\")."},
+    "buckets": {"type": "integer", "default": 10, "x-mutability": "dynamic", "description": "Number of sub-buckets spanning the rolling window."},
+    "min_requests": {"type": "integer", "x-mutability": "dynamic", "description": "Minimum request volume before evaluating failure_ratio."},
+    "failure_ratio": {"type": "number", "x-mutability": "dynamic", "description": "Failure ratio threshold in [0, 1] tripping the circuit."},
+    "open_timeout": {"type": "string", "x-mutability": "dynamic", "description": "Cooldown duration in Open state before probing Half-Open (e.g. \"5s\")."},
+    "half_open_max_probes": {"type": "integer", "x-mutability": "dynamic", "description": "Maximum concurrent probe requests allowed in Half-Open state."},
+    "max_keys": {"type": "integer", "default": 10000, "x-mutability": "dynamic", "description": "Maximum tracked circuit keys before LRU eviction."},
+    "idle_ttl": {"type": "string", "default": "10m0s", "x-mutability": "dynamic", "description": "Idle TTL after which inactive non-open circuit keys are evicted."},
+    "scope": {"type": "string", "default": "logical", "x-mutability": "dynamic", "description": "Circuit tracking scope (\"logical\" or \"endpoint\")."}
   }
 }`)
 
@@ -635,25 +713,71 @@ func Descriptor() *plugin.Descriptor {
 			if err != nil {
 				return nil, err
 			}
-			return &filterPlugin{defaultPolicy: p}, nil
+			return &filterPlugin{
+				defaultPolicy:  p,
+				defaultBreaker: New(p),
+			}, nil
 		},
 	}
 }
 
 type filterPlugin struct {
-	defaultPolicy Policy
-	mu            sync.RWMutex
-	instances     []*filter
+	mu             sync.RWMutex
+	defaultPolicy  Policy
+	defaultBreaker *Breaker
+	instances      []*filter
 }
 
 var (
-	_ plugin.FilterFactory = (*filterPlugin)(nil)
-	_ plugin.Inspector     = (*filterPlugin)(nil)
+	_ plugin.FilterProvider = (*filterPlugin)(nil)
+	_ plugin.FilterFactory  = (*filterPlugin)(nil)
+	_ plugin.Reloader       = (*filterPlugin)(nil)
+	_ plugin.Inspector      = (*filterPlugin)(nil)
 )
+
+func (fp *filterPlugin) basePolicy() Policy {
+	fp.mu.RLock()
+	defer fp.mu.RUnlock()
+	return fp.defaultPolicy
+}
+
+// Filters implements plugin.FilterProvider at PriorityBreaker.
+// Endpoint-scoped breakers attach to StageClientAttempt; logical breakers attach to StageClientLogical.
+func (fp *filterPlugin) Filters() []pipeline.FilterSpec {
+	stage := pipeline.StageClientLogical
+	if fp.basePolicy().Scope == ScopeEndpoint {
+		stage = pipeline.StageClientAttempt
+	}
+	return []pipeline.FilterSpec{
+		{
+			Name:        "breaker",
+			Plugin:      "interceptor/breaker",
+			Priority:    pipeline.PriorityBreaker,
+			Stages:      []pipeline.Stage{stage},
+			Interceptor: fp.defaultBreaker.Interceptor(),
+		},
+	}
+}
+
+// Reload implements plugin.Reloader, updating plugin defaults and the default FilterProvider breaker.
+func (fp *filterPlugin) Reload(_ context.Context, cfg config.Decoder) error {
+	p, err := policyFromDecoder(Policy{}, cfg)
+	if err != nil {
+		return err
+	}
+	fp.mu.Lock()
+	fp.defaultPolicy = p
+	def := fp.defaultBreaker
+	fp.mu.Unlock()
+	if def != nil {
+		def.UpdatePolicy(p)
+	}
+	return nil
+}
 
 // NewFilter creates a Breaker-backed filter. Per-rule cfg keys overlay the plugin-level defaults.
 func (fp *filterPlugin) NewFilter(_ context.Context, cfg config.Decoder) (pipeline.Interceptor, error) {
-	p, err := policyFromDecoder(fp.defaultPolicy, cfg)
+	p, err := policyFromDecoder(fp.basePolicy(), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -714,7 +838,7 @@ func (f *filter) WrapStream(next pipeline.StreamHandler) pipeline.StreamHandler 
 
 // Reload validates cfg (overlaid on the plugin defaults) and swaps the policy in place.
 func (f *filter) Reload(_ context.Context, cfg config.Decoder) error {
-	p, err := policyFromDecoder(f.owner.defaultPolicy, cfg)
+	p, err := policyFromDecoder(f.owner.basePolicy(), cfg)
 	if err != nil {
 		return err
 	}

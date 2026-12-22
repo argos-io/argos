@@ -101,7 +101,7 @@ func executeUnary(ctx context.Context, req *message.Envelope, policy Policy, nex
 			defer func() {
 				if r := recover(); r != nil {
 					resp = nil
-					err = errors.Newf(errors.CodeInternal, "panic in hedged attempt: %v", r).
+					err = errors.New(errors.CodeInternal, "hedged attempt panicked").
 						WithDomain(errors.DomainFramework)
 				}
 				ch <- outcome{resp: resp, err: err}

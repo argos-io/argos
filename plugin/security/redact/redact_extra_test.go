@@ -161,3 +161,28 @@ func TestRedactCyclesDepthCapNestedStructsJSONBytesAndStringerSlog(t *testing.T)
 		}
 	}
 }
+
+func TestRedactSensitiveGroupErrorAttrAndUseNumber(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := slog.New(redact.WrapSlogHandler(slog.NewJSONHandler(&buf, nil), "credentials", "api_secret"))
+	logger.WithGroup("credentials").Info("login",
+		slog.String("user", "alice"),
+		slog.Group("nested", slog.String("note", "inner_secret")),
+	)
+	logger.Info("err_evt",
+		slog.Any("err", stderrors.New("request failed: api_secret=err_sec_42 Bearer tok_err_99")),
+		slog.Any("argos_err", errors.New(errors.CodeInternal, `{"api_secret":"argos_sec_77","id":9007199254740993}`)),
+		slog.Any("big_json", []byte(`{"id":9007199254740993,"api_secret":"big_sec_88"}`)),
+	)
+	out := buf.String()
+	for _, secret := range []string{"alice", "inner_secret", "err_sec_42", "tok_err_99", "argos_sec_77", "big_sec_88"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret %q leaked: %s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "9007199254740993") {
+		t.Fatalf("expected 64-bit integer precision preserved via UseNumber(): %s", out)
+	}
+}

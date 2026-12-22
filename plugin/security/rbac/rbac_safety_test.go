@@ -304,3 +304,48 @@ func TestRBACDescriptorAppReloadFilterFactoryAndSchema(t *testing.T) {
 	}
 }
 
+func TestRBACAllowEmptyDeniesDestructiveAllPrincipalsAndReloadRevokes(t *testing.T) {
+	t.Parallel()
+
+	// A2: len(rules)==0 && allow_empty_rules==true denies SideEffectDestructive for ALL principals,
+	// even if an Agent approval hook is registered.
+	authz := rbac.NewAuthorizer(
+		rbac.WithAllowEmptyRules(true),
+		rbac.WithAgentApprovalHook(func(context.Context, *security.Identity, security.Action) error { return nil }),
+	)
+	for _, p := range []*security.Identity{
+		nil,
+		{Subject: "anon", Type: security.PrincipalAnonymous},
+		{Subject: "alice", Type: security.PrincipalHuman},
+		{Subject: "svc", Type: security.PrincipalService},
+		{Subject: "agent-1", Type: security.PrincipalAgent},
+	} {
+		err := authz.Authorize(t.Context(), p, security.Action{
+			Service:    "db.v1.Admin",
+			Method:     "DropTable",
+			SideEffect: string(contract.SideEffectDestructive),
+		})
+		if errors.CodeOf(err) != errors.CodePermissionDenied {
+			t.Fatalf("principal %+v must be denied SideEffectDestructive under allow_empty_rules=true, got %v", p, err)
+		}
+	}
+	// Reload revokes previously loaded rules when removed from config.
+	authzCfg, err := rbac.NewFromConfig(t.Context(), config.NewMapDecoder(map[string]any{
+		"rules": []map[string]any{{"name": "allow-human", "principals": []string{"human"}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	human := &security.Identity{Subject: "alice", Type: security.PrincipalHuman}
+	act := security.Action{Service: "svc", Method: "Get", SideEffect: string(contract.SideEffectReadOnly)}
+	if err := authzCfg.Authorize(t.Context(), human, act); err != nil {
+		t.Fatalf("expected human allowed before reload, got %v", err)
+	}
+	if err := authzCfg.Reload(t.Context(), config.NewMapDecoder(map[string]any{})); err != nil {
+		t.Fatal(err)
+	}
+	if err := authzCfg.Authorize(t.Context(), human, act); errors.CodeOf(err) != errors.CodePermissionDenied {
+		t.Fatalf("expected deleted rule revoked immediately on Reload, got %v", err)
+	}
+}
+

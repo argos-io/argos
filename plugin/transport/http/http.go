@@ -13,16 +13,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/core/transport"
 )
 
@@ -81,10 +82,11 @@ type ServerTransport struct {
 	idleTimeout       time.Duration
 	maxHeaderBytes    int
 
-	mu         sync.Mutex
-	srv        *http.Server
-	cancelBase context.CancelFunc
-	closed     bool
+	mu               sync.Mutex
+	srv              *http.Server
+	cancelBase       context.CancelFunc
+	acceptingStopped bool
+	closed           bool
 }
 
 func newServerTransport(opts ...ServerOption) *ServerTransport {
@@ -107,7 +109,7 @@ func newServerTransport(opts ...ServerOption) *ServerTransport {
 func (s *ServerTransport) bind(address string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.acceptingStopped {
 		return errors.New(errors.CodeFailedPrecondition, "http ServerTransport is closed")
 	}
 	if s.listener != nil {
@@ -202,15 +204,21 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 			},
 		}
 
+		reqCtx := r.Context()
+		if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
+			reqCtx = security.WithPeerCert(reqCtx, r.TLS.VerifiedChains[0][0])
+		}
+
 		bs := &httpServerByteStream{
-			ctx:    r.Context(),
+			ctx:    reqCtx,
 			w:      w,
 			r:      r,
 			rc:     rc,
+			body:   eofTrackingReader{r: r.Body},
 			inHead: inHead,
 			inTrl:  fromHTTPHeader(r.Trailer),
 		}
-		onStream(r.Context(), bs)
+		onStream(reqCtx, bs)
 		_ = bs.Close()
 	})
 
@@ -229,7 +237,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	}
 
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.acceptingStopped {
 		s.mu.Unlock()
 		cancelBase()
 		return nil
@@ -244,7 +252,10 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	defer stopWatch()
 
 	err := srv.Serve(ln)
-	if stderrors.Is(err, http.ErrServerClosed) || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+	s.mu.Lock()
+	stopped := s.closed || s.acceptingStopped
+	s.mu.Unlock()
+	if stopped || stderrors.Is(err, http.ErrServerClosed) || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 		return nil
 	}
 	return errors.Wrap(errors.CodeUnavailable, "HTTP server terminated", err)
@@ -252,6 +263,20 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 
 func (s *ServerTransport) ServePackets(context.Context, func(context.Context, transport.PacketStream)) error {
 	return errors.New(errors.CodeUnimplemented, "httptransport is a native ByteStream transport")
+}
+
+// StopAccept stops accepting new connections by closing the listener without
+// cancelling active handlers, allowing core/server.Drain to complete in-flight work.
+func (s *ServerTransport) StopAccept(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acceptingStopped = true
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+			return errors.Wrap(errors.CodeInternal, "failed to stop HTTP listener", err)
+		}
+	}
+	return nil
 }
 
 // Close stops accepting new connections and gracefully waits for in-flight
@@ -277,7 +302,7 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 		}
 		return nil
 	}
-	if err := srv.Shutdown(ctx); err != nil {
+	if err := srv.Shutdown(ctx); err != nil && !stderrors.Is(err, net.ErrClosed) {
 		s.forceStop()
 		return errors.From(err)
 	}
@@ -309,11 +334,29 @@ func (s *ServerTransport) forceStop() {
 	}
 }
 
+type eofTrackingReader struct {
+	r      io.Reader
+	sawEOF atomic.Bool
+}
+
+func (e *eofTrackingReader) Read(p []byte) (int, error) {
+	if e.r == nil {
+		e.sawEOF.Store(true)
+		return 0, io.EOF
+	}
+	n, err := e.r.Read(p)
+	if stderrors.Is(err, io.EOF) {
+		e.sawEOF.Store(true)
+	}
+	return n, err
+}
+
 type httpServerByteStream struct {
 	ctx    context.Context
 	w      http.ResponseWriter
 	r      *http.Request
 	rc     *http.ResponseController
+	body   eofTrackingReader
 	inHead transport.StreamHead
 	inTrl  message.Metadata
 
@@ -322,8 +365,8 @@ type httpServerByteStream struct {
 }
 
 func (s *httpServerByteStream) Context() context.Context   { return s.ctx }
-func (s *httpServerByteStream) Head() transport.StreamHead { return s.inHead }
-func (s *httpServerByteStream) Reader() io.Reader          { return s.r.Body }
+func (s *httpServerByteStream) Head() transport.StreamHead { return s.inHead.Clone() }
+func (s *httpServerByteStream) Reader() io.Reader          { return &s.body }
 func (s *httpServerByteStream) Writer() io.Writer          { return s }
 
 func (s *httpServerByteStream) WriteHead(_ context.Context, head transport.StreamHead) error {
@@ -364,29 +407,38 @@ func (s *httpServerByteStream) Flush() error {
 }
 
 func (s *httpServerByteStream) Trailers() message.Metadata {
-	if len(s.r.Trailer) > 0 {
+	if s.body.sawEOF.Load() && len(s.r.Trailer) > 0 {
 		return fromHTTPHeader(s.r.Trailer)
 	}
 	return s.inTrl.Clone()
 }
 
 func (s *httpServerByteStream) WriteTrailers(trailers message.Metadata) error {
-	_ = s.WriteHead(s.ctx, transport.StreamHead{})
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	hdr := s.w.Header()
 	for k, vals := range trailers {
-		hdr[http.TrailerPrefix+k] = append([]string(nil), vals...)
+		key := http.TrailerPrefix + k
+		hdr[key] = append(hdr[key], vals...)
 	}
-	return nil
+	if !s.headWritten {
+		s.headWritten = true
+		s.w.WriteHeader(http.StatusOK)
+	}
+	s.mu.Unlock()
+	return s.rc.Flush()
 }
 
 func (s *httpServerByteStream) CloseWrite() error {
 	return s.Flush()
 }
 
-// Close is a no-op: the response is completed when the HTTP handler returns.
-func (s *httpServerByteStream) Close() error { return nil }
+// Close unblocks any unread request body reader when EOF has not been observed.
+func (s *httpServerByteStream) Close() error {
+	if !s.body.sawEOF.Load() && s.rc != nil {
+		_ = s.rc.SetReadDeadline(time.Now())
+	}
+	return nil
+}
 
 // ClientOption configures an HTTP ClientTransport.
 type ClientOption func(*ClientTransport)
@@ -429,20 +481,34 @@ func NewClientTransport(opts ...ClientOption) *ClientTransport {
 	stdProto.SetHTTP1(true)
 	stdProto.SetHTTP2(true)
 
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 	stdTr := &http.Transport{
-		DisableCompression: true, // Mandatory per AGENTS.md: codec layer owns Content-Encoding
-		Protocols:          &stdProto,
-		TLSClientConfig:    c.tlsConfig,
+		Proxy:                 nil,  // Mandatory per AGENTS.md: zero implicit env reads (no HTTP_PROXY)
+		DisableCompression:    true, // Mandatory per AGENTS.md: codec layer owns Content-Encoding
+		Protocols:             &stdProto,
+		TLSClientConfig:       c.tlsConfig,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
-	c.stdClient = &http.Client{Transport: stdTr}
+	c.stdClient = &http.Client{Transport: stdTr, CheckRedirect: noRedirect}
 
 	var h2cProto http.Protocols
 	h2cProto.SetUnencryptedHTTP2(true)
 	h2cTr := &http.Transport{
-		DisableCompression: true,
-		Protocols:          &h2cProto,
+		Proxy:                 nil,
+		DisableCompression:    true,
+		Protocols:             &h2cProto,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
-	c.h2cClient = &http.Client{Transport: h2cTr}
+	c.h2cClient = &http.Client{Transport: h2cTr, CheckRedirect: noRedirect}
 
 	return c
 }
@@ -502,10 +568,29 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 		}
 		return nil, errors.Wrap(errors.CodeInvalidArgument, "failed to construct HTTP request", err)
 	}
+	var hostHeader, authorityHeader string
 	for k, vals := range head.Headers {
+		lk := strings.ToLower(k)
+		if lk == "host" {
+			if len(vals) > 0 && vals[0] != "" {
+				hostHeader = vals[0]
+			}
+			continue
+		}
+		if lk == ":authority" {
+			if len(vals) > 0 && vals[0] != "" {
+				authorityHeader = vals[0]
+			}
+			continue
+		}
 		for _, v := range vals {
 			req.Header.Add(k, v)
 		}
+	}
+	if hostHeader != "" {
+		req.Host = hostHeader
+	} else if authorityHeader != "" {
+		req.Host = authorityHeader
 	}
 
 	httpCli := c.stdClient
@@ -522,6 +607,7 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 		owner:     c,
 	}
 	bs.reader.bs = bs
+	bs.writer.bs = bs
 
 	c.mu.Lock()
 	if c.closed {
@@ -540,6 +626,9 @@ func (c *ClientTransport) OpenByteStream(ctx context.Context, target transport.T
 
 	go func() {
 		resp, doErr := httpCli.Do(req)
+		if doErr != nil && pr != nil {
+			_ = pr.CloseWithError(mapClientErr("HTTP request failed", doErr))
+		}
 		bs.mu.Lock()
 		bs.resp = resp
 		bs.doErr = doErr
@@ -605,6 +694,7 @@ type httpClientByteStream struct {
 	respReady chan struct{}
 	owner     *ClientTransport
 	reader    lazyRespReader
+	writer    clientPipeWriter
 
 	mu          sync.Mutex
 	resp        *http.Response
@@ -613,6 +703,30 @@ type httpClientByteStream struct {
 	outTrl      message.Metadata
 	closed      bool
 	writeClosed bool
+}
+
+type clientPipeWriter struct {
+	bs *httpClientByteStream
+}
+
+func (w *clientPipeWriter) Write(p []byte) (int, error) {
+	n, err := w.bs.pw.Write(p)
+	if stderrors.Is(err, io.ErrClosedPipe) {
+		w.bs.mu.Lock()
+		localClosed := w.bs.closed || w.bs.writeClosed
+		w.bs.mu.Unlock()
+		if localClosed {
+			return n, err
+		}
+		<-w.bs.respReady
+		w.bs.mu.Lock()
+		doErr := w.bs.doErr
+		w.bs.mu.Unlock()
+		if doErr != nil {
+			return n, mapClientErr("HTTP request failed", doErr)
+		}
+	}
+	return n, err
 }
 
 func (s *httpClientByteStream) Context() context.Context { return s.ctx }
@@ -657,7 +771,7 @@ func (s *httpClientByteStream) Writer() io.Writer {
 	if s.pw == nil {
 		return io.Discard
 	}
-	return s.pw
+	return &s.writer
 }
 
 func (s *httpClientByteStream) Flush() error { return nil }
@@ -671,23 +785,10 @@ func (s *httpClientByteStream) WriteTrailers(trailers message.Metadata) error {
 
 func (s *httpClientByteStream) Trailers() message.Metadata {
 	resp, err := s.waitResp()
-	s.mu.Lock()
-	extra := s.outTrl.Clone()
-	s.mu.Unlock()
 	if err != nil || resp == nil {
-		return extra
+		return nil
 	}
-	trl := fromHTTPHeader(resp.Trailer)
-	if len(extra) == 0 {
-		return trl
-	}
-	if trl == nil {
-		trl = make(message.Metadata, len(extra))
-	}
-	for k, vals := range extra {
-		trl[strings.ToLower(k)] = slices.Clone(vals)
-	}
-	return trl
+	return fromHTTPHeader(resp.Trailer)
 }
 
 func (s *httpClientByteStream) CloseWrite() error {
@@ -888,6 +989,8 @@ type Transport struct {
 var (
 	_ transport.ServerTransport = (*Transport)(nil)
 	_ transport.ClientTransport = (*Transport)(nil)
+	_ transport.AcceptStopper   = (*ServerTransport)(nil)
+	_ transport.AcceptStopper   = (*Transport)(nil)
 	_ plugin.Starter            = (*Transport)(nil)
 	_ plugin.ReadyChecker       = (*Transport)(nil)
 	_ plugin.Stopper            = (*Transport)(nil)
@@ -1039,6 +1142,8 @@ func (t *Transport) OpenByteStream(ctx context.Context, target transport.Target,
 func (t *Transport) OpenPacketStream(ctx context.Context, target transport.Target, head transport.StreamHead) (transport.PacketStream, error) {
 	return t.cli.OpenPacketStream(ctx, target, head)
 }
+
+func (t *Transport) StopAccept(ctx context.Context) error { return t.srv.StopAccept(ctx) }
 
 func (t *Transport) Close(ctx context.Context) error {
 	srvErr := t.srv.Close(ctx)

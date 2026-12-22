@@ -100,8 +100,8 @@ func TestHedgingChildPanicRecoveryAndTimerReuseSynctest(t *testing.T) {
 		})
 		_, err := hPanic(t.Context(), &message.Envelope{})
 		ae := errors.From(err)
-		if ae == nil || ae.Code != errors.CodeInternal {
-			t.Fatalf("expected canonical CodeInternal from child panic, got %+v", err)
+		if ae == nil || ae.Code != errors.CodeInternal || ae.Message != "hedged attempt panicked" {
+			t.Fatalf("expected sanitized CodeInternal from child panic, got %+v", err)
 		}
 		<-primaryCanceled
 

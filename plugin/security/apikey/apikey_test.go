@@ -261,3 +261,23 @@ func TestAPIKeyDescriptorSensitiveSchemaAppReloadAndFilterFactory(t *testing.T) 
 	}
 }
 
+func TestAPIKeyReloadRevokesDeletedKeys(t *testing.T) {
+	t.Parallel()
+
+	auth, err := apikey.NewFromConfig(t.Context(), config.NewMapDecoder(map[string]any{
+		"keys": []string{"old-secret"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer old-secret"}}); err != nil {
+		t.Fatalf("expected old-secret valid before Reload, got %v", err)
+	}
+	if err := auth.Reload(t.Context(), config.NewMapDecoder(map[string]any{})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer old-secret"}}); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected old-secret revoked immediately after Reload omits keys, got %v", err)
+	}
+}
+

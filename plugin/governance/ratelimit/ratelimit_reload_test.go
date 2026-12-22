@@ -127,3 +127,59 @@ func TestRateLimitTinyRateRetryAfterNoOverflowSynctest(t *testing.T) {
 		}
 	})
 }
+
+func TestRateLimitHardCapFilterProviderAndDynamicSchema(t *testing.T) {
+	t.Parallel()
+
+	// 1. Active in-flight entries are hard-capped at 2 * MaxKeys.
+	lim := ratelimit.New(ratelimit.Policy{MaxConcurrent: 1, MaxKeys: 2})
+	for i := range 6 {
+		rel, _, ok := lim.AllowKey(string(rune('a' + i)))
+		if !ok {
+			t.Fatalf("expected key %d allowed", i)
+		}
+		defer rel()
+	}
+	if got := lim.Inspect().(map[string]any)["tracked_keys"].(int); got != 4 {
+		t.Fatalf("expected tracked_keys hard-capped at 2*MaxKeys=4, got %d", got)
+	}
+
+	// 2. Descriptor ConfigSchema marks fields dynamic and plugin implements FilterProvider+Reloader.
+	desc := ratelimit.Descriptor()
+	var schema map[string]any
+	if err := json.Unmarshal(desc.ConfigSchema, &schema); err != nil {
+		t.Fatalf("invalid ConfigSchema JSON: %v", err)
+	}
+	for k, raw := range schema["properties"].(map[string]any) {
+		if raw.(map[string]any)["x-mutability"] != "dynamic" {
+			t.Fatalf("expected %q marked x-mutability=dynamic", k)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		inst, err := desc.New(t.Context(), config.NewMapDecoder(map[string]any{"rate": 1, "burst": 1}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp := inst.(plugin.FilterProvider)
+		specs := fp.Filters()
+		if len(specs) != 1 || specs[0].Priority != pipeline.PriorityRateLimit {
+			t.Fatalf("unexpected FilterProvider specs: %+v", specs)
+		}
+		h := specs[0].Interceptor.WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			return &message.Envelope{}, nil
+		})
+		if _, err := h(t.Context(), &message.Envelope{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h(t.Context(), &message.Envelope{}); errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("expected exhaustion before Reload, got %v", err)
+		}
+		if err := inst.(plugin.Reloader).Reload(t.Context(), config.NewMapDecoder(map[string]any{"rate": 1000, "burst": 5})); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if _, err := h(t.Context(), &message.Envelope{}); err != nil {
+			t.Fatalf("expected Reload to update FilterProvider limiter, got %v", err)
+		}
+	})
+}

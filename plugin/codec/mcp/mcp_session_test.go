@@ -176,7 +176,7 @@ func TestMCPSessionIdleTTLSynctest(t *testing.T) {
 		}()
 
 		send := func(payload string, sid string) (status string, respSid string) {
-			hdrs := message.Metadata{"host": {"127.0.0.1:8080"}}
+			hdrs := message.Metadata{"host": {"127.0.0.1:8080"}, "content-type": {"application/json"}}
 			if sid != "" {
 				hdrs.Set("mcp-session-id", sid)
 			}

@@ -121,6 +121,11 @@ func (p *Protocol) Match(head transport.StreamHead) bool {
 	if strings.EqualFold(head.Method, "GET") && queryFirst(head.Query, "connect") == "v1" {
 		return true
 	}
+	if ct == "application/proto" && (head.Method == "" || strings.EqualFold(head.Method, "POST")) && strings.HasPrefix(head.Path, "/") {
+		if svc, meth := splitFullMethod(head.Path); svc != "" && meth != "" && !strings.Contains(meth, "/") && svc != "_mcp" {
+			return true
+		}
+	}
 	return false
 }
 
@@ -137,14 +142,36 @@ func (p *Protocol) NewFramerForHead(head transport.StreamHead) transport.Framer 
 	return wholebody.New()
 }
 
+// attrMsgSeq carries the 1-based ordinal of data frames (or preceding data
+// frame count on EndStreamResponse frames) within a Connect streaming call.
+const attrMsgSeq = "connect.msg_seq"
+
 var _ transport.ByteStreamFramer = (*connectStreamFramer)(nil)
 
-// connectStreamFramer wraps envelope5.Framer and falls back to a bounded raw
-// body read when an HTTP peer replies to a streaming request with a non-200
-// status or non-application/connect+* error payload.
+// connectStreamFramer wraps envelope5.Framer, tracks data frame cardinality,
+// and falls back to a bounded raw body read when an HTTP peer replies to a
+// streaming request with a non-200 status or non-application/connect+* error payload.
 type connectStreamFramer struct {
 	envelope5.Framer
 	rawDone bool
+	msgSeq  int
+}
+
+func (f *connectStreamFramer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
+	pkt, err := f.Framer.ReadPacket(r, maxBytes)
+	if err != nil || pkt == nil {
+		return pkt, err
+	}
+	if pkt.Attrs == nil {
+		pkt.Attrs = make(map[string]string, 1)
+	}
+	if pkt.Flags&envelope5.FlagEndStream != 0 {
+		pkt.Attrs[attrMsgSeq] = strconv.Itoa(f.msgSeq)
+		return pkt, nil
+	}
+	f.msgSeq++
+	pkt.Attrs[attrMsgSeq] = strconv.Itoa(f.msgSeq)
+	return pkt, nil
 }
 
 func (f *connectStreamFramer) ReadByteStreamPacket(bs transport.ByteStream, maxBytes int) (*transport.Packet, error) {
@@ -174,7 +201,7 @@ func (f *connectStreamFramer) ReadByteStreamPacket(bs transport.ByteStream, maxB
 		}
 		return &transport.Packet{Payload: data}, nil
 	}
-	return f.Framer.ReadPacket(r, maxBytes)
+	return f.ReadPacket(r, maxBytes)
 }
 
 func (p *Protocol) Codec() codec.EnvelopeCodec              { return p.codec }
@@ -237,6 +264,11 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	svc, meth := splitFullMethod(head.Path)
 	meta := sanitizeInboundMeta(head.Headers)
 
+	if svc == "_mcp" {
+		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+			errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over Connect").
+				WithDomain(errors.DomainProtocol)
+	}
 	if err := validateInboundBinaryHeaders(meta); err != nil {
 		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil, err
 	}
@@ -285,6 +317,13 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 				errors.Newf(errors.CodeUnimplemented, "Connect HTTP GET not permitted for non-idempotent %s/%s", svc, meth).
 					WithDomain(errors.DomainProtocol)
 		}
+	} else if strings.EqualFold(head.Method, "POST") && spec != nil && spec.Operation != nil {
+		ct := head.Headers.Get("content-type")
+		if isConnectStreamCT(ct) != isStreamingPattern(spec.Operation.Pattern) {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeInvalidArgument, "Connect content-type %q does not match RPC pattern for %s/%s", ct, svc, meth).
+					WithDomain(errors.DomainProtocol)
+		}
 	}
 
 	return &message.Envelope{
@@ -295,7 +334,7 @@ func (c EnvelopeCodec) ResolveStreamHead(_ context.Context, ps transport.PacketS
 	}, spec, nil
 }
 
-func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+func (c EnvelopeCodec) DecodeRequest(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
 	var head transport.StreamHead
 	if ps != nil {
 		head = ps.Head()
@@ -310,35 +349,65 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 		}
 	}
 
-	svc, meth := splitFullMethod(head.Path)
-	meta := sanitizeInboundMeta(head.Headers)
-	if pkt != nil && len(pkt.Headers) > 0 && len(meta) == 0 {
-		meta = sanitizeInboundMeta(pkt.Headers)
-	}
-	if head.Method != "" && !strings.EqualFold(head.Method, "POST") && !strings.EqualFold(head.Method, "GET") {
-		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
-			errors.Newf(errors.CodeUnimplemented, "Connect HTTP method %q not allowed", head.Method).
-				WithDomain(errors.DomainProtocol)
-	}
-
-	var spec *contract.OperationSpec
-	if lookup != nil {
-		var ok bool
-		if svc != "" && meth != "" {
-			spec, ok = lookup.LookupOperation(svc, meth)
+	var (
+		svc  string
+		meth string
+		meta message.Metadata
+		spec *contract.OperationSpec
+	)
+	if rh, ok := codec.ResolvedHeadFromContext(ctx); ok {
+		svc = rh.Env.Service
+		meth = rh.Env.Method
+		meta = rh.Env.Meta.Clone()
+		if meta == nil {
+			meta = make(message.Metadata)
 		}
-		if !ok {
-			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
-				errors.Newf(errors.CodeUnimplemented, "unknown Connect method %s/%s", svc, meth).
+		spec = rh.Spec
+		if svc == "_mcp" {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over Connect").
 					WithDomain(errors.DomainProtocol)
 		}
-	}
+		if head.Method != "" && !strings.EqualFold(head.Method, "POST") && !strings.EqualFold(head.Method, "GET") {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeUnimplemented, "Connect HTTP method %q not allowed", head.Method).
+					WithDomain(errors.DomainProtocol)
+		}
+	} else {
+		svc, meth = splitFullMethod(head.Path)
+		meta = sanitizeInboundMeta(head.Headers)
+		if pkt != nil && len(pkt.Headers) > 0 && len(meta) == 0 {
+			meta = sanitizeInboundMeta(pkt.Headers)
+		}
+		if svc == "_mcp" {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+				errors.New(errors.CodeUnimplemented, "internal MCP service is not accessible over Connect").
+					WithDomain(errors.DomainProtocol)
+		}
+		if head.Method != "" && !strings.EqualFold(head.Method, "POST") && !strings.EqualFold(head.Method, "GET") {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+				errors.Newf(errors.CodeUnimplemented, "Connect HTTP method %q not allowed", head.Method).
+					WithDomain(errors.DomainProtocol)
+		}
 
-	if err := validateInboundBinaryHeaders(meta); err != nil {
-		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
-	}
-	if err := applyInboundTimeout(head.Headers, meta); err != nil {
-		return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		if lookup != nil {
+			var ok bool
+			if svc != "" && meth != "" {
+				spec, ok = lookup.LookupOperation(svc, meth)
+			}
+			if !ok {
+				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, nil,
+					errors.Newf(errors.CodeUnimplemented, "unknown Connect method %s/%s", svc, meth).
+						WithDomain(errors.DomainProtocol)
+			}
+		}
+
+		if err := validateInboundBinaryHeaders(meta); err != nil {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		}
+		if err := applyInboundTimeout(head.Headers, meta); err != nil {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+		}
 	}
 
 	var (
@@ -386,17 +455,29 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 		} else {
 			payload = []byte(msgParam)
 		}
+		if maxRecv := reg.EffectiveMaxRecvSize(); len(payload) > maxRecv {
+			return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+				errors.Newf(errors.CodeResourceExhausted, "Connect GET message size %d exceeds max %d", len(payload), maxRecv).
+					WithDomain(errors.DomainProtocol)
+		}
 
-		if compName := strings.TrimSpace(queryFirst(head.Query, "compression")); compName != "" && !strings.EqualFold(compName, "identity") && len(payload) > 0 {
+		if compName := strings.TrimSpace(queryFirst(head.Query, "compression")); compName != "" && !strings.EqualFold(compName, "identity") {
 			comp, ok := reg.ResolveCompressor(compName)
 			if !ok {
 				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
 					errors.Newf(errors.CodeUnimplemented, "unsupported Connect GET compression %q", compName).
 						WithDomain(errors.DomainProtocol)
 			}
-			payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-			if err != nil {
-				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+			if len(payload) > 0 {
+				payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+				if err != nil {
+					return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+				}
+				if maxRecv := reg.EffectiveMaxRecvSize(); len(payload) > maxRecv {
+					return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+						errors.Newf(errors.CodeResourceExhausted, "Connect GET decompressed message size %d exceeds max %d", len(payload), maxRecv).
+							WithDomain(errors.DomainProtocol)
+				}
 			}
 		}
 	} else {
@@ -404,10 +485,23 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 		if pkt != nil && ct == "" {
 			ct = pkt.Headers.Get("content-type")
 		}
+		if spec != nil && spec.Operation != nil && (strings.EqualFold(head.Method, "POST") || ct != "") {
+			if isConnectStreamCT(ct) != isStreamingPattern(spec.Operation.Pattern) {
+				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+					errors.Newf(errors.CodeInvalidArgument, "Connect content-type %q does not match RPC pattern for %s/%s", ct, svc, meth).
+						WithDomain(errors.DomainProtocol)
+			}
+		}
 		if pkt != nil {
 			payload = pkt.Payload
 		}
 		if isConnectStreamCT(ct) {
+			if pkt != nil && pkt.Attrs[attrMsgSeq] != "" && pkt.Attrs[attrMsgSeq] != "1" && !acceptsMultipleRequests(spec) {
+				return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
+					errors.New(errors.CodeInternal,
+						"cardinality violation: received more than one request message for a non-client-streaming Connect method").
+						WithDomain(errors.DomainProtocol)
+			}
 			if pkt != nil && pkt.Flags&envelope5.FlagCompressed != 0 {
 				compEnc := head.Headers.Get("connect-content-encoding")
 				if compEnc == "" && pkt != nil {
@@ -424,26 +518,26 @@ func (c EnvelopeCodec) DecodeRequest(_ context.Context, ps transport.PacketStrea
 						errors.Newf(errors.CodeUnimplemented, "unsupported connect-content-encoding %q", compEnc).
 							WithDomain(errors.DomainProtocol)
 				}
-				if len(payload) > 0 {
-					payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-					if err != nil {
-						return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
-					}
+				payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+				if err != nil {
+					return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
 				}
 			}
 			codecSub := strings.TrimPrefix(mediaType(ct), "application/connect+")
 			ser, err = resolveConnectSerializerByName(codecSub, reg)
 		} else {
-			if compEnc := head.Headers.Get("content-encoding"); compEnc != "" && !strings.EqualFold(compEnc, "identity") && len(payload) > 0 {
+			if compEnc := head.Headers.Get("content-encoding"); compEnc != "" && !strings.EqualFold(compEnc, "identity") {
 				comp, ok := reg.ResolveCompressor(compEnc)
 				if !ok {
 					return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec,
 						errors.Newf(errors.CodeUnimplemented, "unsupported content-encoding %q", compEnc).
 							WithDomain(errors.DomainProtocol)
 				}
-				payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-				if err != nil {
-					return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+				if len(payload) > 0 {
+					payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+					if err != nil {
+						return &message.Envelope{Service: svc, Method: meth, Meta: meta}, spec, err
+					}
 				}
 			}
 			ser, err = resolveConnectUnarySerializer(ct, reg)
@@ -854,14 +948,14 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 				return nil, errors.Newf(errors.CodeUnimplemented, "unsupported connect-content-encoding %q", compEnc).
 					WithDomain(errors.DomainProtocol)
 			}
-			if len(payload) > 0 {
-				var err error
-				payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-				if err != nil {
-					return nil, err
-				}
+			var err error
+			payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+			if err != nil {
+				return nil, err
 			}
 		}
+		singleResp := spec != nil && spec.Operation != nil &&
+			(spec.Operation.Pattern == contract.PatternUnary || spec.Operation.Pattern == contract.PatternClientStream)
 		if flags&envelope5.FlagEndStream != 0 {
 			var wire connectEndStreamWire
 			if len(payload) > 0 {
@@ -886,7 +980,15 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 			if wire.Error != nil {
 				return nil, decodeConnectError(wire.Error, httpStatus)
 			}
+			if singleResp && pkt != nil && pkt.Attrs[attrMsgSeq] == "0" {
+				return nil, errors.New(errors.CodeInternal, "Connect Unary/ClientStream ended without response message").
+					WithDomain(errors.DomainProtocol)
+			}
 			return nil, io.EOF
+		}
+		if singleResp && pkt != nil && pkt.Attrs[attrMsgSeq] != "" && pkt.Attrs[attrMsgSeq] != "1" {
+			return nil, errors.New(errors.CodeInternal, "cardinality violation: received more than one response message for Unary/ClientStream Connect RPC").
+				WithDomain(errors.DomainProtocol)
 		}
 
 		codecSub := strings.TrimPrefix(mediaType(ct), "application/connect+")
@@ -905,16 +1007,18 @@ func (c EnvelopeCodec) DecodeResponse(_ context.Context, ps transport.PacketStre
 	}
 
 	// Unary response
-	if compEnc := head.Headers.Get("content-encoding"); compEnc != "" && !strings.EqualFold(compEnc, "identity") && len(payload) > 0 {
+	if compEnc := head.Headers.Get("content-encoding"); compEnc != "" && !strings.EqualFold(compEnc, "identity") {
 		comp, ok := reg.ResolveCompressor(compEnc)
 		if !ok {
 			return nil, errors.Newf(errors.CodeUnimplemented, "unsupported response content-encoding %q", compEnc).
 				WithDomain(errors.DomainProtocol)
 		}
-		var err error
-		payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
-		if err != nil {
-			return nil, err
+		if len(payload) > 0 {
+			var err error
+			payload, err = comp.Decompress(payload, reg.EffectiveMaxDecompressedSize())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1269,6 +1373,10 @@ func connectHTTPFallbackCode(status int) errors.Code {
 		return errors.CodePermissionDenied
 	case 404:
 		return errors.CodeUnimplemented
+	case 409:
+		return errors.CodeAborted
+	case 412:
+		return errors.CodeFailedPrecondition
 	case 429, 502, 503, 504:
 		return errors.CodeUnavailable
 	default:
@@ -1321,6 +1429,14 @@ func isOperationIdempotent(op *contract.Operation) bool {
 
 func isStreamingPattern(p contract.Pattern) bool {
 	return p == contract.PatternServerStream || p == contract.PatternClientStream || p == contract.PatternBidiStream
+}
+
+func acceptsMultipleRequests(spec *contract.OperationSpec) bool {
+	if spec == nil || spec.Operation == nil {
+		return true
+	}
+	p := spec.Operation.Pattern
+	return p == contract.PatternClientStream || p == contract.PatternBidiStream
 }
 
 func acceptsEncoding(header, target string) bool {

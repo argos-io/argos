@@ -85,7 +85,11 @@ func decodeStatusDetails(raw []byte) (errors.Code, string, []errors.Detail, erro
 			}
 			rem = rem[vn:]
 			if fieldNum == 1 {
-				code = errors.Code(int32(uint32(v)))
+				if v > uint64(errors.CodeUnauthenticated) {
+					code = errors.CodeUnknown
+				} else {
+					code = errors.Code(v)
+				}
 			}
 		case 1: // 64-bit
 			if len(rem) < 8 {

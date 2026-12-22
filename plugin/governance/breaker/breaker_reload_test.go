@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/argos-io/argos/core/config"
+	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/pipeline"
@@ -91,7 +92,7 @@ func TestBreakerPanicReleasesProbeSlotSynctest(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		br := newTestBreaker()
-		ci := pipeline.CallInfo{Service: "svc", Method: "Panic"}
+		ci := pipeline.CallInfo{Service: "svc", Method: "Panic", Operation: &contract.Operation{Service: "svc", Name: "Panic"}}
 		ctx := pipeline.WithCallInfo(t.Context(), ci)
 		key := ci.FullMethod()
 
@@ -130,7 +131,7 @@ func TestBreakerCallerCancellationIsNeutralSynctest(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		br := newTestBreaker()
-		ci := pipeline.CallInfo{Service: "svc", Method: "Cancel"}
+		ci := pipeline.CallInfo{Service: "svc", Method: "Cancel", Operation: &contract.Operation{Service: "svc", Name: "Cancel"}}
 		key := ci.FullMethod()
 
 		h := br.Interceptor().WrapUnary(func(ctx context.Context, _ *message.Envelope) (*message.Envelope, error) {
@@ -237,7 +238,7 @@ func TestBreakerFilterReloadsInPlaceSynctest(t *testing.T) {
 		h := mf.WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
 			return nil, errBoom
 		})
-		ci := pipeline.CallInfo{Service: "svc", Method: "Reload"}
+		ci := pipeline.CallInfo{Service: "svc", Method: "Reload", Operation: &contract.Operation{Service: "svc", Name: "Reload"}}
 		ctx := pipeline.WithCallInfo(t.Context(), ci)
 		_, _ = h(ctx, &message.Envelope{})
 		if st := mf.Inspect().(map[string]any)["circuits"].(map[string]breaker.CircuitSnapshot)[ci.FullMethod()].State; st != "closed" {
@@ -305,5 +306,74 @@ func TestBreakerConfigNumericForms(t *testing.T) {
 	inst, _ := breaker.Descriptor().New(t.Context(), nil, nil)
 	if _, err := inst.(plugin.FilterFactory).NewFilter(t.Context(), config.NewMapDecoder(map[string]any{"min_requests": "many"})); errors.CodeOf(err) != errors.CodeInvalidArgument {
 		t.Fatalf("expected NewFilter InvalidArgument, got %v", err)
+	}
+}
+
+func TestBreakerNonTripCodesUnmatchedHardCapAndFilterProvider(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		br := breaker.New(breaker.Policy{
+			Window:       10 * time.Second,
+			MinRequests:  2,
+			FailureRatio: 0.5,
+			OpenTimeout:  30 * time.Second,
+			MaxKeys:      2,
+		})
+
+		// 1. CodeUnimplemented, CodeOutOfRange, CodeAborted must NOT trip the breaker.
+		for _, code := range []errors.Code{errors.CodeUnimplemented, errors.CodeOutOfRange, errors.CodeAborted} {
+			key := "svc/" + code.String()
+			for range 4 {
+				br.Record(key, errors.New(code, "client/contract error"))
+			}
+			if got := br.StateOf(key); got != breaker.StateClosed {
+				t.Fatalf("code %s must not trip breaker, got %s", code, got)
+			}
+		}
+
+		// 2. CallInfo with Operation == nil normalizes key to "_unmatched".
+		unmatchedCtx := pipeline.WithCallInfo(t.Context(), pipeline.CallInfo{Service: "random", Method: "scan"})
+		h := br.Interceptor().WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			return nil, errBoom
+		})
+		_, _ = h(unmatchedCtx, &message.Envelope{})
+		_, _ = h(unmatchedCtx, &message.Envelope{})
+		if got := br.StateOf("_unmatched"); got != breaker.StateOpen {
+			t.Fatalf("expected ci.Operation==nil normalized to _unmatched and opened, got %s", got)
+		}
+
+		// 3. Hard cap bounds active/open entries to 2 * MaxKeys = 4.
+		for i := range 6 {
+			key := "open/" + string(rune('a'+i))
+			br.Record(key, errBoom)
+			br.Record(key, errBoom)
+		}
+		if tracked := br.Inspect().(map[string]any)["tracked_keys"].(int); tracked != 4 {
+			t.Fatalf("expected tracked_keys hard-capped at 2*MaxKeys=4, got %d", tracked)
+		}
+	})
+
+	// 4. ConfigSchema marks fields dynamic and plugin implements FilterProvider+Reloader.
+	desc := breaker.Descriptor()
+	var schema map[string]any
+	if err := json.Unmarshal(desc.ConfigSchema, &schema); err != nil {
+		t.Fatalf("invalid ConfigSchema: %v", err)
+	}
+	for k, raw := range schema["properties"].(map[string]any) {
+		if raw.(map[string]any)["x-mutability"] != "dynamic" {
+			t.Fatalf("expected %q marked x-mutability=dynamic", k)
+		}
+	}
+	inst, err := desc.New(t.Context(), config.NewMapDecoder(map[string]any{"min_requests": 10}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := inst.(plugin.FilterProvider).Filters()
+	if len(specs) != 1 || specs[0].Priority != pipeline.PriorityBreaker {
+		t.Fatalf("unexpected FilterProvider specs: %+v", specs)
+	}
+	if err := inst.(plugin.Reloader).Reload(t.Context(), config.NewMapDecoder(map[string]any{"min_requests": 1})); err != nil {
+		t.Fatal(err)
 	}
 }

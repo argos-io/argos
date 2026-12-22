@@ -4,17 +4,20 @@ package tcptransport
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	stderrors "errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/argos-io/argos/core/config"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/core/transport"
 )
 
@@ -110,6 +113,12 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
+	const (
+		minAcceptBackoff = 5 * time.Millisecond
+		maxAcceptBackoff = 1 * time.Second
+	)
+	var acceptBackoff time.Duration
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -119,8 +128,24 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 			if closed || stderrors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
 			}
-			return errors.Wrap(errors.CodeUnavailable, "accept failed", err)
+			if acceptBackoff == 0 {
+				acceptBackoff = minAcceptBackoff
+			} else {
+				acceptBackoff *= 2
+				if acceptBackoff > maxAcceptBackoff {
+					acceptBackoff = maxAcceptBackoff
+				}
+			}
+			timer := time.NewTimer(acceptBackoff)
+			select {
+			case <-connCtx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			continue
 		}
+		acceptBackoff = 0
 
 		done := make(chan struct{})
 		s.mu.Lock()
@@ -141,8 +166,22 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 				s.mu.Unlock()
 				close(done)
 			}()
+			streamCtx := connCtx
+			if tc, ok := c.(*tls.Conn); ok {
+				state := tc.ConnectionState()
+				if !state.HandshakeComplete {
+					if err := tc.HandshakeContext(streamCtx); err != nil {
+						_ = c.Close()
+						return
+					}
+					state = tc.ConnectionState()
+				}
+				if len(state.VerifiedChains) > 0 && len(state.VerifiedChains[0]) > 0 {
+					streamCtx = security.WithPeerCert(streamCtx, state.VerifiedChains[0][0])
+				}
+			}
 			bs := &connByteStream{
-				ctx:  connCtx,
+				ctx:  streamCtx,
 				conn: c,
 				head: transport.StreamHead{
 					Scheme: s.network,
@@ -152,7 +191,7 @@ func (s *ServerTransport) Serve(ctx context.Context, onStream func(ctx context.C
 					},
 				},
 			}
-			onStream(connCtx, bs)
+			onStream(streamCtx, bs)
 		}(conn)
 	}
 }

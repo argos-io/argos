@@ -133,6 +133,7 @@ func WithLogger(logger *slog.Logger) Option {
 // Authorizer enforces RBAC policies across human, service, and agent callers.
 type Authorizer struct {
 	mu          sync.RWMutex
+	baseOpts    []Option
 	rules       []Rule
 	allowEmpty  bool
 	approval    ApprovalHook
@@ -152,7 +153,7 @@ var (
 // By default (allowEmpty == false), an Authorizer with zero rules fails closed with
 // CodePermissionDenied unless WithAllowEmptyRules(true) is explicitly configured.
 func NewAuthorizer(opts ...Option) *Authorizer {
-	a := &Authorizer{logger: slog.Default()}
+	a := &Authorizer{logger: slog.Default(), baseOpts: slices.Clone(opts)}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
@@ -172,7 +173,7 @@ func NewAuthorizer(opts ...Option) *Authorizer {
 
 // NewFromConfig builds an RBAC Authorizer from scoped configuration keys under security.rbac.
 func NewFromConfig(ctx context.Context, cfg config.Decoder, opts ...Option) (*Authorizer, error) {
-	a := &Authorizer{logger: slog.Default()}
+	a := &Authorizer{logger: slog.Default(), baseOpts: slices.Clone(opts)}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
@@ -200,7 +201,7 @@ func warnEmptyRules(lg *slog.Logger, allowEmpty bool, phase string) {
 		lg = slog.Default()
 	}
 	if allowEmpty {
-		lg.Warn("argos rbac: " + phase + " with empty rule set and allow_empty_rules=true; non-destructive requests are permitted by default (Agent destructive guard still applies)")
+		lg.Warn("argos rbac: " + phase + " with empty rule set and allow_empty_rules=true; non-destructive requests are permitted by default (destructive operations remain denied; Agent destructive guard still applies)")
 		return
 	}
 	lg.Warn("argos rbac: " + phase + " with empty rule set; fail-closed mode active (all requests denied until rules are configured)")
@@ -234,7 +235,8 @@ func (a *Authorizer) UpdateRules(rules []Rule) {
 	}
 }
 
-// Reload implements plugin.Reloader, updating allow_empty_rules and active RBAC rules from cfg.
+// Reload implements plugin.Reloader, rebuilding allow_empty_rules and active RBAC rules
+// cleanly from initial programmatic baseOpts plus cfg so deleted rules are revoked immediately.
 func (a *Authorizer) Reload(_ context.Context, cfg config.Decoder) error {
 	if cfg == nil {
 		return nil
@@ -255,17 +257,22 @@ func (a *Authorizer) Reload(_ context.Context, cfg config.Decoder) error {
 		}
 		parsedRules = cloneRules(raw.Rules)
 	}
-	if !hasAllow && !hasRules {
-		return nil
-	}
 
 	a.mu.Lock()
+	cand := &Authorizer{logger: slog.Default()}
+	for _, opt := range a.baseOpts {
+		if opt != nil {
+			opt(cand)
+		}
+	}
 	if hasAllow {
-		a.allowEmpty = allowVal
+		cand.allowEmpty = allowVal
 	}
 	if hasRules {
-		a.rules = parsedRules
+		cand.rules = parsedRules
 	}
+	a.rules = cand.rules
+	a.allowEmpty = cand.allowEmpty
 	warn := a.initialized && len(a.rules) == 0
 	allowEmpty := a.allowEmpty
 	lg := a.logger
@@ -413,6 +420,13 @@ func (a *Authorizer) Authorize(ctx context.Context, id *security.Identity, actio
 		if !allowEmpty {
 			return errors.New(errors.CodePermissionDenied, "rbac: no authorization rules configured").
 				WithDomain(errors.DomainFramework)
+		}
+		if action.SideEffect == string(contract.SideEffectDestructive) {
+			return errors.Newf(errors.CodePermissionDenied,
+				"principal %q denied destructive operation %s/%s under allow_empty_rules=true",
+				id.Subject, action.Service, action.Method).
+				WithDomain(errors.DomainFramework).
+				WithRemediation("Configure explicit RBAC rules to authorize destructive operations.")
 		}
 	} else {
 		var allowed bool

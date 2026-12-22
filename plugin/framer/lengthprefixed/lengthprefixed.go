@@ -2,7 +2,9 @@
 package lengthprefixed
 
 import (
+	"context"
 	"encoding/binary"
+	stderrors "errors"
 	"io"
 	"math"
 	"slices"
@@ -41,9 +43,13 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 		maxBytes = transport.DefaultMaxRecvMsgSize
 	}
 	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		if err == io.EOF {
+	n, err := io.ReadFull(r, hdr[:])
+	if err != nil {
+		if n == 0 && err == io.EOF {
 			return nil, io.EOF
+		}
+		if n == 0 && !stderrors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, wrapIOErr("length-prefixed header read failed", err, true)
 		}
 		return nil, errors.Wrap(errors.CodeDataLoss, "truncated length-prefixed header", err).
 			WithDomain(errors.DomainProtocol)
@@ -56,8 +62,11 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	}
 	payload, err := readPayload(r, int(length))
 	if err != nil {
-		return nil, errors.Wrap(errors.CodeDataLoss, "truncated length-prefixed payload", err).
-			WithDomain(errors.DomainProtocol)
+		if stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, errors.Wrap(errors.CodeDataLoss, "truncated length-prefixed payload", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		return nil, wrapIOErr("length-prefixed payload read failed", err, true)
 	}
 	return &transport.Packet{Payload: payload}, nil
 }
@@ -111,7 +120,7 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 	binary.BigEndian.PutUint32(frame[:4], uint32(n))
 	copy(frame[4:], pkt.Payload)
 	if err := writeAll(w, frame); err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "failed writing frame", err).WithDomain(errors.DomainProtocol)
+		return wrapIOErr("failed writing frame", err, false)
 	}
 	return nil
 }
@@ -128,4 +137,23 @@ func writeAll(w io.Writer, b []byte) error {
 		b = b[n:]
 	}
 	return nil
+}
+
+func wrapIOErr(msg string, err error, retryable bool) error {
+	var ae *errors.Error
+	if stderrors.As(err, &ae) && ae != nil {
+		return ae
+	}
+	switch {
+	case stderrors.Is(err, context.Canceled):
+		return errors.Wrap(errors.CodeCanceled, msg, err).WithDomain(errors.DomainProtocol)
+	case stderrors.Is(err, context.DeadlineExceeded):
+		return errors.Wrap(errors.CodeDeadlineExceeded, msg, err).WithDomain(errors.DomainProtocol)
+	default:
+		out := errors.Wrap(errors.CodeUnavailable, msg, err).WithDomain(errors.DomainProtocol)
+		if retryable {
+			out = out.WithRetryable(true)
+		}
+		return out
+	}
 }
