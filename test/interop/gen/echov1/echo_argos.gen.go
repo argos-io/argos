@@ -5,13 +5,16 @@ package echov1
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/argos-io/argos/core/client"
 	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/server"
 )
@@ -68,6 +71,27 @@ func (m *EchoResponse) BindParam(_ contract.ParamSource, name string, values []s
 	return nil
 }
 
+type echoValidatingStream struct {
+	pipeline.Stream
+}
+
+func (s echoValidatingStream) Unwrap() pipeline.Stream { return s.Stream }
+
+func (s echoValidatingStream) Recv() (*message.Envelope, error) {
+	env, err := s.Stream.Recv()
+	if err != nil {
+		return nil, err
+	}
+	if env != nil && env.Body != nil {
+		if v, ok := env.Body.(interface{ Validate() error }); ok {
+			if err := v.Validate(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return env, nil
+}
+
 type EchoServiceServer interface {
 	Echo(ctx context.Context, req *EchoRequest) (*EchoResponse, error)
 	ServerStream(ctx context.Context, stream pipeline.Stream) error
@@ -76,7 +100,7 @@ type EchoServiceServer interface {
 }
 
 func RegisterEchoServiceServer(srv *server.Server, impl EchoServiceServer) error {
-	doc := ContractDocument()
+	doc := EchoContractDocument()
 	ops := make(map[string]*contract.Operation)
 	for _, svc := range doc.Services {
 		for _, op := range svc.Operations {
@@ -98,7 +122,9 @@ func RegisterEchoServiceServer(srv *server.Server, impl EchoServiceServer) error
 			Operation:   op,
 			NewRequest:  func() any { return new(EchoRequest) },
 			NewResponse: func() any { return new(EchoResponse) },
-		}, impl.ServerStream); err != nil {
+		}, func(ctx context.Context, stream pipeline.Stream) error {
+			return impl.ServerStream(ctx, echoValidatingStream{Stream: stream})
+		}); err != nil {
 			return err
 		}
 	}
@@ -107,7 +133,9 @@ func RegisterEchoServiceServer(srv *server.Server, impl EchoServiceServer) error
 			Operation:   op,
 			NewRequest:  func() any { return new(EchoRequest) },
 			NewResponse: func() any { return new(EchoResponse) },
-		}, impl.ClientStream); err != nil {
+		}, func(ctx context.Context, stream pipeline.Stream) error {
+			return impl.ClientStream(ctx, echoValidatingStream{Stream: stream})
+		}); err != nil {
 			return err
 		}
 	}
@@ -116,7 +144,9 @@ func RegisterEchoServiceServer(srv *server.Server, impl EchoServiceServer) error
 			Operation:   op,
 			NewRequest:  func() any { return new(EchoRequest) },
 			NewResponse: func() any { return new(EchoResponse) },
-		}, impl.BidiStream); err != nil {
+		}, func(ctx context.Context, stream pipeline.Stream) error {
+			return impl.BidiStream(ctx, echoValidatingStream{Stream: stream})
+		}); err != nil {
 			return err
 		}
 	}
@@ -131,7 +161,7 @@ type EchoServiceClient struct {
 func NewEchoServiceClient(cli *client.Client) *EchoServiceClient {
 	c := &EchoServiceClient{cli: cli}
 	c.streams = make(map[string]*contract.OperationSpec)
-	for _, svc := range ContractDocument().Services {
+	for _, svc := range EchoContractDocument().Services {
 		for _, op := range svc.Operations {
 			switch op.FullMethod() {
 			case "echo.v1.EchoService/ServerStream":
@@ -150,17 +180,17 @@ func (c *EchoServiceClient) Echo(ctx context.Context, req *EchoRequest, opts ...
 }
 
 func (c *EchoServiceClient) ServerStream(ctx context.Context, opts ...client.CallOption) (pipeline.Stream, error) {
-	opts = append(opts, client.WithStreamSpec(c.streams["ServerStream"]))
+	opts = append(slices.Clip(opts), client.WithStreamSpec(c.streams["ServerStream"]))
 	return c.cli.OpenStream(ctx, "echo.v1.EchoService", "ServerStream", nil, opts...)
 }
 
 func (c *EchoServiceClient) ClientStream(ctx context.Context, opts ...client.CallOption) (pipeline.Stream, error) {
-	opts = append(opts, client.WithStreamSpec(c.streams["ClientStream"]))
+	opts = append(slices.Clip(opts), client.WithStreamSpec(c.streams["ClientStream"]))
 	return c.cli.OpenStream(ctx, "echo.v1.EchoService", "ClientStream", nil, opts...)
 }
 
 func (c *EchoServiceClient) BidiStream(ctx context.Context, opts ...client.CallOption) (pipeline.Stream, error) {
-	opts = append(opts, client.WithStreamSpec(c.streams["BidiStream"]))
+	opts = append(slices.Clip(opts), client.WithStreamSpec(c.streams["BidiStream"]))
 	return c.cli.OpenStream(ctx, "echo.v1.EchoService", "BidiStream", nil, opts...)
 }
 
@@ -199,11 +229,20 @@ func (m *MockEchoServiceServer) BidiStream(ctx context.Context, stream pipeline.
 	return errors.New(errors.CodeUnimplemented, "BidiStream not mocked")
 }
 
-const rawContractDocJSON = "{\"version\":\"1.0.0\",\"services\":[{\"name\":\"echo.v1.EchoService\",\"version\":\"1.0.0\",\"operations\":[{\"service\":\"echo.v1.EchoService\",\"name\":\"Echo\",\"pattern\":\"unary\",\"side_effect\":\"read_only\",\"idempotent\":true,\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"ServerStream\",\"pattern\":\"server_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"ClientStream\",\"pattern\":\"client_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"BidiStream\",\"pattern\":\"bidi_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}}]}]}"
+const rawEchoContractDocJSON = "{\"version\":\"1.0.0\",\"services\":[{\"name\":\"echo.v1.EchoService\",\"version\":\"1.0.0\",\"operations\":[{\"service\":\"echo.v1.EchoService\",\"name\":\"Echo\",\"pattern\":\"unary\",\"side_effect\":\"read_only\",\"idempotent\":true,\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"ServerStream\",\"pattern\":\"server_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"ClientStream\",\"pattern\":\"client_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}},{\"service\":\"echo.v1.EchoService\",\"name\":\"BidiStream\",\"pattern\":\"bidi_stream\",\"tool\":{},\"input_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"},\"output_schema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"count\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"}},\"type\":\"object\"}}]}]}"
+
+var loadEchoContractDoc = sync.OnceValue(func() *contract.Document {
+	var doc contract.Document
+	_ = json.Unmarshal([]byte(rawEchoContractDocJSON), &doc)
+	return &doc
+})
+
+// EchoContractDocument returns the compiled Canonical IR for this schema.
+func EchoContractDocument() *contract.Document {
+	return loadEchoContractDoc()
+}
 
 // ContractDocument returns the compiled Canonical IR for this schema.
 func ContractDocument() *contract.Document {
-	var doc contract.Document
-	_ = json.Unmarshal([]byte(rawContractDocJSON), &doc)
-	return &doc
+	return EchoContractDocument()
 }
