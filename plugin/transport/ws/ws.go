@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
 	"github.com/argos-io/argos/core/plugin"
+	"github.com/argos-io/argos/core/security"
 	"github.com/argos-io/argos/core/transport"
 	"github.com/coder/websocket"
 )
@@ -51,8 +53,34 @@ const (
 type ServerOption func(*ServerTransport)
 
 // WithTLSConfig configures TLS for wss:// listener and dialer connections.
+// The caller's config is cloned and defaults NextProtos to ["http/1.1"] when empty
+// so ALPN never negotiates h2 and breaks RFC 6455 HTTP/1.1 Upgrade.
 func WithTLSConfig(cfg *tls.Config) ServerOption {
-	return func(s *ServerTransport) { s.tlsCfg = cfg }
+	return func(s *ServerTransport) { s.tlsCfg = ensureHTTP1TLSConfig(cfg) }
+}
+
+func ensureHTTP1TLSConfig(cfg *tls.Config) *tls.Config {
+	if cfg == nil {
+		return nil
+	}
+	cp := cfg.Clone()
+	if len(cp.NextProtos) == 0 {
+		cp.NextProtos = []string{"http/1.1"}
+	}
+	return cp
+}
+
+func headerFramingReadLimit(maxRecv int64) int64 {
+	const headroom = 4096
+	if maxRecv <= 0 {
+		return maxRecv
+	}
+	// Compute maxRecv + ceil(maxRecv/3) + headroom without int64 overflow (covers base64 rounding + JSON envelope).
+	const maxBeforeScale = (math.MaxInt64 - headroom) / 4 * 3
+	if maxRecv > maxBeforeScale {
+		return math.MaxInt64
+	}
+	return maxRecv + (maxRecv+2)/3 + headroom
 }
 
 // WithSubprotocols restricts accepted WebSocket subprotocols (negotiated case-sensitively in client preference order).
@@ -88,17 +116,18 @@ func WithMaxSendMsgSize(n int64) ServerOption {
 
 // ServerTransport accepts HTTP/1.1 WebSocket upgrades and emits transport.PacketStreams.
 type ServerTransport struct {
-	ln             net.Listener
-	listenAddr     string
 	tlsCfg         *tls.Config
 	subprotocols   []string
 	allowedOrigins []string
 	maxRecv        int64
 	maxSend        int64
 
-	mu      sync.Mutex
-	httpSrv *http.Server
-	closed  bool
+	mu               sync.Mutex
+	ln               net.Listener
+	listenAddr       string
+	httpSrv          *http.Server
+	acceptingStopped bool
+	closed           bool
 	// conns tracks hijacked WebSocket connections, which http.Server.Shutdown
 	// does not manage, so Close can terminate them explicitly.
 	conns map[*websocket.Conn]struct{}
@@ -106,6 +135,7 @@ type ServerTransport struct {
 
 var (
 	_ transport.ServerTransport = (*ServerTransport)(nil)
+	_ transport.AcceptStopper   = (*ServerTransport)(nil)
 	_ plugin.Starter            = (*ServerTransport)(nil)
 	_ plugin.ReadyChecker       = (*ServerTransport)(nil)
 )
@@ -131,12 +161,12 @@ func newServerTransport(addr string, opts ...ServerOption) *ServerTransport {
 // Listen creates a WebSocket HTTP/1.1 ServerTransport immediately bound to addr.
 func Listen(addr string, opts ...ServerOption) (*ServerTransport, error) {
 	st := newServerTransport(addr, opts...)
-	addr = st.listenAddr
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", st.listenAddr)
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeUnavailable, "failed to bind WebSocket listener", err)
 	}
 	if st.tlsCfg != nil {
+		st.tlsCfg = ensureHTTP1TLSConfig(st.tlsCfg)
 		ln = tls.NewListener(ln, st.tlsCfg)
 	}
 	st.ln = ln
@@ -144,8 +174,13 @@ func Listen(addr string, opts ...ServerOption) (*ServerTransport, error) {
 }
 
 func (s *ServerTransport) Start(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.ln != nil {
 		return nil
+	}
+	if s.closed || s.acceptingStopped {
+		return errors.New(errors.CodeFailedPrecondition, "WebSocket listener already stopped")
 	}
 	if s.listenAddr == "" {
 		s.listenAddr = "127.0.0.1:0"
@@ -155,6 +190,7 @@ func (s *ServerTransport) Start(context.Context) error {
 		return errors.Wrap(errors.CodeUnavailable, "failed to bind WebSocket listener", err)
 	}
 	if s.tlsCfg != nil {
+		s.tlsCfg = ensureHTTP1TLSConfig(s.tlsCfg)
 		ln = tls.NewListener(ln, s.tlsCfg)
 	}
 	s.ln = ln
@@ -162,7 +198,11 @@ func (s *ServerTransport) Start(context.Context) error {
 }
 
 func (s *ServerTransport) Ready(context.Context) error {
-	if s.ln == nil {
+	s.mu.Lock()
+	ln := s.ln
+	stopped := s.closed || s.acceptingStopped
+	s.mu.Unlock()
+	if ln == nil || stopped {
 		return errors.New(errors.CodeUnavailable, "WebSocket listener not bound").
 			WithRetryable(true)
 	}
@@ -170,10 +210,14 @@ func (s *ServerTransport) Ready(context.Context) error {
 }
 
 func (s *ServerTransport) Addr() string {
-	if s.ln != nil {
-		return s.ln.Addr().String()
+	s.mu.Lock()
+	ln := s.ln
+	addr := s.listenAddr
+	s.mu.Unlock()
+	if ln != nil {
+		return ln.Addr().String()
 	}
-	return s.listenAddr
+	return addr
 }
 
 func (s *ServerTransport) Serve(context.Context, func(context.Context, transport.ByteStream)) error {
@@ -215,7 +259,13 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 		if err != nil {
 			return
 		}
-		conn.SetReadLimit(s.maxRecv)
+		subproto := conn.Subprotocol()
+		headerFraming := subproto == SubprotocolArgosPacket
+		if headerFraming {
+			conn.SetReadLimit(headerFramingReadLimit(s.maxRecv))
+		} else {
+			conn.SetReadLimit(s.maxRecv)
+		}
 		if !s.trackConn(conn, &wg) {
 			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 			return
@@ -229,7 +279,6 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 		for k, vals := range r.Header {
 			hdrs[strings.ToLower(k)] = slices.Clone(vals)
 		}
-		subproto := conn.Subprotocol()
 		attrs := map[string]string{
 			"remote_addr":   r.RemoteAddr,
 			"local_addr":    s.Addr(),
@@ -244,12 +293,16 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 			Attrs:   attrs,
 		}
 
-		ps := newWSPacketStream(ctx, conn, head, subproto == SubprotocolArgosPacket, s.maxSend)
+		streamCtx := ctx
+		if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
+			streamCtx = security.WithPeerCert(streamCtx, r.TLS.VerifiedChains[0][0])
+		}
+		ps := newWSPacketStream(streamCtx, conn, head, headerFraming, s.maxRecv, s.maxSend)
 		go func() {
 			defer wg.Done()
 			defer s.untrackConn(conn)
 			defer ps.Close()
-			onPacketStream(ctx, ps)
+			onPacketStream(streamCtx, ps)
 		}()
 	})
 
@@ -261,10 +314,11 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.acceptingStopped {
 		s.mu.Unlock()
 		return nil
 	}
+	ln := s.ln
 	s.httpSrv = srv
 	s.mu.Unlock()
 
@@ -273,22 +327,28 @@ func (s *ServerTransport) ServePackets(ctx context.Context, onPacketStream func(
 	})
 	defer stopWatcher()
 
-	err := srv.Serve(s.ln)
-	// Ensure no new streams register (wg.Add) once we start waiting, and that
-	// hijacked connections are terminated even when Serve failed on its own.
-	_ = s.Close(context.Background())
-	if err != nil && !stderrors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+	err := srv.Serve(ln)
+	s.mu.Lock()
+	stoppedAccept := s.acceptingStopped
+	closed := s.closed
+	s.mu.Unlock()
+	if !(stoppedAccept && !closed && ctx.Err() == nil) {
+		// Ensure no new streams register (wg.Add) once we start waiting, and that
+		// hijacked connections are terminated even when Serve failed on its own.
+		_ = s.Close(context.Background())
+	}
+	if err != nil && !stoppedAccept && !closed && !stderrors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
 		return errors.Wrap(errors.CodeUnavailable, "WebSocket server error", err)
 	}
 	return nil
 }
 
 // trackConn registers a hijacked connection and its handler goroutine. It
-// returns false when the transport is already closing.
+// returns false when the transport is already stopping accepts or closing.
 func (s *ServerTransport) trackConn(conn *websocket.Conn, wg *sync.WaitGroup) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.acceptingStopped {
 		return false
 	}
 	if s.conns == nil {
@@ -318,7 +378,13 @@ func (s *ServerTransport) isOriginAllowed(r *http.Request) bool {
 		return false
 	}
 	if strings.EqualFold(u.Host, r.Host) {
-		return true
+		if r.TLS != nil || s.tlsCfg != nil {
+			if strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss") {
+				return true
+			}
+		} else {
+			return true
+		}
 	}
 	for _, pat := range s.allowedOrigins {
 		if pat == "*" || strings.EqualFold(pat, origin) || strings.EqualFold(pat, u.Host) {
@@ -345,12 +411,36 @@ func (s *ServerTransport) hasMatchingSubprotocol(r *http.Request) bool {
 	return false
 }
 
+// StopAccept closes the listener / stops accepting new HTTP upgrade requests
+// without terminating already-hijacked WebSocket connections until Close is called.
+func (s *ServerTransport) StopAccept(ctx context.Context) error {
+	s.mu.Lock()
+	alreadyStopped := s.acceptingStopped
+	s.acceptingStopped = true
+	srv := s.httpSrv
+	ln := s.ln
+	s.mu.Unlock()
+
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	} else if ln != nil && !alreadyStopped {
+		err = ln.Close()
+	}
+	if err != nil && !stderrors.Is(err, net.ErrClosed) && !stderrors.Is(err, http.ErrServerClosed) {
+		return errors.From(err)
+	}
+	return nil
+}
+
 // Close stops accepting upgrades and terminates all active hijacked WebSocket
 // connections (http.Server.Shutdown does not track hijacked connections).
 // Active connections receive a 1001 Going Away close frame; if ctx expires
 // before the close handshakes complete they are closed forcibly.
 func (s *ServerTransport) Close(ctx context.Context) error {
 	s.mu.Lock()
+	alreadyStopped := s.acceptingStopped
+	s.acceptingStopped = true
 	s.closed = true
 	srv := s.httpSrv
 	ln := s.ln
@@ -362,11 +452,11 @@ func (s *ServerTransport) Close(ctx context.Context) error {
 	var err error
 	if srv != nil {
 		err = srv.Shutdown(ctx)
-	} else if ln != nil {
+	} else if ln != nil && !alreadyStopped {
 		err = ln.Close()
 	}
 	closeConns(ctx, conns)
-	if err != nil {
+	if err != nil && !stderrors.Is(err, net.ErrClosed) && !stderrors.Is(err, http.ErrServerClosed) {
 		return errors.From(err)
 	}
 	return nil
@@ -451,14 +541,16 @@ func NewClientTransport(opts ...ClientOption) *ClientTransport {
 		}
 	}
 	if c.httpClient == nil {
-		var tr *http.Transport
-		if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
-			tr = defTr.Clone()
-		} else {
-			tr = &http.Transport{}
+		tr := &http.Transport{
+			Proxy:               nil, // Never implicitly read HTTP_PROXY environment variables per AGENTS.md
+			TLSClientConfig:     c.tlsCfg,
+			ForceAttemptHTTP2:   false,
+			TLSNextProto:        make(map[string]func(string, *tls.Conn) http.RoundTripper),
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
 		}
-		tr.Proxy = nil // Never implicitly read HTTP_PROXY environment variables per AGENTS.md
-		tr.TLSClientConfig = c.tlsCfg
 		c.httpClient = &http.Client{Transport: tr}
 		c.ownsHTTPClient = true
 	}
@@ -550,7 +642,6 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 		return nil, errors.Newf(errors.CodeInternal, "server echoed unoffered WebSocket subprotocol %q", negotiated).
 			WithDomain(errors.DomainProtocol)
 	}
-	conn.SetReadLimit(c.maxRecv)
 
 	resHead := head.Clone()
 	resHead.Scheme = scheme
@@ -560,7 +651,12 @@ func (c *ClientTransport) OpenPacketStream(ctx context.Context, target transport
 	resHead.Attrs[AttrSubprotocol] = negotiated
 
 	headerFraming := negotiated == SubprotocolArgosPacket || resHead.Attrs[AttrHeaderFraming] == "true"
-	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxSend), nil
+	if headerFraming {
+		conn.SetReadLimit(headerFramingReadLimit(c.maxRecv))
+	} else {
+		conn.SetReadLimit(c.maxRecv)
+	}
+	return newWSPacketStream(ctx, conn, resHead, headerFraming, c.maxRecv, c.maxSend), nil
 }
 
 func (c *ClientTransport) Close(context.Context) error {
@@ -602,7 +698,7 @@ func Descriptor() *plugin.Descriptor {
 }
 
 // stringList reads a list-valued config key accepting YAML/JSON sequences or
-// comma-separated strings (as supplied via ARGOS_* env vars or --set flags).
+// comma-separated strings (as supplied via --set flags).
 func stringList(cfg config.Decoder, key string) []string {
 	v, ok := cfg.Get(key)
 	if !ok || v == nil {
@@ -643,6 +739,7 @@ type wsPacketStream struct {
 	ctx            context.Context
 	conn           *websocket.Conn
 	headerFraming  bool
+	maxRecv        int64
 	maxSend        int64
 	closeWriteText string
 
@@ -657,7 +754,7 @@ type wsPacketStream struct {
 	closeOnce      sync.Once
 }
 
-func newWSPacketStream(ctx context.Context, conn *websocket.Conn, head transport.StreamHead, headerFraming bool, maxSend int64) *wsPacketStream {
+func newWSPacketStream(ctx context.Context, conn *websocket.Conn, head transport.StreamHead, headerFraming bool, maxRecv, maxSend int64) *wsPacketStream {
 	var closeWriteText string
 	if head.Attrs != nil {
 		closeWriteText = head.Attrs[AttrCloseWriteText]
@@ -666,6 +763,7 @@ func newWSPacketStream(ctx context.Context, conn *websocket.Conn, head transport
 		ctx:            ctx,
 		conn:           conn,
 		headerFraming:  headerFraming,
+		maxRecv:        maxRecv,
 		maxSend:        maxSend,
 		closeWriteText: closeWriteText,
 		head:           head.Clone(),
@@ -755,6 +853,10 @@ func (s *wsPacketStream) ReadPacket(ctx context.Context) (*transport.Packet, err
 		payload, decErr := base64.StdEncoding.DecodeString(env.Payload)
 		if decErr != nil {
 			return nil, errors.Wrap(errors.CodeDataLoss, "malformed argos.packet.v1 base64 payload", decErr).
+				WithDomain(errors.DomainProtocol)
+		}
+		if s.maxRecv > 0 && int64(len(payload)) > s.maxRecv {
+			return nil, errors.Newf(errors.CodeResourceExhausted, "WebSocket payload %d exceeds limit %d", len(payload), s.maxRecv).
 				WithDomain(errors.DomainProtocol)
 		}
 		attrs := env.Attrs

@@ -501,8 +501,14 @@ func (c connectWSEnvelopeCodec) PrepareStreamHead(ctx context.Context, env *mess
 	return nil
 }
 
-func (c connectWSEnvelopeCodec) EncodeRequest(_ context.Context, env *message.Envelope, _ *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
-	codecName := c.p.outboundCodecName(reg)
+func (c connectWSEnvelopeCodec) EncodeRequest(ctx context.Context, env *message.Envelope, _ *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	var codecName string
+	if head, ok := transport.StreamHeadFromContext(ctx); ok {
+		codecName = subprotoCodecName(head.Attrs[AttrSubprotocol])
+	}
+	if codecName == "" {
+		codecName = c.p.outboundCodecName(reg)
+	}
 	ser, err := resolveWSSerializer(codecName, reg)
 	if err != nil {
 		return nil, err
@@ -576,7 +582,10 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 			}
 			_ = ps.WriteHead(ctx, transport.StreamHead{
 				Headers: srvMeta,
-				Attrs:   map[string]string{attrServerMSeen: "true"},
+				Attrs: map[string]string{
+					attrServerMSeen:    "true",
+					attrReplaceHeaders: "true",
+				},
 			})
 			nextPkt, err := ps.ReadPacket(ctx)
 			if err != nil {
@@ -585,6 +594,12 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 			cur = nextPkt
 
 		case markerBody:
+			if ps.Head().Attrs[attrServerMSeen] != "true" {
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
+				return nil, errors.New(errors.CodeDataLoss, "Connect WebSocket server B frame received before leading M frame").
+					WithDomain(errors.DomainProtocol)
+			}
 			wantFrame := expectedBodyFrameType(codecName)
 			if cur.Attrs[AttrMessageType] != wantFrame {
 				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
@@ -642,12 +657,22 @@ func (c connectWSEnvelopeCodec) DecodeResponse(ctx context.Context, ps transport
 			}, nil
 
 		case markerServerEnd:
+			if ps.Head().Attrs[attrServerMSeen] != "true" {
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
+				return nil, errors.New(errors.CodeDataLoss, "Connect WebSocket server S frame received before leading M frame").
+					WithDomain(errors.DomainProtocol)
+			}
 			if cur.Attrs[AttrMessageType] != MessageTypeText {
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
 				return nil, errors.New(errors.CodeInternal, "Connect WebSocket S marker requires text frame").
 					WithDomain(errors.DomainProtocol)
 			}
 			var wire connectEndStreamWire
 			if err := json.Unmarshal(bodyBytes, &wire); err != nil {
+				_ = ps.WriteHead(ctx, transport.StreamHead{Attrs: map[string]string{AttrCloseCode: "3102"}})
+				_ = ps.Close()
 				return nil, errors.Wrap(errors.CodeInternal, "invalid Connect WebSocket EndStreamResponse JSON", err).
 					WithDomain(errors.DomainProtocol)
 			}
