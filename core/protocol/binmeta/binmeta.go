@@ -21,14 +21,15 @@ func EncodeValue(raw []byte) string {
 
 // DecodeValue decodes either padded or unpadded Base64 metadata values.
 func DecodeValue(encoded string) ([]byte, error) {
+	encoded = strings.Trim(encoded, " \t")
 	var (
 		b   []byte
 		err error
 	)
 	if strings.ContainsRune(encoded, '=') {
-		b, err = base64.StdEncoding.DecodeString(encoded)
+		b, err = base64.StdEncoding.Strict().DecodeString(encoded)
 	} else {
-		b, err = base64.RawStdEncoding.DecodeString(encoded)
+		b, err = base64.RawStdEncoding.Strict().DecodeString(encoded)
 	}
 	if err != nil {
 		return nil, errors.Wrap(errors.CodeInvalidArgument, "invalid base64 binary metadata", err).

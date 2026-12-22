@@ -7,8 +7,10 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/argos-io/argos/core/errors"
+	"github.com/argos-io/argos/core/message"
 )
 
 // PacketDirection identifies whether a PacketFilter intercepts inbound reads or outbound writes.
@@ -281,15 +283,30 @@ func (f *filteredPacketStream) readFiltered(ctx context.Context, filters []Packe
 		PeerAddr:  f.peerAddr,
 		LocalAddr: f.localAddr,
 	}
+	var origDelivery message.Delivery
 	var h PacketHandler = func(rCtx context.Context, _ PacketInfo, _ *Packet) (*Packet, error) {
-		return f.PacketStream.ReadPacket(rCtx)
+		pkt, err := f.PacketStream.ReadPacket(rCtx)
+		if pkt != nil && pkt.Delivery != nil {
+			origDelivery = pkt.Delivery
+		}
+		return pkt, err
 	}
 	for i := len(filters) - 1; i >= 0; i-- {
 		if filters[i] != nil {
 			h = filters[i].OnRead(h)
 		}
 	}
-	return h(ctx, info, nil)
+	pkt, err := h(ctx, info, nil)
+	if pkt == nil && err == nil && origDelivery != nil {
+		base := ctx
+		if base == nil {
+			base = context.Background()
+		}
+		sCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
+		_ = origDelivery.Ack(sCtx)
+		cancel()
+	}
+	return pkt, err
 }
 
 func (f *filteredPacketStream) WritePacket(ctx context.Context, pkt *Packet) error {

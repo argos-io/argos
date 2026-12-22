@@ -34,12 +34,10 @@ func (p *Pending[ID]) Wait(ctx context.Context) (*transport.Packet, error) {
 		return res.pkt, res.err
 	case <-ctx.Done():
 		p.Cancel()
-		// Drain if a response raced concurrently right as ctx canceled.
+		// Drain if a response (success or error) raced concurrently right as ctx canceled.
 		select {
 		case res := <-p.ch:
-			if res.err == nil && res.pkt != nil {
-				return res.pkt, nil
-			}
+			return res.pkt, res.err
 		default:
 		}
 		return nil, errors.From(ctx.Err())
@@ -188,9 +186,7 @@ func (f *FIFOPending) Wait(ctx context.Context) (*transport.Packet, error) {
 	case <-ctx.Done():
 		select {
 		case res := <-f.ch:
-			if res.err == nil && res.pkt != nil {
-				return res.pkt, nil
-			}
+			return res.pkt, res.err
 		default:
 		}
 		return nil, errors.From(ctx.Err())
@@ -203,11 +199,42 @@ type FIFOCorrelator struct {
 	closed  bool
 	closeEr error
 	queue   []chan pendingResult
+	head    int
 }
 
 // NewFIFOCorrelator creates a new FIFO ordered correlator.
 func NewFIFOCorrelator() *FIFOCorrelator {
 	return &FIFOCorrelator{}
+}
+
+func (f *FIFOCorrelator) compactLocked() {
+	n := len(f.queue) - f.head
+	if n == 0 {
+		f.head = 0
+		if cap(f.queue) > 64 {
+			f.queue = nil
+		} else {
+			f.queue = f.queue[:0]
+		}
+		return
+	}
+	if f.head >= 64 && f.head*2 >= len(f.queue) {
+		copy(f.queue, f.queue[f.head:])
+		clear(f.queue[n:])
+		f.queue = f.queue[:n]
+		f.head = 0
+	}
+}
+
+func (f *FIFOCorrelator) popLocked() (chan pendingResult, bool) {
+	if f.head >= len(f.queue) {
+		return nil, false
+	}
+	ch := f.queue[f.head]
+	f.queue[f.head] = nil
+	f.head++
+	f.compactLocked()
+	return ch, true
 }
 
 // Enqueue registers a waiter at the back of the FIFO queue.
@@ -230,11 +257,12 @@ func (f *FIFOCorrelator) Enqueue() (*FIFOPending, error) {
 		ch: ch,
 		abort: func() {
 			f.mu.Lock()
-			for i, qch := range f.queue {
-				if qch == ch {
+			for i := f.head; i < len(f.queue); i++ {
+				if f.queue[i] == ch {
 					copy(f.queue[i:], f.queue[i+1:])
 					f.queue[len(f.queue)-1] = nil
 					f.queue = f.queue[:len(f.queue)-1]
+					f.compactLocked()
 					break
 				}
 			}
@@ -246,14 +274,11 @@ func (f *FIFOCorrelator) Enqueue() (*FIFOPending, error) {
 // ResolveNext delivers pkt to the oldest queued waiter.
 func (f *FIFOCorrelator) ResolveNext(pkt *transport.Packet) bool {
 	f.mu.Lock()
-	if len(f.queue) == 0 {
-		f.mu.Unlock()
+	ch, ok := f.popLocked()
+	f.mu.Unlock()
+	if !ok {
 		return false
 	}
-	ch := f.queue[0]
-	f.queue[0] = nil
-	f.queue = f.queue[1:]
-	f.mu.Unlock()
 	ch <- pendingResult{pkt: pkt}
 	return true
 }
@@ -264,14 +289,11 @@ func (f *FIFOCorrelator) RejectNext(err error) bool {
 		err = errors.New(errors.CodeInternal, "fifo correlator rejected with nil error")
 	}
 	f.mu.Lock()
-	if len(f.queue) == 0 {
-		f.mu.Unlock()
+	ch, ok := f.popLocked()
+	f.mu.Unlock()
+	if !ok {
 		return false
 	}
-	ch := f.queue[0]
-	f.queue[0] = nil
-	f.queue = f.queue[1:]
-	f.mu.Unlock()
 	ch <- pendingResult{err: err}
 	return true
 }

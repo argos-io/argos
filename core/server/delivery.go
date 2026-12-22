@@ -95,16 +95,47 @@ func (s *Server) autoSettleDelivery(ctx context.Context, td *trackedDelivery, ca
 	var err error
 	switch {
 	case callErr == nil:
-		err = td.Ack(settleCtx)
+		backoffs := [3]time.Duration{20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}
+		for attempt := 0; ; attempt++ {
+			err = td.Ack(settleCtx)
+			if err == nil || !errors.IsRetryable(err) || attempt >= len(backoffs) {
+				break
+			}
+			timer := time.NewTimer(backoffs[attempt])
+			select {
+			case <-timer.C:
+			case <-settleCtx.Done():
+				timer.Stop()
+				attempt = len(backoffs)
+			}
+		}
 	case errors.IsRetryable(callErr):
 		err = td.Nack(settleCtx, message.NackOptions{Requeue: true, Reason: callErr})
 	default:
 		err = td.DeadLetter(settleCtx, callErr)
-		if errors.CodeOf(err) == errors.CodeUnimplemented {
+		if code := errors.CodeOf(err); code == errors.CodeUnimplemented || code == errors.CodeFailedPrecondition {
 			err = td.Nack(settleCtx, message.NackOptions{Reason: callErr})
 		}
 	}
 	if err != nil {
 		s.logger.Error("argos: delivery remains unsettled", "code", errors.CodeOf(err))
 	}
+}
+
+func (s *Server) releaseDeliveryOnDrain(ctx context.Context, td *trackedDelivery) bool {
+	if td == nil || td.isSettled() {
+		return true
+	}
+	dr, ok := td.inner.(message.DrainReleaser)
+	if !ok {
+		return false
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := td.apply(requeue, func() error { return dr.ReleaseOnDrain(settleCtx) })
+	if err != nil {
+		s.logger.Error("argos: failed releasing delivery on drain", "code", errors.CodeOf(err))
+		return false
+	}
+	return true
 }

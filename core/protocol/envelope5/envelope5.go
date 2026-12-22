@@ -4,6 +4,7 @@ package envelope5
 
 import (
 	"encoding/binary"
+	stderrors "errors"
 	"io"
 	"math"
 	"slices"
@@ -28,9 +29,17 @@ func (Framer) Name() string { return "envelope5" }
 
 func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 	var hdr [5]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	if n, err := io.ReadFull(r, hdr[:]); err != nil {
 		if err == io.EOF {
 			return nil, io.EOF
+		}
+		if n == 0 && err != io.ErrUnexpectedEOF {
+			var ae *errors.Error
+			if stderrors.As(err, &ae) && ae != nil {
+				return nil, ae
+			}
+			return nil, errors.Wrap(errors.CodeUnavailable, "failed reading envelope5 header", err).
+				WithDomain(errors.DomainProtocol).WithRetryable(true)
 		}
 		return nil, errors.Wrap(errors.CodeDataLoss, "truncated 5-byte envelope header", err).
 			WithDomain(errors.DomainProtocol)
@@ -49,8 +58,16 @@ func (Framer) ReadPacket(r io.Reader, maxBytes int) (*transport.Packet, error) {
 
 	payload, err := readPayload(r, int(length))
 	if err != nil {
-		return nil, errors.Wrap(errors.CodeDataLoss, "truncated envelope5 payload", err).
-			WithDomain(errors.DomainProtocol)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, errors.Wrap(errors.CodeDataLoss, "truncated envelope5 payload", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		var ae *errors.Error
+		if stderrors.As(err, &ae) && ae != nil {
+			return nil, ae
+		}
+		return nil, errors.Wrap(errors.CodeUnavailable, "failed reading envelope5 payload", err).
+			WithDomain(errors.DomainProtocol).WithRetryable(true)
 	}
 	return &transport.Packet{
 		Flags:   flags,
@@ -88,6 +105,8 @@ func readPayload(r io.Reader, length int) ([]byte, error) {
 	return payload, nil
 }
 
+const largeFrameCopyThreshold = 32 << 10
+
 func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) error {
 	if pkt == nil {
 		return errors.New(errors.CodeInvalidArgument, "envelope5 cannot write nil packet").
@@ -106,6 +125,20 @@ func (Framer) WritePacket(w io.Writer, pkt *transport.Packet, maxBytes int) erro
 		return errors.Newf(errors.CodeResourceExhausted,
 			"envelope5 frame size %d exceeds uint32 limit", n).
 			WithDomain(errors.DomainProtocol)
+	}
+	if n > largeFrameCopyThreshold {
+		var hdr [5]byte
+		hdr[0] = pkt.Flags
+		binary.BigEndian.PutUint32(hdr[1:5], uint32(n))
+		if err := writeAll(w, hdr[:]); err != nil {
+			return errors.Wrap(errors.CodeUnavailable, "failed writing envelope5 header", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		if err := writeAll(w, pkt.Payload); err != nil {
+			return errors.Wrap(errors.CodeUnavailable, "failed writing envelope5 payload", err).
+				WithDomain(errors.DomainProtocol)
+		}
+		return nil
 	}
 	frame := make([]byte, 5+n)
 	frame[0] = pkt.Flags

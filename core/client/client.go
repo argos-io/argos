@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/url"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -242,12 +243,15 @@ func New(opts ...Option) *Client {
 		}
 	}
 	if len(c.localLogical) > 0 {
+		sort.SliceStable(c.localLogical, func(i, j int) bool { return c.localLogical[i].Priority < c.localLogical[j].Priority })
 		c.logicalChain.Append(c.localLogical...)
 	}
 	if len(c.localAttempt) > 0 {
+		sort.SliceStable(c.localAttempt, func(i, j int) bool { return c.localAttempt[i].Priority < c.localAttempt[j].Priority })
 		c.attemptChain.Append(c.localAttempt...)
 	}
 	if len(c.localPacket) > 0 {
+		sort.SliceStable(c.localPacket, func(i, j int) bool { return c.localPacket[i].Priority < c.localPacket[j].Priority })
 		c.packetFilters.Append(c.localPacket...)
 	}
 	return c
@@ -477,6 +481,12 @@ func (s *clientLockedWriteStream) WriteTrailers(trailers message.Metadata) error
 	return s.PacketStream.WriteTrailers(trailers)
 }
 
+func (s *clientLockedWriteStream) CloseWrite() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.CloseWrite()
+}
+
 func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, ep naming.Endpoint) (*message.Envelope, error) {
 	start := time.Now()
 	if env != nil && env.Meta.Get(message.MetaDeadline) != "" {
@@ -551,7 +561,9 @@ func (c *Client) doSingleAttemptWithEndpoint(ctx context.Context, env *message.E
 		}
 	}
 	if env.Pattern == message.PatternOneWay {
-		_ = ps.CloseWrite()
+		if !c.transport.IsSingleSession() && reqPkt.Attrs["argos.keep_open"] != "true" {
+			_ = ps.CloseWrite()
+		}
 		c.selector.Report(naming.Feedback{Endpoint: ep, Latency: time.Since(start)})
 		return nil, nil
 	}
@@ -640,7 +652,8 @@ func (c *Client) DoStream(ctx context.Context, service, method string, meta mess
 // metrics, breakers, …) stays active for the whole stream lifetime and the
 // underlying PacketStream is released when the caller invokes Close (or
 // CloseStream), when ctx is cancelled, or when Recv returns a terminal error
-// (including io.EOF). Callers should always Close the stream when done.
+// (including io.EOF for ServerStream, or after CloseSend on Client/Bidi streams).
+// Callers should always Close the stream when done.
 func (c *Client) OpenStream(ctx context.Context, service, method string, meta message.Metadata, opts ...CallOption) (pipeline.Stream, error) {
 	if c == nil || c.transport == nil || c.protocol == nil {
 		return nil, errors.New(errors.CodeInvalidArgument, "client requires non-nil transport and protocol")
@@ -649,17 +662,41 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 	finished := make(chan struct{})
 	var (
 		delivered atomic.Pointer[openedStream]
+		runErrMu  sync.Mutex
 		runErr    error
 	)
+	getRunErr := func() error {
+		runErrMu.Lock()
+		defer runErrMu.Unlock()
+		return runErr
+	}
+	var explicitFullDuplex bool
+	if len(opts) > 0 {
+		var cc callConfig
+		for _, opt := range opts {
+			if opt != nil {
+				opt(&cc)
+			}
+		}
+		explicitFullDuplex = cc.pattern == message.PatternBidiStream ||
+			cc.pattern == message.PatternClientStream ||
+			(cc.streamSpec != nil && cc.streamSpec.Operation != nil &&
+				(pipeline.MessagePattern(cc.streamSpec.Operation.Pattern) == message.PatternBidiStream ||
+					pipeline.MessagePattern(cc.streamSpec.Operation.Pattern) == message.PatternClientStream))
+	}
 	go func() {
 		defer close(finished)
-		runErr = c.runStream(ctx, service, method, meta, func(sctx context.Context, s pipeline.Stream) error {
+		err := c.runStream(ctx, service, method, meta, func(sctx context.Context, s pipeline.Stream) error {
 			if prev := delivered.Load(); prev != nil {
 				// A retrying Filter re-entered after the stream was handed out:
 				// never re-deliver, surface the original terminal state.
 				return detachedErr(prev.terminalErr())
 			}
-			st := &openedStream{Stream: s, release: make(chan struct{}), finished: finished}
+			fullDuplex := explicitFullDuplex
+			if ci, ok := pipeline.CallInfoFromContext(sctx); ok && ci.Operation != nil {
+				fullDuplex = ci.Pattern == message.PatternBidiStream || ci.Pattern == message.PatternClientStream
+			}
+			st := &openedStream{Stream: s, fullDuplex: fullDuplex, release: make(chan struct{}), finished: finished, getRunErr: getRunErr}
 			delivered.Store(st)
 			ready <- st
 			select {
@@ -669,6 +706,9 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 			}
 			return detachedErr(st.terminalErr())
 		}, opts...)
+		runErrMu.Lock()
+		runErr = err
+		runErrMu.Unlock()
 	}()
 	select {
 	case st := <-ready:
@@ -677,10 +717,11 @@ func (c *Client) OpenStream(ctx context.Context, service, method string, meta me
 		if st := delivered.Load(); st != nil {
 			return st, nil
 		}
-		if runErr == nil {
-			runErr = errors.New(errors.CodeInternal, "stream chain completed without opening a stream")
+		err := getRunErr()
+		if err == nil {
+			err = errors.New(errors.CodeInternal, "stream chain completed without opening a stream")
 		}
-		return nil, runErr
+		return nil, err
 	}
 }
 
@@ -706,11 +747,14 @@ func CloseStream(s pipeline.Stream) error {
 // Filter chain goroutine parked until the stream terminates.
 type openedStream struct {
 	pipeline.Stream
-	release  chan struct{}
-	finished <-chan struct{}
-	once     sync.Once
-	mu       sync.Mutex
-	err      error
+	fullDuplex bool
+	release    chan struct{}
+	finished   <-chan struct{}
+	getRunErr  func() error
+	once       sync.Once
+	mu         sync.Mutex
+	err        error
+	sendDone   atomic.Bool
 }
 
 func (o *openedStream) terminate(err error) {
@@ -728,13 +772,33 @@ func (o *openedStream) terminalErr() error {
 	return o.err
 }
 
-// Recv releases the stream lifecycle on any terminal error (io.EOF included).
+func (o *openedStream) CloseSend() error {
+	err := o.Stream.CloseSend()
+	o.sendDone.Store(true)
+	return err
+}
+
+// Recv releases the stream lifecycle on any non-EOF error, on io.EOF for
+// non-full-duplex streams (and untyped OpenStream calls), or on io.EOF after
+// CloseSend for declared Client/Bidi streams.
 func (o *openedStream) Recv() (*message.Envelope, error) {
+	select {
+	case <-o.release:
+		if term := o.terminalErr(); term != nil {
+			return nil, term
+		}
+	default:
+	}
 	env, err := o.Stream.Recv()
 	if err != nil {
 		if err == io.EOF {
-			o.terminate(nil)
+			if !o.fullDuplex || o.sendDone.Load() {
+				o.terminate(nil)
+			}
 		} else {
+			if term := o.terminalErr(); term != nil {
+				return nil, term
+			}
 			o.terminate(err)
 		}
 	}
@@ -742,10 +806,13 @@ func (o *openedStream) Recv() (*message.Envelope, error) {
 }
 
 // Close ends the stream, waits for the Filter chain to unwind and the
-// underlying PacketStream to be closed. It is idempotent.
+// underlying PacketStream to be closed, and returns any terminal runStream error.
 func (o *openedStream) Close() error {
 	o.terminate(nil)
 	<-o.finished
+	if o.getRunErr != nil {
+		return o.getRunErr()
+	}
 	return nil
 }
 
@@ -796,14 +863,16 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 	logicalCtx := pipeline.WithCallInfo(ctx, logicalInfo)
 	lcs := &lazyClientStream{
 		fallbackCtx:  logicalCtx,
-		fallbackMeta: mergedMeta,
+		fallbackMeta: mergedMeta.Clone(),
 	}
 
 	var attemptCounter atomic.Int32
 	logicalEntry := func(lCtx context.Context, s pipeline.Stream) error {
 		n := int(attemptCounter.Add(1))
-		attemptMeta := s.Meta().Clone()
-		if len(attemptMeta) == 0 {
+		// Always seed outbound attempt metadata from Logical-stage outbound meta
+		// (never from a previous failed attempt's inbound response headers).
+		attemptMeta := lcs.outboundMetaCopy()
+		if attemptMeta == nil {
 			attemptMeta = mergedMeta.Clone()
 		}
 		if attemptMeta.Get(message.MetaDeadline) != "" {
@@ -823,83 +892,79 @@ func (c *Client) runStream(ctx context.Context, service, method string, meta mes
 		start := time.Now()
 		attemptEnv := env.Clone()
 		attemptEnv.Meta = attemptMeta.Clone()
-		head := transport.StreamHead{
-			Path:    attemptEnv.FullMethod(),
-			Headers: attemptMeta.Clone(),
-		}
-		if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
-			if spec.Operation.HTTP.Method != "" {
-				head.Method = spec.Operation.HTTP.Method
-			}
-			if spec.Operation.HTTP.Path != "" {
-				head.Path = spec.Operation.HTTP.Path
-			}
-		}
-		if head.Method == "" {
-			head.Method = "POST"
-		}
-		if shp, ok := c.protocol.Codec().(codec.StreamHeadPreparer); ok {
-			if err := shp.PrepareStreamHead(lCtx, attemptEnv, spec, c.protocol.CodecRegistry(), &head); err != nil {
-				return err
-			}
-		}
-		ps, err := c.openAttemptStreamWithHead(lCtx, ep, head)
-		if err != nil {
-			err = ctxAwareErr(lCtx, err)
-			c.selector.Report(naming.Feedback{
-				Endpoint:  ep,
-				Latency:   time.Since(start),
-				Err:       err,
-				Retryable: errors.IsRetryable(err),
-			})
-			return err
-		}
-		stopOuterWatch := context.AfterFunc(lCtx, func() { _ = ps.Close() })
-		defer func() {
-			stopOuterWatch()
-			_ = ps.Close()
-		}()
-
-		var session message.SessionView
-		if hs := c.protocol.Handshaker(); hs != nil {
-			session, err = hs.ClientHandshake(lCtx, ps)
-			if err != nil {
-				err = ctxAwareErr(lCtx, err)
-				c.selector.Report(naming.Feedback{
-					Endpoint:  ep,
-					Latency:   time.Since(start),
-					Err:       err,
-					Retryable: errors.IsRetryable(err),
-				})
-				return err
-			}
-		}
 
 		epCopy := ep.Clone()
 		attemptInfo := buildClientCallInfo(pipeline.StageClientAttempt, c.protocol.Name(), attemptEnv, spec, &epCopy, n)
 		attemptCtx := pipeline.WithCallInfo(lCtx, attemptInfo)
 
-		attemptState := &clientAttemptStream{
-			ctx:     attemptCtx,
-			ps:      ps,
-			codec:   c.protocol.Codec(),
-			reg:     c.protocol.CodecRegistry(),
-			spec:    spec,
-			session: session,
-			control: c.protocol.ControlHandler(),
+		// Per-attempt outbound metadata stream: StageClientAttempt interceptors
+		// read/mutate outMeta safely BEFORE dial without blocking on HTTP response
+		// headers, and injected headers (traceparent, deadline, auth) hit the wire.
+		attemptOut := &clientAttemptOutboundStream{
+			Stream:  s,
+			lcs:     lcs,
+			outCtx:  attemptCtx,
+			outMeta: attemptMeta,
 		}
-		lcs.attach(attemptState)
 
-		attemptStream := pipeline.WithStreamContext(s, attemptCtx)
+		// Dial and handshake execute INSIDE c.attemptChain.WrapStream so circuit
+		// breakers / rate limiters reject before opening sockets and observe dial errors.
 		wrappedAttempt := c.attemptChain.WrapStream(attemptInfo, func(sCtx context.Context, sw pipeline.Stream) error {
-			attemptState.setContext(sCtx)
-			if sCtx != lCtx {
-				stopInnerWatch := context.AfterFunc(sCtx, func() { _ = ps.Close() })
-				defer stopInnerWatch()
+			dialMeta := attemptOut.outMeta.Clone()
+			dialEnv := env.Clone()
+			dialEnv.Meta = dialMeta.Clone()
+			head := transport.StreamHead{
+				Path:    dialEnv.FullMethod(),
+				Headers: dialMeta,
 			}
+			if spec != nil && spec.Operation != nil && spec.Operation.HTTP != nil {
+				if spec.Operation.HTTP.Method != "" {
+					head.Method = spec.Operation.HTTP.Method
+				}
+				if spec.Operation.HTTP.Path != "" {
+					head.Path = spec.Operation.HTTP.Path
+				}
+			}
+			if head.Method == "" {
+				head.Method = "POST"
+			}
+			if shp, ok := c.protocol.Codec().(codec.StreamHeadPreparer); ok {
+				if err := shp.PrepareStreamHead(sCtx, dialEnv, spec, c.protocol.CodecRegistry(), &head); err != nil {
+					return err
+				}
+			}
+			ps, err := c.openAttemptStreamWithHead(sCtx, ep, head)
+			if err != nil {
+				return ctxAwareErr(sCtx, err)
+			}
+			stopWatch := context.AfterFunc(sCtx, func() { _ = ps.Close() })
+			defer func() {
+				stopWatch()
+				_ = ps.Close()
+			}()
+
+			var session message.SessionView
+			if hs := c.protocol.Handshaker(); hs != nil {
+				session, err = hs.ClientHandshake(sCtx, ps)
+				if err != nil {
+					return ctxAwareErr(sCtx, err)
+				}
+			}
+
+			attemptState := &clientAttemptStream{
+				ctx:     sCtx,
+				ps:      ps,
+				codec:   c.protocol.Codec(),
+				reg:     c.protocol.CodecRegistry(),
+				spec:    spec,
+				session: session,
+				control: c.protocol.ControlHandler(),
+			}
+			lcs.attach(attemptState)
+			defer lcs.detach(attemptState)
 			return fn(sCtx, sw)
 		})
-		runErr := wrappedAttempt(attemptCtx, attemptStream)
+		runErr := wrappedAttempt(attemptCtx, attemptOut)
 
 		c.selector.Report(naming.Feedback{
 			Endpoint:  ep,
@@ -991,13 +1056,13 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 		ps  transport.PacketStream
 		err error
 	)
+	reg := c.protocol.CodecRegistry()
 	if framer == nil {
 		ps, err = c.transport.OpenPacketStream(ctx, target, head)
 	} else {
 		var bs transport.ByteStream
 		bs, err = c.transport.OpenByteStream(ctx, target, head)
 		if err == nil {
-			reg := c.protocol.CodecRegistry()
 			ps = transport.Frame(bs, framer, reg.EffectiveMaxRecvSize(), reg.EffectiveMaxSendSize())
 		}
 	}
@@ -1005,7 +1070,8 @@ func (c *Client) openAttemptStreamWithHead(ctx context.Context, ep naming.Endpoi
 		return nil, err
 	}
 	ps = c.packetFilters.WrapPacketStream(ps, c.protocol.Name(), ep.Address, "")
-	return transport.LimitRecv(ps, c.protocol.CodecRegistry().EffectiveMaxRecvSize()), nil
+	ps = transport.LimitSend(ps, reg.EffectiveMaxSendSize())
+	return transport.LimitRecv(ps, reg.EffectiveMaxRecvSize()), nil
 }
 
 type clientAttemptStream struct {
@@ -1035,6 +1101,26 @@ func (a *clientAttemptStream) currentCtx() context.Context {
 	return a.ctx
 }
 
+type clientAttemptOutboundStream struct {
+	pipeline.Stream
+	lcs     *lazyClientStream
+	outCtx  context.Context
+	outMeta message.Metadata
+}
+
+func (s *clientAttemptOutboundStream) Context() context.Context {
+	if s.lcs != nil {
+		if st := s.lcs.active.Load(); st != nil {
+			return st.currentCtx()
+		}
+	}
+	return s.outCtx
+}
+
+func (s *clientAttemptOutboundStream) Meta() message.Metadata {
+	return s.outMeta
+}
+
 type lazyClientStream struct {
 	active       atomic.Pointer[clientAttemptStream]
 	fallbackCtx  context.Context
@@ -1045,6 +1131,14 @@ func (s *lazyClientStream) attach(st *clientAttemptStream) {
 	s.active.Store(st)
 }
 
+func (s *lazyClientStream) detach(st *clientAttemptStream) {
+	s.active.CompareAndSwap(st, nil)
+}
+
+func (s *lazyClientStream) outboundMetaCopy() message.Metadata {
+	return s.fallbackMeta.Clone()
+}
+
 func (s *lazyClientStream) Context() context.Context {
 	if st := s.active.Load(); st != nil {
 		return st.currentCtx()
@@ -1053,9 +1147,6 @@ func (s *lazyClientStream) Context() context.Context {
 }
 
 func (s *lazyClientStream) Meta() message.Metadata {
-	if st := s.active.Load(); st != nil && st.ps != nil {
-		return st.ps.Head().Headers
-	}
 	return s.fallbackMeta
 }
 

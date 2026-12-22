@@ -52,6 +52,51 @@ type Meter interface {
 	UpDown(name string, delta int64, attrs ...Attr)
 }
 
+// ContextMeter is an optional extension of Meter that accepts a context.Context
+// so implementations (such as OTel) can associate active trace exemplars with metrics.
+type ContextMeter interface {
+	Meter
+	CounterContext(ctx context.Context, name string, delta int64, attrs ...Attr)
+	HistogramContext(ctx context.Context, name string, value float64, attrs ...Attr)
+	UpDownContext(ctx context.Context, name string, delta int64, attrs ...Attr)
+}
+
+// RecordCounter records a counter delta using ContextMeter when supported by m.
+func RecordCounter(ctx context.Context, m Meter, name string, delta int64, attrs ...Attr) {
+	if m == nil {
+		return
+	}
+	if cm, ok := m.(ContextMeter); ok {
+		cm.CounterContext(ctx, name, delta, attrs...)
+		return
+	}
+	m.Counter(name, delta, attrs...)
+}
+
+// RecordHistogram records a histogram value using ContextMeter when supported by m.
+func RecordHistogram(ctx context.Context, m Meter, name string, value float64, attrs ...Attr) {
+	if m == nil {
+		return
+	}
+	if cm, ok := m.(ContextMeter); ok {
+		cm.HistogramContext(ctx, name, value, attrs...)
+		return
+	}
+	m.Histogram(name, value, attrs...)
+}
+
+// RecordUpDown records an up-down counter delta using ContextMeter when supported by m.
+func RecordUpDown(ctx context.Context, m Meter, name string, delta int64, attrs ...Attr) {
+	if m == nil {
+		return
+	}
+	if cm, ok := m.(ContextMeter); ok {
+		cm.UpDownContext(ctx, name, delta, attrs...)
+		return
+	}
+	m.UpDown(name, delta, attrs...)
+}
+
 // Propagator injects and extracts cross-process trace context headers.
 type Propagator interface {
 	Inject(ctx context.Context, carrier map[string][]string)

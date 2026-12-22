@@ -368,12 +368,16 @@ func (c *FilterChain) resolve(info CallInfo) []Interceptor {
 	if info.Operation != nil {
 		se = info.Operation.SideEffect
 	}
+	pat := info.Pattern
+	if pat == 0 && info.Operation != nil {
+		pat = MessagePattern(info.Operation.Pattern)
+	}
 	key := filterCacheKey{
 		stage:      info.Stage,
 		protocol:   strings.ToLower(strings.TrimSpace(info.Protocol)),
 		service:    strings.Trim(strings.TrimSpace(info.Service), "/"),
 		method:     strings.Trim(strings.TrimSpace(info.Method), "/"),
-		pattern:    info.Pattern,
+		pattern:    pat,
 		sideEffect: se,
 	}
 	if cached, ok := snap.cache.Load(key); ok {

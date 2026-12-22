@@ -208,6 +208,9 @@ func (o *Operation) IsToolExposed() bool {
 	if o.Tool.Exposed != nil {
 		return *o.Tool.Exposed
 	}
+	if o.Pattern == PatternServerStream {
+		return o.Tool.StreamMode == "collect_last" || o.Tool.StreamMode == "collect_array"
+	}
 	return o.Pattern == "" || o.Pattern == PatternUnary
 }
 
@@ -264,30 +267,35 @@ func cloneSpec(spec *OperationSpec) *OperationSpec {
 	return &cp
 }
 
-type routeBucket struct {
-	method string
-	depth  int
+type routeNode struct {
+	literals   map[string]*routeNode
+	paramChild *routeNode
+	route      *httpRoute
 }
 
 type httpRoute struct {
-	method   string
-	template string
-	segments []string
-	spec     *OperationSpec
-	literals int
+	method     string
+	template   string
+	segments   []string
+	paramNames []string // indexed by segment position for parameter segments
+	spec       *OperationSpec
+	literals   int
 }
 
 // Registry is a concurrency-safe runtime OperationLookup container owned by a Server or App.
 type Registry struct {
 	mu     sync.RWMutex
 	ops    map[string]*OperationSpec
-	routes map[routeBucket][]httpRoute
+	routes map[string]*routeNode
+	shapes map[string]map[string]*httpRoute // method -> routeShape -> route
 }
 
 // NewRegistry returns an isolated empty Operation registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		ops: make(map[string]*OperationSpec), routes: make(map[routeBucket][]httpRoute),
+		ops:    make(map[string]*OperationSpec),
+		routes: make(map[string]*routeNode),
+		shapes: make(map[string]map[string]*httpRoute),
 	}
 }
 
@@ -329,7 +337,8 @@ func (r *Registry) Register(spec *OperationSpec) error {
 		segs := splitPath(spec.Operation.HTTP.Path)
 		literals := 0
 		seenParams := make(map[string]struct{})
-		for _, s := range segs {
+		paramNames := make([]string, len(segs))
+		for i, s := range segs {
 			if strings.ContainsAny(s, "{}") {
 				if !isParamSegment(s) {
 					return fmt.Errorf("%w: malformed route parameter segment %q in %q", ErrInvalidSpec, s, spec.Operation.HTTP.Path)
@@ -342,16 +351,18 @@ func (r *Registry) Register(spec *OperationSpec) error {
 					return fmt.Errorf("%w: duplicate route parameter %q in %q", ErrInvalidSpec, paramName, spec.Operation.HTTP.Path)
 				}
 				seenParams[paramName] = struct{}{}
+				paramNames[i] = paramName
 			} else {
 				literals++
 			}
 		}
 		route = &httpRoute{
-			method:   method,
-			template: spec.Operation.HTTP.Path,
-			segments: segs,
-			spec:     spec,
-			literals: literals,
+			method:     method,
+			template:   spec.Operation.HTTP.Path,
+			segments:   segs,
+			paramNames: paramNames,
+			spec:       spec,
+			literals:   literals,
 		}
 	}
 
@@ -360,28 +371,48 @@ func (r *Registry) Register(spec *OperationSpec) error {
 	if _, exists := r.ops[key]; exists {
 		return fmt.Errorf("%w: %q", ErrDuplicateOperation, key)
 	}
+	var shape string
 	if route != nil {
-		shape := routeShape(route.segments)
-		for _, existing := range r.routes[routeBucket{route.method, len(route.segments)}] {
-			if existing.method == route.method && routeShape(existing.segments) == shape {
-				return fmt.Errorf("%w: %s %s conflicts with %s %s (%s)", ErrDuplicateRoute,
-					route.method, route.template, existing.method, existing.template,
-					existing.spec.Operation.FullMethod())
-			}
+		shape = routeShape(route.segments)
+		if existing, exists := r.shapes[route.method][shape]; exists {
+			return fmt.Errorf("%w: %s %s conflicts with %s %s (%s)", ErrDuplicateRoute,
+				route.method, route.template, existing.method, existing.template,
+				existing.spec.Operation.FullMethod())
 		}
 	}
 	r.ops[key] = spec
 
 	if route != nil {
-		bucket := routeBucket{route.method, len(route.segments)}
-		routes := r.routes[bucket]
-		pos := sort.Search(len(routes), func(i int) bool {
-			if routes[i].literals != route.literals {
-				return routes[i].literals < route.literals
+		if r.shapes[route.method] == nil {
+			r.shapes[route.method] = make(map[string]*httpRoute)
+		}
+		r.shapes[route.method][shape] = route
+
+		root := r.routes[route.method]
+		if root == nil {
+			root = &routeNode{}
+			r.routes[route.method] = root
+		}
+		cur := root
+		for _, s := range route.segments {
+			if isParamSegment(s) {
+				if cur.paramChild == nil {
+					cur.paramChild = &routeNode{}
+				}
+				cur = cur.paramChild
+			} else {
+				if cur.literals == nil {
+					cur.literals = make(map[string]*routeNode)
+				}
+				next := cur.literals[s]
+				if next == nil {
+					next = &routeNode{}
+					cur.literals[s] = next
+				}
+				cur = next
 			}
-			return routes[i].template > route.template
-		})
-		r.routes[bucket] = slices.Insert(routes, pos, *route)
+		}
+		cur.route = route
 	}
 	return nil
 }
@@ -413,21 +444,83 @@ func (r *Registry) LookupOperation(service, method string) (*OperationSpec, bool
 }
 
 // MatchHTTPRoute matches an incoming HTTP method and path against registered HTTP bindings.
+// At each segment position, exact literal matches take precedence over {param} matches
+// regardless of parameter names or registration order.
 func (r *Registry) MatchHTTPRoute(httpMethod, path string) (*OperationSpec, map[string]string, bool) {
 	if r == nil {
 		return nil, nil, false
 	}
 	method := strings.ToUpper(strings.TrimSpace(httpMethod))
-	pathSegs := splitPath(path)
+	trimmed := strings.Trim(path, "/")
 
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, rt := range r.routes[routeBucket{method, len(pathSegs)}] {
-		if params, ok := matchSegments(rt.segments, pathSegs); ok {
-			return cloneSpec(rt.spec), params, true
+	root := r.routes[method]
+	var rt *httpRoute
+	if root != nil {
+		if trimmed == "" {
+			rt = root.route
+		} else {
+			rt = matchTrie(root, trimmed)
 		}
 	}
-	return nil, nil, false
+	r.mu.RUnlock()
+	if rt == nil {
+		return nil, nil, false
+	}
+	var params map[string]string
+	if trimmed != "" && len(rt.paramNames) > 0 {
+		pos := 0
+		for _, pName := range rt.paramNames {
+			slash := strings.IndexByte(trimmed[pos:], '/')
+			var seg string
+			if slash < 0 {
+				seg = trimmed[pos:]
+				pos = len(trimmed)
+			} else {
+				seg = trimmed[pos : pos+slash]
+				pos += slash + 1
+			}
+			if pName != "" {
+				if params == nil {
+					params = make(map[string]string)
+				}
+				params[pName] = seg
+			}
+		}
+	}
+	return cloneSpec(rt.spec), params, true
+}
+
+func matchTrie(node *routeNode, rem string) *httpRoute {
+	slash := strings.IndexByte(rem, '/')
+	var seg, rest string
+	last := slash < 0
+	if last {
+		seg = rem
+	} else {
+		seg = rem[:slash]
+		rest = rem[slash+1:]
+	}
+	if node.literals != nil {
+		if child := node.literals[seg]; child != nil {
+			var found *httpRoute
+			if last {
+				found = child.route
+			} else {
+				found = matchTrie(child, rest)
+			}
+			if found != nil {
+				return found
+			}
+		}
+	}
+	if seg != "" && node.paramChild != nil {
+		if last {
+			return node.paramChild.route
+		}
+		return matchTrie(node.paramChild, rest)
+	}
+	return nil
 }
 
 // Operations returns a snapshot list of all registered OperationSpecs sorted by full method name.

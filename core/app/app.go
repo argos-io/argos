@@ -128,6 +128,9 @@ func WithServers(srvs ...*server.Server) Option {
 func WithClient(name string, cli *client.Client) Option {
 	return func(a *App) {
 		if cli != nil {
+			if prev, ok := a.clients[name]; ok && prev != cli {
+				delete(a.managedClients, prev)
+			}
 			a.clients[name] = cli
 		}
 	}
@@ -138,6 +141,9 @@ func WithClient(name string, cli *client.Client) Option {
 func WithManagedClient(name string, cli *client.Client) Option {
 	return func(a *App) {
 		if cli != nil {
+			if prev, ok := a.clients[name]; ok && prev != cli {
+				delete(a.managedClients, prev)
+			}
 			a.clients[name] = cli
 			a.managedClients[cli] = true
 		}
@@ -417,13 +423,36 @@ func (a *App) Start(ctx context.Context) error {
 	a.mu.Unlock()
 
 	stopCtx := context.WithoutCancel(ctx)
+	prevTelemetry := a.telemetry
 	var stoppable []plugin.Stopper
+	var stoppedList []any
+	isStopped := func(inst any) bool {
+		for _, s := range stoppedList {
+			if sameRuntimeInstance(s, inst) {
+				return true
+			}
+		}
+		return false
+	}
 	rollback := func(failed plugin.Instance) {
 		if st, ok := failed.(plugin.Stopper); ok {
 			_ = st.Stop(stopCtx)
+			stoppedList = append(stoppedList, failed)
 		}
 		for i := len(stoppable) - 1; i >= 0; i-- {
 			_ = stoppable[i].Stop(stopCtx)
+			stoppedList = append(stoppedList, stoppable[i])
+		}
+		a.mu.Lock()
+		curTel := a.telemetry
+		if !a.explicitTelemetry && curTel != nil && curTel != prevTelemetry {
+			a.telemetry = prevTelemetry
+			a.mu.Unlock()
+			if !isStopped(curTel) {
+				_ = curTel.Shutdown(stopCtx)
+			}
+		} else {
+			a.mu.Unlock()
 		}
 		a.mu.Lock()
 		a.order = nil
@@ -630,7 +659,7 @@ func (a *App) Reload(ctx context.Context, prepare func(draft *config.Store) erro
 			if !ok {
 				continue
 			}
-			prefix := strings.ToLower(configPrefix(desc))
+			prefix := strings.Trim(strings.ToLower(strings.TrimSpace(configPrefix(desc))), ".")
 			if !slices.ContainsFunc(changed, func(path string) bool { return path == prefix || strings.HasPrefix(path, prefix+".") }) {
 				continue
 			}
@@ -676,10 +705,17 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 	// 1. MarkNotReady
 	a.ready.Store(false)
 
-	var firstErr error
+	var (
+		errMu    sync.Mutex
+		firstErr error
+	)
 	recordErr := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = errors.From(err)
+		if err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = errors.From(err)
+			}
+			errMu.Unlock()
 		}
 	}
 
@@ -701,14 +737,25 @@ func (a *App) teardownLocked(ctx context.Context, graceful bool) error {
 		}
 	}
 
-	// 4. StopAccept & DrainInFlight
+	// 4. StopAccept & DrainInFlight across all servers concurrently
 	drainCtx := ctx
 	var cancelDrain context.CancelFunc
 	if a.drainTimeout > 0 {
 		drainCtx, cancelDrain = context.WithTimeout(ctx, a.drainTimeout)
 	}
-	for _, srv := range a.servers {
-		recordErr(srv.Drain(drainCtx))
+	if len(a.servers) == 1 {
+		recordErr(a.servers[0].Drain(drainCtx))
+	} else if len(a.servers) > 1 {
+		var drainWg sync.WaitGroup
+		drainWg.Add(len(a.servers))
+		for _, srv := range a.servers {
+			s := srv
+			go func() {
+				defer drainWg.Done()
+				recordErr(s.Drain(drainCtx))
+			}()
+		}
+		drainWg.Wait()
 	}
 	a.mu.Lock()
 	if a.cancelRun != nil {

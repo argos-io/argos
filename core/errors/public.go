@@ -44,9 +44,9 @@ func PublicMessage(code Code) string {
 }
 
 // IsOpaque reports whether errors with code carry server-internal text that
-// must not reach remote callers (UNKNOWN, INTERNAL, DATA_LOSS).
+// must not reach remote callers (UNKNOWN, INTERNAL, DATA_LOSS, or invalid codes).
 func IsOpaque(code Code) bool {
-	return code == CodeUnknown || code == CodeInternal || code == CodeDataLoss
+	return code == CodeOK || code == CodeUnknown || code == CodeInternal || code == CodeDataLoss || int(code) >= len(codeNames)
 }
 
 // Sanitize returns a copy of err that is safe to send over the wire:

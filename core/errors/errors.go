@@ -167,6 +167,11 @@ func From(err error) *Error {
 			// Typed-nil *Error stored in a non-nil error interface.
 			return New(CodeUnknown, "nil *errors.Error")
 		}
+		if ae.Code == CodeOK || int(ae.Code) >= len(codeNames) {
+			cp := ae.Clone()
+			cp.Code = CodeUnknown
+			return cp
+		}
 		return ae
 	}
 	switch {
@@ -300,7 +305,7 @@ func (e *Error) Is(target error) bool {
 		return false
 	}
 	t, ok := target.(*Error)
-	if !ok {
+	if !ok || t == nil {
 		return false
 	}
 	if e.Code != t.Code {

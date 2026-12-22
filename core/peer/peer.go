@@ -9,9 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
@@ -216,6 +219,7 @@ type Peer struct {
 	readyErr           error
 	logger             *slog.Logger
 	maxConnConcurrency int
+	state              atomic.Int32 // 0=new, 1=running, 2=stopped
 
 	exposeInternal bool
 }
@@ -242,12 +246,15 @@ func New(ps transport.PacketStream, proto protocol.Protocol, opts ...Option) *Pe
 		}
 	}
 	if len(p.localInbound) > 0 {
+		sort.SliceStable(p.localInbound, func(i, j int) bool { return p.localInbound[i].Priority < p.localInbound[j].Priority })
 		p.inboundChain.Append(p.localInbound...)
 	}
 	if len(p.localOutbound) > 0 {
+		sort.SliceStable(p.localOutbound, func(i, j int) bool { return p.localOutbound[i].Priority < p.localOutbound[j].Priority })
 		p.outboundChain.Append(p.localOutbound...)
 	}
 	if len(p.localPacket) > 0 {
+		sort.SliceStable(p.localPacket, func(i, j int) bool { return p.localPacket[i].Priority < p.localPacket[j].Priority })
 		p.packetFilters.Append(p.localPacket...)
 	}
 	return p
@@ -343,27 +350,50 @@ func (s *peerLockedWriteStream) WriteTrailers(trailers message.Metadata) error {
 	return s.PacketStream.WriteTrailers(trailers)
 }
 
+func (s *peerLockedWriteStream) CloseWrite() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PacketStream.CloseWrite()
+}
+
 // Run performs optional protocol handshake and processes inbound requests & correlated responses
 // until ctx cancels or ps closes/errors. Inbound handlers may run concurrently;
 // correlation matches responses, not handler execution or completion order.
-func (p *Peer) Run(ctx context.Context) error {
+func (p *Peer) Run(ctx context.Context) (retErr error) {
 	if p.ps == nil || p.proto == nil {
 		err := errors.New(errors.CodeInvalidArgument, "peer requires non-nil PacketStream and Protocol")
 		p.markReady(err)
 		return err
 	}
+	if !p.state.CompareAndSwap(0, 1) {
+		return errors.New(errors.CodeFailedPrecondition, "peer Run already active or completed")
+	}
+	defer func() {
+		p.state.Store(2)
+		closeErr := retErr
+		if closeErr == nil {
+			closeErr = errors.New(errors.CodeUnavailable, "peer stream closed").WithDomain(errors.DomainProtocol)
+		}
+		p.markReady(closeErr)
+		p.correlator.Close(closeErr)
+	}()
 
 	headPeer, headLocal := peerHeadAddrs(p.ps.Head())
-	p.ps = p.packetFilters.WrapPacketStream(p.ps, p.proto.Name(), headPeer, headLocal)
-	p.ps = transport.LimitRecv(p.ps, p.proto.CodecRegistry().EffectiveMaxRecvSize())
+	reg := p.proto.CodecRegistry()
+	ps := p.packetFilters.WrapPacketStream(p.ps, p.proto.Name(), headPeer, headLocal)
+	ps = transport.LimitSend(ps, reg.EffectiveMaxSendSize())
+	ps = transport.LimitRecv(ps, reg.EffectiveMaxRecvSize())
+	p.mu.Lock()
+	p.ps = ps
+	p.mu.Unlock()
 
 	// Framed streams block in the transport reader without observing ctx;
 	// closing the stream on cancellation honors Run's "until ctx cancels" contract
 	// across both handshake and message loop.
-	stopCancelWatch := context.AfterFunc(ctx, func() { _ = p.ps.Close() })
+	stopCancelWatch := context.AfterFunc(ctx, func() { _ = ps.Close() })
 	defer stopCancelWatch()
 
-	ctrlStream := &peerLockedWriteStream{PacketStream: p.ps, mu: &p.writeMu}
+	ctrlStream := &peerLockedWriteStream{PacketStream: ps, mu: &p.writeMu}
 
 	if hs := p.proto.Handshaker(); hs != nil {
 		var (
@@ -491,12 +521,13 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 	callInfo := p.buildCallInfo(pipeline.StagePeerOutbound, env, spec, sess)
 	callCtx := pipeline.WithCallInfo(ctx, callInfo)
 
-	// A caller-pinned correlation id is honored; otherwise every attempt
-	// (e.g. retries re-invoking base) gets a fresh id so a late reply to an
-	// abandoned attempt can never resolve a newer one.
+	// A caller-pinned correlation id is honored only on the first attempt so
+	// retries/hedging never reuse an abandoned correlation id.
 	pinnedCorrID := env.Meta.Get(HeaderCorrelationID)
+	var attemptSeq atomic.Int32
 
 	base := func(callCtx context.Context, reqEnv *message.Envelope) (*message.Envelope, error) {
+		attempt := attemptSeq.Add(1)
 		// Never mutate the caller's envelope metadata.
 		attemptEnv := reqEnv.Clone()
 		attemptEnv.Meta = message.EnsureMetadata(attemptEnv.Meta)
@@ -521,7 +552,10 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 			return nil, nil
 		}
 
-		corrID := pinnedCorrID
+		corrID := ""
+		if attempt == 1 {
+			corrID = pinnedCorrID
+		}
 		if corrID == "" {
 			corrID = fmt.Sprintf("p-%d", p.nextSeq.Add(1))
 		}
@@ -560,7 +594,10 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 		if err != nil {
 			return nil, err
 		}
-		respEnv, err := p.proto.Codec().DecodeResponse(callCtx, p.ps, respPkt, spec, p.proto.CodecRegistry())
+		p.mu.RLock()
+		curPS := p.ps
+		p.mu.RUnlock()
+		respEnv, err := p.proto.Codec().DecodeResponse(callCtx, curPS, respPkt, spec, p.proto.CodecRegistry())
 		if err != nil {
 			return nil, err
 		}
@@ -574,13 +611,36 @@ func (p *Peer) Invoke(ctx context.Context, env *message.Envelope, spec *contract
 	return chain(callCtx, env)
 }
 
+const maxPeerDeadline = 100 * 365 * 24 * time.Hour
+
+func applyPeerDeadlineMeta(ctx context.Context, meta message.Metadata) (context.Context, context.CancelFunc) {
+	raw := meta.Get(message.MetaDeadline)
+	if raw == "" {
+		return ctx, func() {}
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms < 0 {
+		return ctx, func() {}
+	}
+	if ms == 0 {
+		return context.WithTimeout(ctx, 0)
+	}
+	if ms > int64(maxPeerDeadline/time.Millisecond) {
+		ms = int64(maxPeerDeadline / time.Millisecond)
+	}
+	return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+}
+
 func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, corrID string) {
 	reg := p.proto.CodecRegistry()
 	sess := p.Session()
-	env, spec, decodeErr := p.proto.Codec().DecodeRequest(ctx, p.ps, pkt, p.contracts, reg)
+	p.mu.RLock()
+	curPS := p.ps
+	p.mu.RUnlock()
+	env, spec, decodeErr := p.proto.Codec().DecodeRequest(ctx, curPS, pkt, p.contracts, reg)
 	if env == nil {
 		env = &message.Envelope{Meta: message.Metadata{}}
-		if len(pkt.Headers) > 0 {
+		if pkt != nil && len(pkt.Headers) > 0 {
 			env.Meta = pkt.Headers.Clone()
 		}
 		if spec != nil && spec.Operation != nil {
@@ -589,9 +649,17 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 			env.Pattern = pipeline.MessagePattern(spec.Operation.Pattern)
 		}
 	}
+	// Strip wire correlation control headers so outbound callbacks cloning inEnv.Meta
+	// never accidentally pin the inbound correlation ID.
+	if env.Meta != nil {
+		env.Meta.Del(HeaderCorrelationID)
+		env.Meta.Del(HeaderFrameKind)
+	}
 	env.Session = sess
 	callInfo := p.buildCallInfo(pipeline.StagePeerInbound, env, spec, sess)
 	callCtx := pipeline.WithCallInfo(ctx, callInfo)
+	callCtx, cancelDl := applyPeerDeadlineMeta(callCtx, env.Meta)
+	defer cancelDl()
 
 	if decodeErr != nil {
 		wrapped := p.inboundChain.WrapUnary(callInfo, func(context.Context, *message.Envelope) (*message.Envelope, error) {
@@ -651,8 +719,11 @@ func peerHeadAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
 
 func (p *Peer) buildCallInfo(stage pipeline.Stage, env *message.Envelope, spec *contract.OperationSpec, sess message.SessionView) pipeline.CallInfo {
 	var peerAddr, localAddr string
-	if p.ps != nil {
-		peerAddr, localAddr = peerHeadAddrs(p.ps.Head())
+	p.mu.RLock()
+	curPS := p.ps
+	p.mu.RUnlock()
+	if curPS != nil {
+		peerAddr, localAddr = peerHeadAddrs(curPS.Head())
 	}
 	if sess != nil {
 		if r := sess.RemoteAddr(); r != "" {
@@ -700,9 +771,27 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 			respEnv.Meta.Set(HeaderCorrelationID, corrID)
 		}
 	}
-	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, p.wireErr(ctx, respErr), spec, p.proto.CodecRegistry())
-	if err != nil || pkt == nil {
-		return
+	reg := p.proto.CodecRegistry()
+	maxSend := reg.EffectiveMaxSendSize()
+	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, p.wireErr(ctx, respErr), spec, reg)
+	if err != nil || pkt == nil || len(pkt.Payload) > maxSend {
+		failure := errors.New(errors.CodeInternal, "peer response encoding failed").WithDomain(errors.DomainProtocol)
+		if err == nil && pkt != nil && len(pkt.Payload) > maxSend {
+			failure = errors.New(errors.CodeResourceExhausted, "peer response exceeds send limit").WithDomain(errors.DomainProtocol)
+		} else if err != nil {
+			failure = errors.Wrap(errors.CodeInternal, "peer response encoding failed", err).WithDomain(errors.DomainProtocol)
+		}
+		if p.logger != nil {
+			p.logger.Error("argos: peer response encoding failed", "code", failure.Code)
+		}
+		fallback := &message.Envelope{Meta: make(message.Metadata)}
+		if corrID != "" {
+			fallback.Meta.Set(HeaderCorrelationID, corrID)
+		}
+		pkt, err = p.proto.Codec().EncodeResponse(ctx, fallback, failure, spec, reg)
+		if err != nil || pkt == nil || len(pkt.Payload) > maxSend {
+			return
+		}
 	}
 	if pkt.Headers == nil {
 		pkt.Headers = make(message.Metadata)
@@ -711,7 +800,27 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 		pkt.Headers.Set(HeaderCorrelationID, corrID)
 	}
 	pkt.Headers.Set(HeaderFrameKind, KindResponse)
-	_ = p.writePacket(ctx, pkt)
+	if wErr := p.writePacket(ctx, pkt); wErr != nil {
+		if errors.CodeOf(wErr) == errors.CodeResourceExhausted {
+			fallback := &message.Envelope{Meta: make(message.Metadata)}
+			if corrID != "" {
+				fallback.Meta.Set(HeaderCorrelationID, corrID)
+			}
+			fbErr := errors.New(errors.CodeResourceExhausted, "peer response exceeds send limit").WithDomain(errors.DomainProtocol)
+			if fbPkt, encErr := p.proto.Codec().EncodeResponse(ctx, fallback, fbErr, spec, reg); encErr == nil && fbPkt != nil && len(fbPkt.Payload) <= maxSend {
+				if fbPkt.Headers == nil {
+					fbPkt.Headers = make(message.Metadata)
+				}
+				if corrID != "" {
+					fbPkt.Headers.Set(HeaderCorrelationID, corrID)
+				}
+				fbPkt.Headers.Set(HeaderFrameKind, KindResponse)
+				_ = p.writePacket(ctx, fbPkt)
+			}
+		} else if p.logger != nil {
+			p.logger.Error("argos: peer response write failed", "code", errors.CodeOf(wErr))
+		}
+	}
 }
 
 func (p *Peer) writePacket(ctx context.Context, pkt *transport.Packet) error {

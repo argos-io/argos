@@ -187,6 +187,50 @@ type StreamHeadPreparer interface {
 	PrepareStreamHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *Registry, head *transport.StreamHead) error
 }
 
+// ResolvedHead carries the Envelope and OperationSpec already decoded by
+// StreamHeadResolver so unary DecodeRequest can avoid duplicating header parsing.
+type ResolvedHead struct {
+	Env  *message.Envelope
+	Spec *contract.OperationSpec
+}
+
+type resolvedHeadKey struct{}
+
+// WithResolvedHead attaches a pre-resolved StreamHead result to ctx.
+func WithResolvedHead(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec) context.Context {
+	return context.WithValue(ctx, resolvedHeadKey{}, ResolvedHead{Env: env, Spec: spec})
+}
+
+// ResolvedHeadFromContext retrieves a pre-resolved StreamHead result if present.
+func ResolvedHeadFromContext(ctx context.Context) (ResolvedHead, bool) {
+	if ctx == nil {
+		return ResolvedHead{}, false
+	}
+	rh, ok := ctx.Value(resolvedHeadKey{}).(ResolvedHead)
+	return rh, ok && rh.Env != nil
+}
+
+type requestMetaKey struct{}
+
+// WithRequestMeta attaches cloned inbound request metadata to ctx so protocol
+// encoders (such as CloudEvents) can preserve reply_to/correlation headers even
+// for typed handlers that construct fresh response envelopes or return errors.
+func WithRequestMeta(ctx context.Context, meta message.Metadata) context.Context {
+	if len(meta) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, requestMetaKey{}, meta.Clone())
+}
+
+// RequestMetaFromContext retrieves cloned inbound request metadata from ctx, if present.
+func RequestMetaFromContext(ctx context.Context) (message.Metadata, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	m, ok := ctx.Value(requestMetaKey{}).(message.Metadata)
+	return m, ok && len(m) > 0
+}
+
 // IdentityCompressor performs no compression while enforcing maxDecompressedBytes bounds.
 type IdentityCompressor struct{}
 

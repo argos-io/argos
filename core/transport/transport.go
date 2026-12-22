@@ -252,6 +252,10 @@ func (f *framedPacketStream) ReadPacket(ctx context.Context) (*Packet, error) {
 			targetBS = &bufferedByteStream{ByteStream: f.bs, fps: f}
 		}
 		pkt, err = bsf.ReadByteStreamPacket(targetBS, f.maxRecvBytes)
+	} else if lr, hasLocked := f.bs.(lockedByteStream); hasLocked {
+		pkt, err = lr.WithLockedReader(func(r io.Reader) (*Packet, error) {
+			return f.framer.ReadPacket(r, f.maxRecvBytes)
+		})
 	} else {
 		pkt, err = f.framer.ReadPacket(f.readerLocked(), f.maxRecvBytes)
 	}
@@ -281,6 +285,8 @@ func (f *framedPacketStream) WritePacket(ctx context.Context, pkt *Packet) error
 
 // PeekByteStream performs a single bounded initial read on bs so a protocol Negotiator
 // can inspect wire magic bytes without consuming them from subsequent protocol readers.
+// It does not force waiting for 8 bytes so valid short frames (e.g. 3B NDJSON, 4B
+// length-prefixed empty frame, 5B envelope5 empty frame) negotiate immediately.
 func PeekByteStream(bs ByteStream, maxPeek int) (ByteStream, []byte, error) {
 	if bs == nil {
 		return nil, nil, errors.New(errors.CodeInvalidArgument, "cannot peek nil ByteStream")
@@ -293,29 +299,50 @@ func PeekByteStream(bs ByteStream, maxPeek int) (ByteStream, []byte, error) {
 		maxPeek = 64
 	}
 	buf := make([]byte, maxPeek)
-	minPeek := min(8, maxPeek)
-	n, err := io.ReadAtLeast(bs.Reader(), buf, minPeek)
+	n, err := bs.Reader().Read(buf)
 	if n == 0 && err != nil {
 		return bs, nil, err
 	}
 	peeked := slices.Clone(buf[:n])
 	head.PeekedBytes = peeked
+	peekBuf := bytes.NewReader(peeked)
 	wrapped := &peekedByteStream{
 		ByteStream: bs,
 		head:       head,
-		reader:     io.MultiReader(bytes.NewReader(peeked), bs.Reader()),
+		peekBuf:    peekBuf,
+		reader:     io.MultiReader(peekBuf, bs.Reader()),
 	}
 	return wrapped, peeked, nil
 }
 
 type peekedByteStream struct {
 	ByteStream
-	head   StreamHead
-	reader io.Reader
+	head    StreamHead
+	peekBuf *bytes.Reader
+	reader  io.Reader
 }
 
 func (p *peekedByteStream) Head() StreamHead  { return p.head.Clone() }
 func (p *peekedByteStream) Reader() io.Reader { return p.reader }
+
+func (p *peekedByteStream) ResponseReady() bool {
+	if ero, ok := p.ByteStream.(EarlyResponseObserver); ok {
+		return ero.ResponseReady()
+	}
+	return false
+}
+
+func (p *peekedByteStream) WithLockedReader(fn func(io.Reader) (*Packet, error)) (*Packet, error) {
+	if lr, ok := p.ByteStream.(lockedByteStream); ok {
+		return lr.WithLockedReader(func(r io.Reader) (*Packet, error) {
+			if p.peekBuf == nil || p.peekBuf.Len() == 0 {
+				return fn(r)
+			}
+			return fn(io.MultiReader(p.peekBuf, r))
+		})
+	}
+	return fn(p.reader)
+}
 
 // Target identifies a dial destination for a ClientTransport.
 type Target struct {

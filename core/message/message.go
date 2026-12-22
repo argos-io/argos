@@ -61,15 +61,25 @@ func EnsureMetadata(m Metadata) Metadata {
 }
 
 // Get returns the first value associated with the lowercase-normalized key.
+// If an exact lowercase match is absent (e.g. a mixed-case map literal), it
+// falls back to a case-insensitive scan.
 func (m Metadata) Get(key string) string {
 	if len(m) == 0 {
 		return ""
 	}
-	vals := m[strings.ToLower(key)]
-	if len(vals) == 0 {
-		return ""
+	lk := strings.ToLower(key)
+	if vals, ok := m[lk]; ok {
+		if len(vals) == 0 {
+			return ""
+		}
+		return vals[0]
 	}
-	return vals[0]
+	for k, vals := range m {
+		if strings.EqualFold(k, lk) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
 }
 
 // Values returns a copy of all values for the given key.
@@ -77,7 +87,16 @@ func (m Metadata) Values(key string) []string {
 	if len(m) == 0 {
 		return nil
 	}
-	return slices.Clone(m[strings.ToLower(key)])
+	lk := strings.ToLower(key)
+	if vals, ok := m[lk]; ok {
+		return slices.Clone(vals)
+	}
+	for k, vals := range m {
+		if strings.EqualFold(k, lk) {
+			return slices.Clone(vals)
+		}
+	}
+	return nil
 }
 
 // Set replaces all values for the given key.
@@ -102,17 +121,50 @@ func (m Metadata) Del(key string) {
 	if m == nil {
 		return
 	}
-	delete(m, strings.ToLower(key))
+	lk := strings.ToLower(key)
+	delete(m, lk)
+	for k := range m {
+		if strings.EqualFold(k, lk) {
+			delete(m, k)
+		}
+	}
 }
 
 // Clone returns a deep copy of Metadata with lowercase-normalized keys.
+// Keys that differ only in ASCII case are merged in sorted original-key order.
 func (m Metadata) Clone() Metadata {
 	if len(m) == 0 {
 		return make(Metadata)
 	}
 	out := make(Metadata, len(m))
+	var colliding map[string][]string
 	for k, vals := range m {
-		out[strings.ToLower(k)] = slices.Clone(vals)
+		lk := strings.ToLower(k)
+		if _, exists := out[lk]; !exists {
+			out[lk] = slices.Clone(vals)
+			continue
+		}
+		if colliding == nil {
+			colliding = make(map[string][]string)
+		}
+		colliding[lk] = nil
+	}
+	if len(colliding) == 0 {
+		return out
+	}
+	for k := range m {
+		lk := strings.ToLower(k)
+		if _, isCol := colliding[lk]; isCol {
+			colliding[lk] = append(colliding[lk], k)
+		}
+	}
+	for lk, keys := range colliding {
+		slices.Sort(keys)
+		var merged []string
+		for _, k := range keys {
+			merged = append(merged, m[k]...)
+		}
+		out[lk] = merged
 	}
 	return out
 }
@@ -142,6 +194,13 @@ type Delivery interface {
 	Nack(ctx context.Context, opts NackOptions) error
 	Extend(ctx context.Context, seconds int64) error
 	DeadLetter(ctx context.Context, reason error) error
+}
+
+// DrainReleaser is an optional Delivery extension implemented by MQ transports
+// to release an unadmitted message rejected during graceful Server.Drain without
+// counting toward redelivery limits, reordering to the tail, or dead-lettering.
+type DrainReleaser interface {
+	ReleaseOnDrain(ctx context.Context) error
 }
 
 // Envelope is the canonical unit passed through Client, Server, Peer, and pipeline interceptors.

@@ -27,6 +27,9 @@ type deliveryKey struct{}
 // DeferDelivery reserves the same handoff as calling DeferSettlement on the
 // envelope's DeferrableDelivery. Useful for generated and typed handlers.
 func DeferDelivery(ctx context.Context) (message.DeferredDelivery, error) {
+	if ctx == nil {
+		return nil, errors.New(errors.CodeUnimplemented, "no deferrable OneWay delivery on this call")
+	}
 	scope, ok := ctx.Value(deliveryKey{}).(*deliveryScope)
 	if !ok {
 		return nil, errors.New(errors.CodeUnimplemented, "no deferrable OneWay delivery on this call")
@@ -181,6 +184,7 @@ func (d *deferredDelivery) apply(ctx context.Context, op settlement, run func(co
 		return errors.From(err)
 	}
 	// After an ambiguous publish/commit failure, do not switch terminal actions.
+	prevAttempted := d.attempted
 	if op != unsettled {
 		if d.attempted != unsettled && d.attempted != op {
 			return errors.New(errors.CodeFailedPrecondition, "conflicting settlement attempt")
@@ -192,6 +196,11 @@ func (d *deferredDelivery) apply(ctx context.Context, op settlement, run func(co
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
 	if err := run(attempt); err != nil {
+		if op == deadLetter && prevAttempted == unsettled {
+			if code := errors.CodeOf(err); code == errors.CodeUnimplemented || code == errors.CodeFailedPrecondition {
+				d.attempted = prevAttempted
+			}
+		}
 		return errors.From(err)
 	}
 	if op != unsettled {

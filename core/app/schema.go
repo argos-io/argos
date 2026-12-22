@@ -29,6 +29,13 @@ func registerDescriptorFields(s *config.Store, desc *plugin.Descriptor, defaults
 	if !ok {
 		return
 	}
+	registerSchemaProps(s, prefix, props, config.MutabilityStatic, defaults, 0)
+}
+
+func registerSchemaProps(s *config.Store, prefix string, props map[string]any, inheritedMut config.Mutability, defaults bool, depth int) {
+	if depth > maxSchemaDepth {
+		return
+	}
 	keys := make([]string, 0, len(props))
 	for k := range props {
 		keys = append(keys, k)
@@ -51,12 +58,21 @@ func registerDescriptorFields(s *config.Store, desc *plugin.Descriptor, defaults
 		if v, ok := propMap["writeOnly"].(bool); ok && v {
 			sens = true
 		}
-		mut := config.MutabilityStatic
-		if propMap["x-mutability"] == "dynamic" {
-			mut = config.MutabilityDynamic
+		mut := inheritedMut
+		if mut == "" {
+			mut = config.MutabilityStatic
 		}
+		if rawMut, ok := propMap["x-mutability"].(string); ok {
+			switch rawMut {
+			case string(config.MutabilityDynamic):
+				mut = config.MutabilityDynamic
+			case string(config.MutabilityStatic):
+				mut = config.MutabilityStatic
+			}
+		}
+		fullPath := prefix + "." + k
 		field := config.FieldMeta{
-			Path:        prefix + "." + k,
+			Path:        fullPath,
 			Type:        typ,
 			Description: description,
 			Mutability:  mut,
@@ -68,6 +84,9 @@ func registerDescriptorFields(s *config.Store, desc *plugin.Descriptor, defaults
 		} else {
 			field.Default = nil
 			s.RegisterSchemaIfAbsent(field)
+		}
+		if subProps, ok := propMap["properties"].(map[string]any); ok && len(subProps) > 0 {
+			registerSchemaProps(s, fullPath, subProps, mut, defaults, depth+1)
 		}
 	}
 }

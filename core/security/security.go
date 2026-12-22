@@ -2,7 +2,10 @@
 // authentication/authorization interfaces, and PII redaction hooks.
 package security
 
-import "context"
+import (
+	"context"
+	"crypto/x509"
+)
 
 // PrincipalType classifies the authenticated caller entity.
 type PrincipalType string
@@ -24,6 +27,7 @@ type Identity struct {
 }
 
 type identityContextKey struct{}
+type peerCertContextKey struct{}
 
 // WithIdentity returns a child context carrying id.
 func WithIdentity(ctx context.Context, id *Identity) context.Context {
@@ -37,6 +41,23 @@ func IdentityFromContext(ctx context.Context) (*Identity, bool) {
 	}
 	id, ok := ctx.Value(identityContextKey{}).(*Identity)
 	return id, ok && id != nil
+}
+
+// WithPeerCert attaches a verified TLS peer leaf certificate to ctx.
+func WithPeerCert(ctx context.Context, cert *x509.Certificate) context.Context {
+	if cert == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, peerCertContextKey{}, cert)
+}
+
+// PeerCertFromContext retrieves a verified TLS peer leaf certificate from ctx, if present.
+func PeerCertFromContext(ctx context.Context) (*x509.Certificate, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	cert, ok := ctx.Value(peerCertContextKey{}).(*x509.Certificate)
+	return cert, ok && cert != nil
 }
 
 // Action describes the operation being authorized.

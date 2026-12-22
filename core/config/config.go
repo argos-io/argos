@@ -128,9 +128,11 @@ func NewMapDecoderChecked(data map[string]any) (Decoder, error) {
 }
 
 type layerValue struct {
-	value    any
-	source   SourceKind
-	location string
+	value      any
+	source     SourceKind
+	location   string
+	rawFlag    string
+	hasRawFlag bool
 }
 
 // Store holds layered configuration values with thread-safe lookup and atomic hot reload.
@@ -292,9 +294,38 @@ func (s *Store) registerSchema(onlyMissing bool, fields ...FieldMeta) {
 		f.Default = cloneConfigValue(f.Default)
 		s.schema[p] = f
 		if f.Default != nil {
-			s.defaults[p] = layerValue{value: cloneConfigValue(f.Default), source: SourceDefault, location: "code_default"}
+			s.setLayerFlattenedLocked(s.defaults, p, f.Default, SourceDefault, "code_default")
+		}
+		if lv, ok := s.flags[p]; ok && lv.hasRawFlag {
+			lv.value = s.coerceForPathLocked(p, lv.rawFlag)
+			s.flags[p] = lv
 		}
 	}
+}
+
+func (s *Store) setLayerFlattenedLocked(layer map[string]layerValue, p string, val any, src SourceKind, loc string) {
+	delete(layer, p)
+	prefixDot := p + "."
+	for k := range layer {
+		if strings.HasPrefix(k, prefixDot) {
+			delete(layer, k)
+		}
+	}
+	if m, ok := val.(map[string]any); ok {
+		if len(m) == 0 {
+			layer[p] = layerValue{value: map[string]any{}, source: src, location: loc}
+			return
+		}
+		flat := make(map[string]any, len(m))
+		if err := flattenMap(p, m, flat); err == nil {
+			for k, v := range flat {
+				nk := normalizePath(k)
+				layer[nk] = layerValue{value: cloneConfigValue(v), source: src, location: loc}
+			}
+			return
+		}
+	}
+	layer[p] = layerValue{value: cloneConfigValue(val), source: src, location: loc}
 }
 
 // SetDefault sets a lowest-precedence default value for path.
@@ -302,7 +333,7 @@ func (s *Store) SetDefault(path string, val any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := normalizePath(path)
-	s.defaults[p] = layerValue{value: cloneConfigValue(val), source: SourceDefault, location: "code_default"}
+	s.setLayerFlattenedLocked(s.defaults, p, val, SourceDefault, "code_default")
 }
 
 // SetOverride sets a highest-precedence explicit Go override for path.
@@ -310,7 +341,7 @@ func (s *Store) SetOverride(path string, val any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := normalizePath(path)
-	s.override[p] = layerValue{value: cloneConfigValue(val), source: SourceOverride, location: "code_override"}
+	s.setLayerFlattenedLocked(s.override, p, val, SourceOverride, "code_override")
 }
 
 // LoadBytes parses optional config bytes using parser and populates the file layer.
@@ -366,13 +397,17 @@ func (s *Store) LoadFile(parser Parser, path string) error {
 }
 
 // LoadFlags parses CLI arguments supporting repeatable `--set key.path=val` and registered flag aliases.
-// Returns the optional `--config` path if supplied.
+// Returns the optional `--config` path if supplied. On error, s.flags is left unchanged.
 func (s *Store) LoadFlags(args []string) (configPath string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	staged := make(map[string]layerValue)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			break
+		}
 		if !strings.HasPrefix(arg, "--") {
 			continue
 		}
@@ -403,10 +438,12 @@ func (s *Store) LoadFlags(args []string) (configPath string, err error) {
 					WithRemediation("Use --set dotted.key.path=value, e.g. --set server.listen=:8080.")
 			}
 			path := normalizePath(k)
-			s.flags[path] = layerValue{
-				value:    s.coerceForPathLocked(path, rawVal),
-				source:   SourceFlag,
-				location: "--set " + path,
+			staged[path] = layerValue{
+				value:      s.coerceForPathLocked(path, rawVal),
+				source:     SourceFlag,
+				location:   "--set " + path,
+				rawFlag:    rawVal,
+				hasRawFlag: true,
 			}
 		default:
 			if path, ok := s.flagDefs[name]; ok {
@@ -417,13 +454,18 @@ func (s *Store) LoadFlags(args []string) (configPath string, err error) {
 					i++
 					val = args[i]
 				}
-				s.flags[path] = layerValue{
-					value:    s.coerceForPathLocked(path, val),
-					source:   SourceFlag,
-					location: "--" + name,
+				staged[path] = layerValue{
+					value:      s.coerceForPathLocked(path, val),
+					source:     SourceFlag,
+					location:   "--" + name,
+					rawFlag:    val,
+					hasRawFlag: true,
 				}
 			}
 		}
+	}
+	for k, v := range staged {
+		s.flags[k] = v
 	}
 	return configPath, nil
 }
@@ -465,7 +507,7 @@ func (s *Store) Decode(target any) error {
 
 // sensitiveNameParts are key-name fragments treated as secrets by Explain even
 // when no schema marks them Sensitive.
-var sensitiveNameParts = [...]string{"token", "password", "passwd", "secret", "credential", "private_key", "privatekey", "api_key", "apikey", "access_key", "hmac"}
+var sensitiveNameParts = [...]string{"token", "password", "passwd", "secret", "credential", "private_key", "privatekey", "api_key", "apikey", "access_key", "hmac", "authorization", "passphrase", "cookie"}
 
 // IsSensitiveName reports whether the last non-index segment of a config path
 // looks like a secret (token/password/secret/credential/…/key). Matching is
@@ -574,6 +616,34 @@ func (s *Store) redactNestedLocked(unindexedPath, indexedPath string, val any) a
 			} else {
 				tv[i] = s.redactNestedLocked(unindexedPath, iSub, elem)
 			}
+		}
+		return tv
+	case map[string]string:
+		for k := range tv {
+			nk := normalizePath(k)
+			uSub := nk
+			if unindexedPath != "" {
+				uSub = unindexedPath + "." + nk
+			}
+			iSub := nk
+			if indexedPath != "" {
+				iSub = indexedPath + "." + nk
+			}
+			if s.isPathSensitiveLocked(uSub) || s.isPathSensitiveLocked(iSub) || IsSensitiveName(k) {
+				tv[k] = "***REDACTED***"
+			}
+		}
+		return tv
+	case []map[string]string:
+		for i, elem := range tv {
+			if elem == nil {
+				continue
+			}
+			iSub := strconv.Itoa(i)
+			if indexedPath != "" {
+				iSub = indexedPath + "." + iSub
+			}
+			tv[i] = s.redactNestedLocked(unindexedPath, iSub, elem).(map[string]string)
 		}
 		return tv
 	case []map[string]any:
@@ -883,6 +953,20 @@ func flattenMap(prefix string, m map[string]any, out map[string]any) error {
 			full = prefix + "." + k
 		}
 		if sub, ok := v.(map[string]any); ok {
+			if len(sub) == 0 {
+				key := normalizePath(full)
+				if _, exists := out[key]; exists {
+					return errors.Newf(errors.CodeInvalidArgument, "duplicate configuration path %q", key)
+				}
+				out[key] = map[string]any{}
+				continue
+			}
+			key := normalizePath(full)
+			if existing, exists := out[key]; exists {
+				if _, isMap := existing.(map[string]any); !isMap {
+					return errors.Newf(errors.CodeInvalidArgument, "configuration path %q conflicts between scalar and object", key)
+				}
+			}
 			if err := flattenMap(full, sub, out); err != nil {
 				return err
 			}
@@ -890,6 +974,12 @@ func flattenMap(prefix string, m map[string]any, out map[string]any) error {
 			key := normalizePath(full)
 			if _, exists := out[key]; exists {
 				return errors.Newf(errors.CodeInvalidArgument, "duplicate configuration path %q", key)
+			}
+			childPrefix := key + "."
+			for existingKey := range out {
+				if strings.HasPrefix(existingKey, childPrefix) {
+					return errors.Newf(errors.CodeInvalidArgument, "configuration path %q conflicts between scalar and object", key)
+				}
 			}
 			out[key] = v
 		}
@@ -984,12 +1074,12 @@ func (d *storeDecoder) Int(key string, def int) int {
 		return int(n)
 	case float32:
 		f := float64(n)
-		if math.IsNaN(f) || math.IsInf(f, 0) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < float64(math.MinInt) || f >= math.Ldexp(1, strconv.IntSize-1) || math.Trunc(f) != f {
 			return def
 		}
 		return int(f)
 	case float64:
-		if math.IsNaN(n) || math.IsInf(n, 0) || n < float64(math.MinInt) || n > float64(math.MaxInt) {
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < float64(math.MinInt) || n >= math.Ldexp(1, strconv.IntSize-1) || math.Trunc(n) != n {
 			return def
 		}
 		return int(n)
@@ -1235,6 +1325,16 @@ func (d *storeDecoder) Decode(target any) error {
 	st.mu.RUnlock()
 	if buildErr != nil {
 		return buildErr
+	}
+	if root == nil && d.prefix != "" {
+		// No key exists at or under this prefix: leave caller-provided defaults untouched.
+		if _, hasExact := b.nodeSrc[""]; !hasExact {
+			rv := reflect.ValueOf(target)
+			if rv.Kind() != reflect.Pointer || rv.IsNil() {
+				return errors.New(errors.CodeInvalidArgument, "decode target must be a non-nil pointer")
+			}
+			return nil
+		}
 	}
 	if root == nil && d.prefix == "" {
 		root = map[string]any{}
