@@ -87,13 +87,13 @@
 ## 4. 安全与数据保护（Security）
 
 1. **传输加密与证书热轮转**：
-   - `plugin/security/mtls` 提供统一 TLS 1.3 配置与基于 `GetCertificate` / `GetConfigForClient` 及动态 Root CA 校验的证书无感热轮转，供 `tcp/tls`、`http`、`ws` 等全部传输插件共享。
+   - **`plugin/security/mtls`**：提供统一 TLS 1.3 配置与基于 `GetCertificate` / `GetConfigForClient` 及动态 Root CA 校验的证书无感热轮转，供 `tcp/tls`、`http`、`ws` 等全部传输插件共享；并提供 `ServerInterceptor` 从 `security.PeerCertFromContext(ctx)` 读取已校验对端叶证书注入 `security.Identity`（`PrincipalService`）。
 2. **主体模型（`security.Identity`）**：
    - 严格通过 `context.Context` 传递，区分 **`PrincipalType`：`Human` / `Service` / `Agent`**，并携带 `SubjectID`、`Scopes`、`DelegatedBy`（当 Agent 代表某个人类用户发起委托调用时保留双主体审计上下文）。
 3. **插件化认证（AuthN）与细粒度授权（AuthZ）**：
-   - **`plugin/security/apikey`**：预哈希 SHA-256 常数时间校验 + 动态热轮转；默认**不信任**客户端自带的 `x-delegated-by` 委托头，仅在显式配置 `WithTrustedDelegationHeader(true)`（用于受信任网关后置）时才采纳。
-   - **`plugin/security/jwt`**：独立 `go.mod`，支持静态公钥与 RFC 7517 JWKS 自动刷新（内置刷新冷却 `WithJWKSRefreshCooldown` 与指数退避 `WithJWKSFailureBackoff` 防击穿）；支持显式 `HS*` 与 `RS*/ES*/EdDSA` 算法白名单校验、Token 长度上限与 JWK `alg` 绑定；配置热更新严格校验证书/密钥/时长合法性。
-   - **`plugin/security/rbac`**：支持基于路径/角色及 IR 语义注解授权；**默认遵循安全优先的 Fail-Closed 策略（规则集为空时默认拒绝 `PermissionDenied`，仅在显式开启 `WithAllowEmptyRules(true)` 时才放行并输出 `Warn` 告警）**；针对 `PrincipalAgent` 主体实行**保守破坏性保护**——不仅 `side_effect == destructive`，连未显式声明 `side_effect` 且 `idempotent == false` 的操作也视为潜在破坏性操作，必须显式授权并通过 `WithAgentApprovalHook` 审批钩子。
+   - **`plugin/security/apikey`**：预哈希 SHA-256 常数时间校验 + 动态热轮转（`Reload` 基于 `baseOpts` 全量重建以即时吊销已移除 Key）；默认**不信任**客户端自带的 `x-delegated-by` 委托头，仅在显式配置 `WithTrustedDelegationHeader(true)`（用于受信任网关后置）时才采纳。
+   - **`plugin/security/jwt`**：独立 `go.mod`，使用隔离 `&http.Transport{Proxy: proxy}`（零 `http.DefaultTransport`），支持静态公钥与 RFC 7517 JWKS 自动刷新（内置 `context.WithoutCancel` 解耦、刷新冷却 `WithJWKSRefreshCooldown` 与指数退避 `WithJWKSFailureBackoff` 防击穿）；支持显式 `HS*` 与 `RS*/ES*/EdDSA` 算法白名单校验、Token 长度上限与 JWK `alg` 绑定；配置热更新严格校验证书/密钥/时长合法性。
+   - **`plugin/security/rbac`**：支持基于路径/角色及 IR 语义注解授权；**默认遵循安全优先的 Fail-Closed 策略（规则集为空时默认拒绝 `PermissionDenied`，即使显式开启 `WithAllowEmptyRules(true)` 仍对全部主体 `Anonymous`/`Human`/`Service`/`Agent` 拒绝 `SideEffectDestructive` 操作并输出 `Warn` 告警）**；针对 `PrincipalAgent` 主体实行**保守破坏性保护**——不仅 `side_effect == destructive`，连未显式声明 `side_effect` 且 `idempotent == false` 的操作也视为潜在破坏性操作，必须显式授权并通过 `WithAgentApprovalHook` 审批钩子。`Reload` 基于 `baseOpts` 全量重建以即时撤销已删除规则。
 4. **基于 DSL 与安全边界的自动脱敏（PII Redaction & Error Hygiene）**：
-   - 凡在 DSL/IR 中标注 `sensitive = true` 的字段，`plugin/security/redact` 确保其在结构化日志、OTel Span 属性、错误 `Detail.Debug`、以及 `argostest` 流量录制文件中 100% 脱敏掩码。
-   - `core/server` 与 `core/peer` 在线级错误出口默认通过 `errors.Sanitize` 清理 `CodeInternal`/`CodeUnknown`/`CodeDataLoss` 的内部详情与原始 `Detail.Debug`（开发调试可显式开启 `WithExposeInternalErrors(true)`）。
+   - 凡在 DSL/IR 中标注 `sensitive = true` 的字段，`plugin/security/redact` 确保其在结构化日志（含敏感 `WithGroup` 子树全量掩码与 `error` 属性脱敏）、OTel Span 属性、错误 `Detail.Debug`、以及 `argostest` 流量录制文件（含 JSON 字节载荷 `UseNumber` 保留精度）中 100% 脱敏掩码。
+   - `core/server` 与 `core/peer` 在线级错误出口默认通过 `errors.Sanitize` 清理 `CodeOK`/`CodeInternal`/`CodeUnknown`/`CodeDataLoss` 及越界错误码的内部详情与原始 `Detail.Debug`（开发调试可显式开启 `WithExposeInternalErrors(true)`）。

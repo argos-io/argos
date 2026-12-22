@@ -22,7 +22,7 @@
 1. **全仓零环境变量依赖**
    - 移除 `core/config` 的 `SourceEnv` 与 `Store.LoadEnv`；固定配置优先级更新为：`Code Defaults < Optional YAML (--config) < CLI Flags (--set / flags) < Explicit Go Overrides`（同步修订 [ADR-0005](0005-zero-config-first-and-single-yaml-format.md)）。
    - `cmd/argos`（`config explain`）与 `examples/multiprotocol` 不再读取 `os.Environ()`。
-   - `plugin/naming/k8s` 不再读取 `KUBERNETES_SERVICE_HOST/PORT`（未显式指定 `APIServer` 时默认使用集群标准 DNS `https://kubernetes.default.svc`，保留 ServiceAccount 文件读取）；`k8s` 与 `etcd` 克隆 `http.DefaultTransport` 时将 `Proxy` 显式置 `nil` 并提供 `WithProxy(...)`。
+   - `plugin/naming/k8s` 不再读取 `KUBERNETES_SERVICE_HOST/PORT`（未显式指定 `APIServer` 时默认使用集群标准 DNS `https://kubernetes.default.svc`，保留 ServiceAccount 文件读取）；`k8s`、`etcd`、`jwt` 与 `ws` 不再克隆 `http.DefaultTransport`，统一构造隔离的 `&http.Transport{Proxy: nil, ...}` 并支持显式 `WithProxy(...)`（已按 [ADR-0014](0014-security-hardening-and-broker-test-isolation.md) 彻底移除 `http.DefaultTransport` 引用）。
    - `plugin/telemetry/otel` 总是显式传入 `Sampler`（默认 `ParentBased(AlwaysSample)`）、常量构造的 `SpanLimits`（不调用读 env 的 `sdktrace.NewSpanLimits()`）与 `BatchSpanProcessor` 默认参数，避免隐式读取 `OTEL_*`。
 
 2. **严格 Duration 解析、活视图 Reload 句柄与传递依赖拉起**
@@ -32,7 +32,7 @@
 
 3. **Agent 保守安全边界与 RBAC 告警**
    - `core/contract` 新增 `(*Operation).IsPotentiallyDestructiveForAgent()`：`SideEffectDestructive` 恒返回 `true`；未声明 `SideEffect`（`""`）且未标注 `Idempotent: true` 的操作同样视为可能破坏性。`schema/ir`、`plugin/codec/mcp`（`destructiveHint`）与 `plugin/security/rbac`（`PrincipalAgent` 审批门禁，配合 `security.Action.Idempotent`）统一执行该规则。
-   - `plugin/security/rbac` 规则为空时保持放行（Agent 破坏性保护仍生效），并在构造时通过可注入 `WithLogger` 输出一次 `Warn` 告警。
+   - `plugin/security/rbac` 默认 Fail-Closed（空规则拒绝）；若显式开启 `WithAllowEmptyRules(true)`，按 [ADR-0014](0014-security-hardening-and-broker-test-isolation.md) 修订：对**全部主体**（`Anonymous`/`Human`/`Service`/`Agent`）仍拒绝 `SideEffectDestructive`，并在构造时通过可注入 `WithLogger` 输出一次 `Warn` 告警。
 
 4. **治理窗口与有界内存**
    - `plugin/governance/breaker` 升级为分桶滑动窗口（`Buckets`，默认 `10` 桶）；`breaker` 与 `ratelimit`（新增 `AllowKey` / `Policy.KeyFunc`）的按 key 映射均增加 LRU 上限（`MaxKeys` 默认 `10_000`）与空闲 TTL 淘汰（`IdleTTL` 默认 `10m`），且绝不淘汰冷却期内的 `Open` / 在途 `HalfOpen` 熔断器或在途 `inFlight > 0` 的限流桶。

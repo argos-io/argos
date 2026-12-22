@@ -27,7 +27,7 @@ const (
 	KindSerializer   Kind = "serializer"
 	KindCompressor   Kind = "compressor"
 	KindInterceptor  Kind = "interceptor"
-	KindFilter       Kind = "filter"
+	KindFilter       Kind = KindInterceptor
 	KindRegistry     Kind = "registry"
 	KindRouter       Kind = "router"
 	KindLoadBalancer Kind = "loadbalancer"
@@ -137,7 +137,7 @@ flowchart TD
 ### 3.1 核心原则
 
 1. **零配置文件一等公民与零环境变量依赖**：框架与全仓插件在没有任何配置文件、且**不读取任何进程环境变量**（无 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*` 隐式依赖，详见 [ADR-0010](adr/0010-zero-env-config-governance-and-protocol-security.md)）的情况下，仅靠内置合理默认值 + Go Options / CLI 执行参数即可完整确定地启动与运行。
-2. **单一可选配置文件格式**：全仓仅约定 **YAML**（`.yaml` / `.yml`）作为唯一可选配置文件格式，解析器隔离在独立模块 `plugin/config/yaml/` 中（强制 16 MiB `MaxConfigSize` 上限并拒绝多文档 `---` 流）。`core/config` 保持 **100% 标准库零第三方依赖**，负责树状路径索引、类型转换、CLI Flag/`--set` 解析、Schema 校验与来源追踪。
+2. **单一可选配置文件格式**：全仓仅约定 **YAML**（`.yaml` / `.yml`）作为唯一可选配置文件格式，解析器隔离在独立模块 `plugin/config/yaml/` 中（强制 16 MiB `MaxConfigSize` 上限、拒绝多文档 `---` 流，并对 YAML Alias 展开实施 `200_000` 节点上限保护以防御 Billion Laughs）。`core/config` 保持 **100% 标准库零第三方依赖**，负责树状路径索引、类型转换、CLI Flag/`--set` 解析、Schema 校验（支持递归注册嵌套 `properties` 与 `mutability`）与来源追踪。
 3. **显式参数覆盖灵活性与严格时长校验**：
    - 常用顶层 CLI 快捷参数（如 `--listen`、`--log-level`、`--otel-endpoint`、`--config`）；
    - 通用点路径覆盖参数 **`--set key.path=value`**（可重复指定，支持 `filters.server[0].config.qps=100` 等数组索引路径、嵌套映射与布尔/时长解析，受 `MaxListIndex=1024` 保护防稀疏数组 OOM）；

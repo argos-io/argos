@@ -70,13 +70,13 @@ flowchart TD
 | 层级 | 包路径 | 核心职责 | 允许依赖的包 |
 | :- | :--- | :--- | :--- |
 | **L0** | `core/errors` | 16 个规范错误码（对齐 gRPC/Connect）、`Domain`、`Detail{Type, Value, Debug}` | 仅 Go 标准库 |
-| **L0** | `core/message` | `Pattern`、`Metadata`、`Envelope`、`Delivery`、`SessionView`（只读视图） | 仅 Go 标准库 |
-| **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec` | 仅 Go 标准库 |
-| **L0** | `core/security` | `Identity`（`Human`/`Service`/`Agent`）与 `Context` 存取辅助、RBAC/Redact 接口 | 仅 Go 标准库 |
+| **L0** | `core/message` | `Pattern`、`Metadata`、`Envelope`、`Delivery`、`DrainReleaser`、`SessionView`（只读视图） | 仅 Go 标准库 |
+| **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec`（基数树 HTTP 路由匹配） | 仅 Go 标准库 |
+| **L0** | `core/security` | `Identity`（`Human`/`Service`/`Agent`）与 `Context` 存取辅助（含 `WithPeerCert`/`PeerCertFromContext`）、RBAC/Redact 接口 | 仅 Go 标准库 |
 | **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 覆盖（零环境变量层）、严格 `Duration` 单位解析、敏感路径掩码与 `Source` 溯源 | L0 |
-| **L1** | `core/telemetry` | 极简可观测钩子与 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
+| **L1** | `core/telemetry` | 极简可观测钩子、`Meter` 与可选 `ContextMeter`（`Record*` 辅助）及 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
 | **L1** | `core/naming` | `Endpoint`、`Registry`、`Router`、`LoadBalancer`、`Selector` 接口 | L0 |
-| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`/`ByteStreamFramer`、`EarlyResponseObserver`、`Frame()` 与 `LimitRecv()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
+| **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`/`ByteStreamFramer`、`EarlyResponseObserver`、`Frame()`、`LimitRecv()` 与 `LimitSend()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
 | **L2** | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`EnvelopeCodec`、`Registry`（含大小上限保护） | L0 (`errors`, `message`, `contract`), L2 (`transport`) |
 | **L2** | `core/pipeline` | `Handler`、`Stream`、`Interceptor`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter`、`WithStreamContext` | L0 (`errors`, `message`, `contract`), L1 (`naming`) |
 | **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`envelope5`、`binmeta` | L0–L2 |

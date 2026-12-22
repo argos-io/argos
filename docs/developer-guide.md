@@ -77,7 +77,7 @@ go run ./cmd/argos gen --input ./proto/echo.proto --out ./gen/echov1 --pkg echov
    mcpProto.BindServer(srv)
    ```
 2. **Protobuf 服务的预设组装**：若请求/响应为 `protoc-gen-go` 生成的 `proto.Message`，请使用 [`plugin/codec/proto`](../plugin/codec/proto/proto.go) 提供的预设函数 `protocodec.NewGRPCProtocol()`、`protocodec.NewGRPCWebProtocol()` 与 `protocodec.NewConnectProtocol()`，自动激活 `proto` 二进制与严格遵循 Proto3 JSON 规范的 `protojson`。
-3. **明文 HTTP/2（`h2c`）Client 配置**：原生 gRPC 客户端走非 TLS 端口时，须显式开启 `httptransport.WithClientOptions` → `httptransport.NewClientTransport(httptransport.WithForceH2C(true))`。
+3. **明文 HTTP/2（`h2c`）Client 配置**：原生 gRPC 客户端走非 TLS 端口时，须显式开启 `httptransport.NewClientTransport(httptransport.WithForceH2C(true))`。
 
 ---
 

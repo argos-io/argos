@@ -49,9 +49,11 @@ flowchart LR
    - 消息结构体由标准 `protoc-gen-go` 生成 `.pb.go`（实现 `google.golang.org/protobuf/proto.Message`，完整保留 `oneof`、Unknown Fields 与 Well-Known Types 语义）；
    - `argos gen`（通过 `--external-types` 参数）围绕这些外部消息类型生成 Argos Service/Client Stub、零反射 `ParamBinder`、`Validator`、Canonical IR 与 `tools.manifest.json`，与 `plugin/codec/proto` 无缝衔接。
 2. **零依赖轻量模式（JSON Schema / 纯 HTTP-JSON / MCP / 自定义二进制）**：
-   - 无需安装 `protoc` 时，`argos gen` 直接从 `.proto` 或 JSON Schema 生成零第三方依赖的纯 Go 结构体，并配套生成 Stub、`ParamBinder`、`Validator` 与 `tools.manifest.json`。
+   - 无需安装 `protoc` 时，`argos gen` 直接从 `.proto` 或 JSON Schema 生成零第三方依赖的纯 Go 结构体，并配套生成 Stub、`ParamBinder`、`Validator` 与 `tools.manifest.json`；
+   - 仅对 Proto3 `optional` 与 JSON Schema 可空类型（如 `type: ["string", "null"]`）以及消息字段生成 `*T` 指针；仅对 `validate.required == true` 字段移除 `,omitempty`，值类型数值/布尔零值（`0`/`false`）不触发必填失败；
+   - 多文件同包代码生成时按文件前缀导出 `<Prefix>ContractDocument()`（使用 `sync.OnceValue` 缓存）并在检测到同包兄弟 `.gen.go` 时自动去重未加前缀的 `ContractDocument()` 与 `Empty`。
 3. **多文件 `.proto` `import` 解析与内置 Well-Known Types（WKT）**：
-   - `schema.LoadFile(path, schema.LoadOptions{ImportPaths})`（对应 CLI `-I` / `--import-path` 可重复参数）原生支持多文件 `import`、`import public`（传递类型可见性）与 `import weak`，内置导入环路检测；
+   - `schema.LoadFile(path, schema.LoadOptions{ImportPaths})`（对应 CLI `-I` / `--import-path` 可重复参数，强制 16 MiB 单文件上限）原生支持多文件 `import`、`import public`（仅传递 `public` 导入可见性）与 `import weak`，支持跳过 `extend` 块并内置导入环路检测；
    - 内置全套 18 个 `google.protobuf.*` Well-Known Types（`Timestamp`、`Duration`、`Empty`、`Struct`、`Value`、`ListValue`、`Any`、`FieldMask` 与 9 个 Wrapper 类型），在零依赖模式下直接投影为对应 JSON Schema 2020-12（如 `date-time`、开放对象、标量包装）与纯标准库 Go 类型，在 `--external-types` 模式下自动绑定 `google.golang.org/protobuf/types/known/*` 标准包。
 
 ---
@@ -65,7 +67,7 @@ flowchart LR
    - 同时生成标准的 `inputSchema`（JSON Schema Draft 2020-12）与可选 `outputSchema`；若操作未显式声明 `side_effect` 且非幂等（`!idempotent`），Tool 注解保守标注 `destructiveHint: true`（由 [`Operation.IsPotentiallyDestructiveForAgent`](../core/contract/contract.go) 统一判定）。
 2. **`ServerStream` / `ClientStream` / `BidiStream` / `OneWay` 操作**：
    - **默认不自动暴露为同步 Agent Tool（`tool.exposed = false`）**，避免模型调用流式/异步长连接接口时语义阻塞或结果截断；
-   - 若确实需要让 Agent 调用，必须显式声明投影适配器注解（例如：ServerStream 声明 `tool.stream_mode = "collect_last" | "collect_array"` 并配置上限，或 `OneWay` 声明为“提交即返回任务/消息 ID”的异步工具）。
+   - `ServerStream` 若显式声明 `tool.stream_mode = "collect_last" | "collect_array"`（`plugin/codec/mcp` 原生提供有界同步聚合适配器，默认上限 `tool.max_items = 1024` 且受 `EffectiveMaxRecvSize()` 累计字节限制），则自动暴露为同步 Agent Tool；`OneWay` 或其他流式操作仍须显式配置异步/聚合适配器。
 3. **Agent 友好的结构化错误（Remediation Hint）**：
    - 当校验失败或业务拒绝时，`*errors.Error` 自动序列化为面向模型自愈的结构化错误输出：包含稳定 `code`、`retryable`、`retry_after` 与可行动的 `remediation` 提示（例如 `"字段 currency 必须为 ISO-4217 三位大写字母，如 USD"`），使 Agent 能在下一轮直接修正参数而无需猜测。
 
