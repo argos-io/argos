@@ -32,6 +32,14 @@ func checkWorkspaceDeps(ctx context.Context, root string) error {
 	if err = json.Unmarshal(data, &ws); err != nil {
 		return err
 	}
+	stdlibMods := map[string]bool{
+		"core":              true,
+		"plugin":            true,
+		"testing/argostest": true,
+		"schema":            true,
+		"plugin/naming/k8s": true,
+		"plugin/naming/etcd": true,
+	}
 	checked := false
 	for _, use := range ws.Use {
 		dir := filepath.Clean(use.DiskPath)
@@ -44,7 +52,8 @@ func checkWorkspaceDeps(ctx context.Context, root string) error {
 		if !filepath.IsLocal(dir) {
 			return fmt.Errorf("workspace module outside doctor root: %s", dir)
 		}
-		if filepath.ToSlash(dir) == "test/interop" {
+		slashDir := filepath.ToSlash(dir)
+		if slashDir == "test/interop" {
 			continue
 		}
 		// Run from each module so this works both in workspace mode
@@ -59,6 +68,23 @@ func checkWorkspaceDeps(ctx context.Context, root string) error {
 		for _, pkg := range strings.Fields(string(data)) {
 			if isForbiddenRPCWrapper(pkg) {
 				return fmt.Errorf("forbidden dependency in %s: %s", dir, pkg)
+			}
+			if isForbiddenBrokerTestDep(pkg) {
+				return fmt.Errorf("forbidden embedded broker test dependency in %s: %s", dir, pkg)
+			}
+		}
+		if stdlibMods[slashDir] {
+			cmd = exec.CommandContext(ctx, "go", "list", "-f", `{{range .Deps}}{{println .}}{{end}}`, "-mod=readonly", "./...")
+			cmd.Dir = filepath.Join(root, dir)
+			depOut, err := cmd.Output()
+			if err != nil {
+				return fmt.Errorf("resolve transitive deps in %s: %w", dir, err)
+			}
+			for _, pkg := range strings.Fields(string(depOut)) {
+				firstSeg, _, _ := strings.Cut(pkg, "/")
+				if strings.Contains(firstSeg, ".") && !isArgosInternalModule(pkg) {
+					return fmt.Errorf("forbidden transitive third-party dependency in stdlib module %s: %s", dir, pkg)
+				}
 			}
 		}
 	}

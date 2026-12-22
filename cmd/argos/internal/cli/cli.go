@@ -221,8 +221,14 @@ func runInit(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options
 
 	pkg := strings.ReplaceAll(strings.ReplaceAll(name, "-", "_"), ".", "_")
 	goMod := fmt.Sprintf("module %s\n\ngo 1.27\n\nrequire (\n\tgithub.com/argos-io/argos/core v0.0.0\n\tgithub.com/argos-io/argos/plugin v0.0.0\n)\n", mod)
+	goPkgOpt := fmt.Sprintf("%s/proto;%sv1", mod, pkg)
+	if layout == "ddd" {
+		goPkgOpt = fmt.Sprintf("%s/api/proto/%s/v1;%sv1", mod, pkg, pkg)
+	}
 	protoSrc := fmt.Sprintf(`syntax = "proto3";
 package %s.v1;
+
+option go_package = %q;
 
 message PingReq {
   string message = 1 [(argos.validate) = { required: true }];
@@ -239,7 +245,7 @@ service EchoService {
     option (argos.side_effect) = "read_only";
   }
 }
-`, pkg)
+`, pkg, goPkgOpt)
 
 	var files map[string]string
 	if layout == "ddd" {
@@ -619,10 +625,18 @@ func runGen(args []string, stdout, stderr io.Writer, jsonOut bool, opts Options)
 	if base == "" {
 		b := filepath.Base(input)
 		base = strings.TrimSuffix(b, filepath.Ext(b))
+	} else if !filepath.IsLocal(base) || base != filepath.Base(base) || strings.ContainsAny(base, `/\`) || base == "." || base == ".." {
+		return emit(stdout, stderr, jsonOut, "gen", ExitUsageOrConfig, nil, []Diag{{
+			Severity:    "error",
+			Code:        "INVALID_BASE",
+			Message:     fmt.Sprintf("invalid --base %q: must be a single filename without path separators or '..'", base),
+			Remediation: "Pass a simple basename such as --base=orders.",
+		}})
 	}
 	out, err := codegen.Generate(s, codegen.Options{
 		PackageName:   flags["pkg"],
 		BaseName:      base,
+		OutDir:        outDir,
 		DocVersion:    firstNonEmpty(flags["version"], "1.0.0"),
 		ExternalTypes: externalTypes,
 	})
@@ -787,7 +801,9 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 			}})
 		}
 		var remote any
-		if err := json.Unmarshal(raw, &remote); err != nil {
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.UseNumber()
+		if err := dec.Decode(&remote); err != nil {
 			return emit(stdout, stderr, jsonOut, "inspect", ExitCallError, nil, []Diag{{
 				Severity: "error", Code: "DECODE_ERROR", Message: err.Error(),
 			}})
@@ -809,6 +825,10 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 	if loadDiag != nil {
 		return emit(stdout, stderr, jsonOut, "inspect", loadCode, nil, []Diag{*loadDiag})
 	}
+	vDiags := validate.Schema(s)
+	if validate.HasErrors(vDiags) {
+		return emit(stdout, stderr, jsonOut, "inspect", ExitValidation, nil, toCLIDiags(vDiags))
+	}
 	doc := s.ToContractDocument("1.0.0")
 	toolsRaw, _ := ir.GenerateToolsManifest(doc)
 	var tools ir.ToolsManifest
@@ -817,7 +837,7 @@ func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer, js
 	return emit(stdout, stderr, jsonOut, "inspect", ExitOK, map[string]any{
 		"contract": doc,
 		"tools":    tools.Tools,
-	}, nil)
+	}, toCLIDiags(vDiags))
 }
 
 func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonOut bool) int {
@@ -853,14 +873,27 @@ func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonO
 	}
 
 	var bodyObj any
-	if err := json.Unmarshal([]byte(rawData), &bodyObj); err != nil {
+	dec := json.NewDecoder(strings.NewReader(rawData))
+	dec.UseNumber()
+	if err := dec.Decode(&bodyObj); err != nil {
 		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{{
 			Severity: "error", Code: "INVALID_JSON", Message: err.Error(),
 		}})
 	}
 
 	isHTTPS := false
-	if protoName != "binary" {
+	binaryNetwork := "tcp"
+	if protoName == "binary" {
+		lowerAddr := strings.ToLower(addr)
+		switch {
+		case strings.HasPrefix(lowerAddr, "unix://"):
+			binaryNetwork = "unix"
+			addr = addr[len("unix://"):]
+		case strings.HasPrefix(lowerAddr, "tcp://"):
+			binaryNetwork = "tcp"
+			addr = addr[len("tcp://"):]
+		}
+	} else {
 		lowerAddr := strings.ToLower(addr)
 		switch {
 		case strings.HasPrefix(lowerAddr, "https://"):
@@ -900,7 +933,7 @@ func runCall(ctx context.Context, args []string, stdout, stderr io.Writer, jsonO
 		tr = httptransport.NewClientTransport(httpOpts...)
 		proto = mcp.NewStreamableHTTPProtocol()
 	case "binary":
-		tr = tcptransport.NewClientTransport("tcp")
+		tr = tcptransport.NewClientTransport(binaryNetwork)
 		proto = binary.NewProtocol()
 	default:
 		return emit(stdout, stderr, jsonOut, "call", ExitUsageOrConfig, nil, []Diag{{
@@ -1137,6 +1170,19 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 		failed = true
 		diags = append(diags, Diag{Severity: "error", Code: "SCAN_FAILED", Message: scan.readErr.Error()})
 	}
+	if scan.goModCount == 0 {
+		failed = true
+		checks["workspace_non_empty"] = false
+		diags = append(diags, Diag{
+			Severity:    "error",
+			Code:        "EMPTY_WORKSPACE",
+			Path:        root,
+			Message:     "no go.mod files found under doctor root",
+			Remediation: "Pass --root pointing to a Go repository or workspace.",
+		})
+	} else {
+		checks["workspace_non_empty"] = true
+	}
 	if len(scan.syntaxErrors) > 0 {
 		failed = true
 		checks["go_syntax"] = "fail"
@@ -1156,7 +1202,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 		checks["zero_framework_wrappers"] = false
 		diags = append(diags, Diag{Severity: "error", Code: "DEPENDENCY_GRAPH_FAILED", Message: err.Error()})
 	} else {
-		checks["zero_framework_wrappers"] = len(scan.wrapperHits) == 0 && scan.readErr == nil
+		checks["zero_framework_wrappers"] = len(scan.wrapperHits) == 0 && len(scan.brokerHits) == 0 && scan.readErr == nil
 	}
 	if len(scan.wrapperHits) > 0 {
 		failed = true
@@ -1167,6 +1213,32 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, jso
 				Path:        hit,
 				Message:     "forbidden dependency or import of google.golang.org/grpc or connectrpc.com/connect outside test/interop",
 				Remediation: "Assemble gRPC and Connect natively using Argos core primitives.",
+			})
+		}
+	}
+	if len(scan.brokerHits) > 0 {
+		failed = true
+		for _, hit := range scan.brokerHits {
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "BROKER_TEST_DEP_FORBIDDEN",
+				Path:        hit,
+				Message:     "forbidden embedded broker test dependency (nats-server/v2 or kfake) outside test/interop",
+				Remediation: "Move embedded broker tests into test/interop/{nats,kafka}.",
+			})
+		}
+	}
+
+	checks["zero_runtime_singletons"] = len(scan.globalViolations) == 0
+	if len(scan.globalViolations) > 0 {
+		failed = true
+		for _, gv := range scan.globalViolations {
+			diags = append(diags, Diag{
+				Severity:    "error",
+				Code:        "RUNTIME_GLOBAL_SINGLETON_FORBIDDEN",
+				Path:        gv.path,
+				Message:     fmt.Sprintf("mutable package-level runtime global %q is forbidden", gv.name),
+				Remediation: "Scope runtime state explicitly to an *app.App container or plugin instance struct.",
 			})
 		}
 	}
@@ -1898,13 +1970,21 @@ type dddViolation struct {
 	imp  string
 }
 
+type globalViolation struct {
+	path string
+	name string
+}
+
 type workspaceScan struct {
-	readErr       error
-	syntaxErrors  []syntaxViolation
-	wrapperHits   []string
-	envViolations []envViolation
-	dddFound      bool
-	dddViolations []dddViolation
+	readErr          error
+	goModCount       int
+	syntaxErrors     []syntaxViolation
+	wrapperHits      []string
+	brokerHits       []string
+	globalViolations []globalViolation
+	envViolations    []envViolation
+	dddFound         bool
+	dddViolations    []dddViolation
 }
 
 func isForbiddenRPCWrapper(modOrImport string) bool {
@@ -1912,6 +1992,69 @@ func isForbiddenRPCWrapper(modOrImport string) bool {
 		strings.HasPrefix(modOrImport, "google.golang.org/grpc/") ||
 		modOrImport == "connectrpc.com/connect" ||
 		strings.HasPrefix(modOrImport, "connectrpc.com/connect/")
+}
+
+func isForbiddenBrokerTestDep(modOrImport string) bool {
+	return modOrImport == "github.com/nats-io/nats-server/v2" ||
+		strings.HasPrefix(modOrImport, "github.com/nats-io/nats-server/v2/") ||
+		modOrImport == "github.com/twmb/franz-go/pkg/kfake" ||
+		strings.HasPrefix(modOrImport, "github.com/twmb/franz-go/pkg/kfake/")
+}
+
+func isMutableGlobalType(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.ChanType:
+		return true
+	case *ast.StarExpr:
+		return isMutableGlobalType(t.X)
+	case *ast.SelectorExpr:
+		if pkg, ok := t.X.(*ast.Ident); ok {
+			switch pkg.Name {
+			case "sync":
+				switch t.Sel.Name {
+				case "Mutex", "RWMutex", "Map", "Pool", "Once":
+					return true
+				}
+			case "atomic":
+				return true
+			case "http":
+				switch t.Sel.Name {
+				case "Client", "Server", "Transport":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isMutableGlobalInit(name string, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		if fn, ok := e.Fun.(*ast.Ident); ok && (fn.Name == "make" || fn.Name == "new") {
+			return true
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			if cl, ok := e.X.(*ast.CompositeLit); ok {
+				if isMutableGlobalType(cl.Type) {
+					return true
+				}
+				lower := strings.ToLower(name)
+				if strings.HasPrefix(lower, "default") || strings.HasPrefix(lower, "global") {
+					return true
+				}
+			}
+		}
+	case *ast.CompositeLit:
+		if isMutableGlobalType(e.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanWorkspace(root string) workspaceScan {
@@ -1938,6 +2081,7 @@ func scanWorkspace(root string) workspaceScan {
 
 		base := filepath.Base(p)
 		if base == "go.mod" {
+			res.goModCount++
 			if inInterop {
 				return nil
 			}
@@ -1948,7 +2092,9 @@ func scanWorkspace(root string) workspaceScan {
 			for _, mod := range parseGoModRequires(string(raw)) {
 				if isForbiddenRPCWrapper(mod) {
 					res.wrapperHits = append(res.wrapperHits, relSlash)
-					break
+				}
+				if isForbiddenBrokerTestDep(mod) {
+					res.brokerHits = append(res.brokerHits, relSlash)
 				}
 			}
 			return nil
@@ -1972,8 +2118,9 @@ func scanWorkspace(root string) workspaceScan {
 			return nil
 		}
 
-		// Track imports for wrapper check, DDD check, and zero-env AST check.
+		// Track imports for wrapper check, broker test dep check, DDD check, and zero-env AST check.
 		wrapperFound := false
+		brokerFound := false
 		pkgAliases := make(map[string]string) // local ident -> canonical stdlib pkg ("os", "syscall", "net/http")
 		dotPkgs := make(map[string]bool)
 
@@ -1985,6 +2132,10 @@ func scanWorkspace(root string) workspaceScan {
 			if !inInterop && !wrapperFound && isForbiddenRPCWrapper(pathVal) {
 				res.wrapperHits = append(res.wrapperHits, relSlash)
 				wrapperFound = true
+			}
+			if !inInterop && !brokerFound && isForbiddenBrokerTestDep(pathVal) {
+				res.brokerHits = append(res.brokerHits, relSlash)
+				brokerFound = true
 			}
 			if isDDDFile && isForbiddenDomainImport(pathVal) {
 				res.dddViolations = append(res.dddViolations, dddViolation{
@@ -2006,6 +2157,37 @@ func scanWorkspace(root string) workspaceScan {
 					dotPkgs[pathVal] = true
 				} else if localName != "_" {
 					pkgAliases[localName] = pathVal
+				}
+			}
+		}
+
+		// Check zero mutable runtime package-level singletons in non-test runtime files.
+		if !inInterop && !strings.HasSuffix(relSlash, "_test.go") {
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, ident := range vs.Names {
+						if ident.Name == "_" {
+							continue
+						}
+						var initExpr ast.Expr
+						if i < len(vs.Values) {
+							initExpr = vs.Values[i]
+						}
+						if isMutableGlobalType(vs.Type) || isMutableGlobalInit(ident.Name, initExpr) {
+							res.globalViolations = append(res.globalViolations, globalViolation{
+								path: relSlash,
+								name: ident.Name,
+							})
+						}
+					}
 				}
 			}
 		}
@@ -2054,6 +2236,13 @@ func scanWorkspace(root string) workspaceScan {
 	})
 
 	sort.Strings(res.wrapperHits)
+	sort.Strings(res.brokerHits)
+	sort.Slice(res.globalViolations, func(i, j int) bool {
+		if res.globalViolations[i].path != res.globalViolations[j].path {
+			return res.globalViolations[i].path < res.globalViolations[j].path
+		}
+		return res.globalViolations[i].name < res.globalViolations[j].name
+	})
 	sort.Slice(res.syntaxErrors, func(i, j int) bool {
 		return res.syntaxErrors[i].path < res.syntaxErrors[j].path
 	})
@@ -2076,7 +2265,7 @@ func forbiddenEnvSymbol(pkgPath, ident string) (string, bool) {
 	switch pkgPath {
 	case "os":
 		switch ident {
-		case "Getenv", "LookupEnv", "Environ":
+		case "Getenv", "LookupEnv", "Environ", "ExpandEnv":
 			return "os." + ident, true
 		}
 	case "syscall":
@@ -2086,7 +2275,7 @@ func forbiddenEnvSymbol(pkgPath, ident string) (string, bool) {
 		}
 	case "net/http":
 		switch ident {
-		case "ProxyFromEnvironment", "DefaultClient":
+		case "ProxyFromEnvironment", "DefaultClient", "DefaultTransport", "Get", "Head", "Post", "PostForm":
 			return "http." + ident, true
 		}
 	}
@@ -2137,8 +2326,9 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 		if err := dec.Decode(&pkg); err != nil {
 			return err
 		}
+		isInternalPkg := pkg.ImportPath == "github.com/argos-io/argos/core/internal" || strings.HasPrefix(pkg.ImportPath, "github.com/argos-io/argos/core/internal/")
 		srcLvl, ok := levels[pkg.ImportPath]
-		if !ok {
+		if !ok && !isInternalPkg {
 			return fmt.Errorf("unregistered core package %s", pkg.ImportPath)
 		}
 
@@ -2154,6 +2344,12 @@ func verifyCoreDAG(ctx context.Context, root string) error {
 						return fmt.Errorf("external import %s forbidden in %s", imp, label)
 					}
 					continue
+				}
+				if imp == "github.com/argos-io/argos/core/internal" || strings.HasPrefix(imp, "github.com/argos-io/argos/core/internal/") {
+					continue
+				}
+				if isInternalPkg {
+					return fmt.Errorf("core/internal package %s must not import higher-level core package %s", label, imp)
 				}
 				dstLvl, ok := levels[imp]
 				if !ok {

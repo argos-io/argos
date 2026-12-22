@@ -282,6 +282,7 @@ retract [v1.0.0, v1.0.1]
 	//    allowed in *_test.go and test/interop/*, forbidden in production .go files (even with import aliases!).
 	envRoot := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(envRoot, "test", "interop"), 0o755)
+	_ = os.WriteFile(filepath.Join(envRoot, "go.mod"), []byte("module example.com/envtest\n\ngo 1.27\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(envRoot, "ok_test.go"), []byte("package p\nimport \"os\"\nvar _ = os.Getenv(\"X\")\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(envRoot, "test", "interop", "interop.go"), []byte("package interop\nimport \"net/http\"\nvar _ = http.DefaultClient\n"), 0o644)
 	code, env = runJSON(t, []string{"doctor", "--root", envRoot, "--json"}, cli.Options{})
@@ -295,15 +296,18 @@ import (
 	nethttp "net/http"
 )
 var _ = stdos.LookupEnv
+var _ = stdos.ExpandEnv
 var _ = nethttp.ProxyFromEnvironment
 var _ = nethttp.DefaultClient
+var _ = nethttp.DefaultTransport
+var _ = nethttp.Get
 `), 0o644)
 	code, env = runJSON(t, []string{"doctor", "--root", envRoot, "--json"}, cli.Options{})
 	if code != cli.ExitDoctorFailed || !hasDiagCode(env.Diagnostics, "IMPLICIT_ENV_FORBIDDEN") {
-		t.Fatalf("expected IMPLICIT_ENV_FORBIDDEN on aliased LookupEnv/ProxyFromEnvironment/DefaultClient, got code=%d env=%+v", code, env)
+		t.Fatalf("expected IMPLICIT_ENV_FORBIDDEN on aliased env/http globals, got code=%d env=%+v", code, env)
 	}
 	rawDiags, _ := json.Marshal(env.Diagnostics)
-	for _, wantSym := range []string{"os.LookupEnv", "http.ProxyFromEnvironment", "http.DefaultClient"} {
+	for _, wantSym := range []string{"os.LookupEnv", "os.ExpandEnv", "http.ProxyFromEnvironment", "http.DefaultClient", "http.DefaultTransport", "http.Get"} {
 		if !strings.Contains(string(rawDiags), wantSym) {
 			t.Fatalf("expected %s in diagnostics: %s", wantSym, rawDiags)
 		}
@@ -311,6 +315,7 @@ var _ = nethttp.DefaultClient
 
 	// 5. Tightened DDD domain check flags net/http and database/sql inside internal/domain.
 	dddRoot := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dddRoot, "go.mod"), []byte("module example.com/ddd\n\ngo 1.27\n"), 0o644)
 	_ = os.MkdirAll(filepath.Join(dddRoot, "internal", "domain", "billing"), 0o755)
 	_ = os.WriteFile(filepath.Join(dddRoot, "internal", "domain", "billing", "bad.go"), []byte(`package billing
 import (
@@ -327,10 +332,33 @@ import (
 	}
 }
 
-func TestDoctorMissingRoot(t *testing.T) {
+func TestDoctorMissingRootAndEmptyWorkspaceAndWave5Guards(t *testing.T) {
 	t.Parallel()
 	code, env := runJSON(t, []string{"doctor", "--root", filepath.Join(t.TempDir(), "missing"), "--json"}, cli.Options{})
 	if code != cli.ExitDoctorFailed || env.OK || !hasDiagCode(env.Diagnostics, "INVALID_ROOT") {
 		t.Fatalf("code=%d envelope=%+v", code, env)
+	}
+
+	emptyRoot := t.TempDir()
+	code, env = runJSON(t, []string{"doctor", "--root", emptyRoot, "--json"}, cli.Options{})
+	if code != cli.ExitDoctorFailed || !hasDiagCode(env.Diagnostics, "EMPTY_WORKSPACE") {
+		t.Fatalf("expected EMPTY_WORKSPACE on dir with no go.mod, got code=%d env=%+v", code, env)
+	}
+
+	badRoot := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badRoot, "go.mod"), []byte("module example.com/bad\n\ngo 1.27\n\nrequire github.com/nats-io/nats-server/v2 v2.10.0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(badRoot, "singleton.go"), []byte("package bad\nimport \"sync\"\nvar globalPool = sync.Pool{}\n"), 0o644)
+	code, env = runJSON(t, []string{"doctor", "--root", badRoot, "--json"}, cli.Options{})
+	if code != cli.ExitDoctorFailed || !hasDiagCode(env.Diagnostics, "BROKER_TEST_DEP_FORBIDDEN") || !hasDiagCode(env.Diagnostics, "RUNTIME_GLOBAL_SINGLETON_FORBIDDEN") {
+		t.Fatalf("expected BROKER_TEST_DEP_FORBIDDEN and RUNTIME_GLOBAL_SINGLETON_FORBIDDEN, got code=%d env=%+v", code, env)
+	}
+
+	// gen --base path traversal rejected
+	genDir := t.TempDir()
+	protoPath := filepath.Join(genDir, "ok.proto")
+	_ = os.WriteFile(protoPath, []byte(`syntax = "proto3"; package p.v1; message M { string id = 1; }`), 0o644)
+	code, env = runJSON(t, []string{"gen", "--input", protoPath, "--base", "../escape", "--json"}, cli.Options{WorkDir: genDir})
+	if code != cli.ExitUsageOrConfig || !hasDiagCode(env.Diagnostics, "INVALID_BASE") {
+		t.Fatalf("expected INVALID_BASE for ../escape, got code=%d env=%+v", code, env)
 	}
 }
