@@ -459,3 +459,93 @@ func TestProviderIdempotentShutdownRedactorWiringAndConsistentMetricKeys(t *test
 	}
 }
 
+type recordingContextMeter struct {
+	mu      sync.Mutex
+	counter int
+	hist    int
+	upDown  int
+	sawSpan bool
+}
+
+func (m *recordingContextMeter) Counter(string, int64, ...telemetry.Attr) {}
+func (m *recordingContextMeter) Histogram(string, float64, ...telemetry.Attr) {}
+func (m *recordingContextMeter) UpDown(string, int64, ...telemetry.Attr) {}
+
+func (m *recordingContextMeter) CounterContext(ctx context.Context, _ string, _ int64, _ ...telemetry.Attr) {
+	m.mu.Lock()
+	m.counter++
+	if _, ok := telemetry.SpanContextFromContext(ctx); ok {
+		m.sawSpan = true
+	}
+	m.mu.Unlock()
+}
+
+func (m *recordingContextMeter) HistogramContext(ctx context.Context, _ string, _ float64, _ ...telemetry.Attr) {
+	m.mu.Lock()
+	m.hist++
+	if _, ok := telemetry.SpanContextFromContext(ctx); ok {
+		m.sawSpan = true
+	}
+	m.mu.Unlock()
+}
+
+func (m *recordingContextMeter) UpDownContext(ctx context.Context, _ string, _ int64, _ ...telemetry.Attr) {
+	m.mu.Lock()
+	m.upDown++
+	if _, ok := telemetry.SpanContextFromContext(ctx); ok {
+		m.sawSpan = true
+	}
+	m.mu.Unlock()
+}
+
+type ctxMeterProvider struct {
+	base  telemetry.Provider
+	meter *recordingContextMeter
+}
+
+func (p *ctxMeterProvider) Tracer() telemetry.Tracer         { return p.base.Tracer() }
+func (p *ctxMeterProvider) Meter() telemetry.Meter           { return p.meter }
+func (p *ctxMeterProvider) Propagator() telemetry.Propagator { return p.base.Propagator() }
+func (p *ctxMeterProvider) Logger() *slog.Logger             { return p.base.Logger() }
+func (p *ctxMeterProvider) Flush(ctx context.Context) error  { return p.base.Flush(ctx) }
+func (p *ctxMeterProvider) Shutdown(ctx context.Context) error { return p.base.Shutdown(ctx) }
+
+func TestOTelContextMeterAndUnmatchedNormalization(t *testing.T) {
+	t.Parallel()
+
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	tp := otelplugin.NewProvider(otelplugin.Options{
+		ServiceName:   "ctx-meter-svc",
+		SpanProcessor: sdktrace.NewSimpleSpanProcessor(spanExp),
+		MetricReader:  metricReader,
+	})
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	// Real otelMeter must implement telemetry.ContextMeter.
+	if _, ok := tp.Meter().(telemetry.ContextMeter); !ok {
+		t.Fatalf("expected otel provider Meter() to implement telemetry.ContextMeter, got %T", tp.Meter())
+	}
+
+	// Interceptors must forward active span context via Record* helpers.
+	cm := &recordingContextMeter{}
+	wrapTP := &ctxMeterProvider{base: tp, meter: cm}
+	unmatchedCtx := pipeline.WithCallInfo(t.Context(), pipeline.CallInfo{
+		Stage:    pipeline.StageServer,
+		Protocol: "httpjson",
+		Service:  "random-scanner-svc",
+		Method:   "/etc/passwd",
+	})
+	_, _ = otelplugin.ServerInterceptor(wrapTP, nil).WrapUnary(func(context.Context, *message.Envelope) (*message.Envelope, error) {
+		return &message.Envelope{}, nil
+	})(unmatchedCtx, &message.Envelope{})
+
+	if cm.counter != 1 || cm.hist != 1 || cm.upDown != 2 || !cm.sawSpan {
+		t.Fatalf("expected ContextMeter called with active span ctx: %+v", cm)
+	}
+	spans := spanExp.GetSpans()
+	if len(spans) != 1 || spans[0].Name != "_unmatched" {
+		t.Fatalf("expected span name normalized to _unmatched, got %+v", spans)
+	}
+}
+

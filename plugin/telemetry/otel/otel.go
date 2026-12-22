@@ -166,6 +166,23 @@ func (p *Provider) Meter() telemetry.Meter           { return p.meter }
 func (p *Provider) Propagator() telemetry.Propagator { return p.prop }
 func (p *Provider) Logger() *slog.Logger             { return p.logger }
 
+func wrapLifecycleError(msg string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ae *errors.Error
+	if stderrors.As(err, &ae) {
+		return ae
+	}
+	code := errors.CodeInternal
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		code = errors.CodeDeadlineExceeded
+	} else if stderrors.Is(err, context.Canceled) {
+		code = errors.CodeCanceled
+	}
+	return errors.Wrap(code, msg, err).WithDomain(errors.DomainFramework)
+}
+
 func (p *Provider) Flush(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -188,7 +205,7 @@ func (p *Provider) Flush(ctx context.Context) error {
 			firstErr = err
 		}
 	}
-	return firstErr
+	return wrapLifecycleError("otel flush failed", firstErr)
 }
 
 func (p *Provider) Shutdown(ctx context.Context) error {
@@ -214,7 +231,7 @@ func (p *Provider) Shutdown(ctx context.Context) error {
 			firstErr = err
 		}
 	}
-	return firstErr
+	return wrapLifecycleError("otel shutdown failed", firstErr)
 }
 
 func (p *Provider) Stop(ctx context.Context) error {
@@ -334,24 +351,47 @@ type otelMeter struct {
 	upDowns    map[string]otelmetric.Int64UpDownCounter
 }
 
+var _ telemetry.ContextMeter = (*otelMeter)(nil)
+
 func (m *otelMeter) Counter(name string, delta int64, attrs ...telemetry.Attr) {
+	m.CounterContext(context.Background(), name, delta, attrs...)
+}
+
+func (m *otelMeter) CounterContext(ctx context.Context, name string, delta int64, attrs ...telemetry.Attr) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c := m.getCounter(name)
 	if c != nil {
-		c.Add(context.Background(), delta, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
+		c.Add(ctx, delta, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
 	}
 }
 
 func (m *otelMeter) Histogram(name string, value float64, attrs ...telemetry.Attr) {
+	m.HistogramContext(context.Background(), name, value, attrs...)
+}
+
+func (m *otelMeter) HistogramContext(ctx context.Context, name string, value float64, attrs ...telemetry.Attr) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	h := m.getHistogram(name)
 	if h != nil {
-		h.Record(context.Background(), value, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
+		h.Record(ctx, value, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
 	}
 }
 
 func (m *otelMeter) UpDown(name string, delta int64, attrs ...telemetry.Attr) {
+	m.UpDownContext(context.Background(), name, delta, attrs...)
+}
+
+func (m *otelMeter) UpDownContext(ctx context.Context, name string, delta int64, attrs ...telemetry.Attr) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u := m.getUpDown(name)
 	if u != nil {
-		u.Add(context.Background(), delta, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
+		u.Add(ctx, delta, otelmetric.WithAttributes(toOTelAttrs(attrs)...))
 	}
 }
 
@@ -569,7 +609,7 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 				ctx = tp.Propagator().Extract(ctx, meta)
 
 				svc, meth, protoName, _, _, sensitive := extractCallAttrs(ctx, req)
-				fullMethod := svc + "/" + meth
+				fullMethod := spanOperationName(svc, meth)
 				start := time.Now()
 				spanCtx, sp := tp.Tracer().Start(ctx, fullMethod, telemetry.SpanKindServer,
 					telemetry.Attr{Key: "rpc.service", Value: svc},
@@ -578,8 +618,8 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 				)
 
 				inflightAttrs := serverInflightAttrs(svc, meth, protoName)
-				tp.Meter().UpDown("argos.server.inflight", 1, inflightAttrs...)
-				defer tp.Meter().UpDown("argos.server.inflight", -1, inflightAttrs...)
+				telemetry.RecordUpDown(spanCtx, tp.Meter(), "argos.server.inflight", 1, inflightAttrs...)
+				defer telemetry.RecordUpDown(spanCtx, tp.Meter(), "argos.server.inflight", -1, inflightAttrs...)
 
 				if lg := tp.Logger(); lg != nil && lg.Enabled(spanCtx, slog.LevelDebug) {
 					attrs := []any{
@@ -607,8 +647,8 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 					statusStr = errors.CodeOf(err).String()
 				}
 				mAttrs := serverMetricAttrs(svc, meth, statusStr, protoName)
-				tp.Meter().Counter("argos.server.requests", 1, mAttrs...)
-				tp.Meter().Histogram("argos.server.duration_ms", elapsedMS, mAttrs...)
+				telemetry.RecordCounter(spanCtx, tp.Meter(), "argos.server.requests", 1, mAttrs...)
+				telemetry.RecordHistogram(spanCtx, tp.Meter(), "argos.server.duration_ms", elapsedMS, mAttrs...)
 
 				var endErr error
 				if err != nil {
@@ -627,7 +667,7 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 				ctx = tp.Propagator().Extract(ctx, meta)
 
 				svc, meth, protoName, _, _, sensitive := extractCallAttrs(ctx, nil)
-				fullMethod := svc + "/" + meth
+				fullMethod := spanOperationName(svc, meth)
 				start := time.Now()
 				spanCtx, sp := tp.Tracer().Start(ctx, fullMethod, telemetry.SpanKindServer,
 					telemetry.Attr{Key: "rpc.service", Value: svc},
@@ -636,8 +676,8 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 				)
 
 				inflightAttrs := serverInflightAttrs(svc, meth, protoName)
-				tp.Meter().UpDown("argos.server.inflight", 1, inflightAttrs...)
-				defer tp.Meter().UpDown("argos.server.inflight", -1, inflightAttrs...)
+				telemetry.RecordUpDown(spanCtx, tp.Meter(), "argos.server.inflight", 1, inflightAttrs...)
+				defer telemetry.RecordUpDown(spanCtx, tp.Meter(), "argos.server.inflight", -1, inflightAttrs...)
 
 				if lg := tp.Logger(); lg != nil && lg.Enabled(spanCtx, slog.LevelDebug) {
 					attrs := []any{
@@ -661,8 +701,8 @@ func ServerInterceptor(tp telemetry.Provider, redactor security.Redactor, opts .
 					statusStr = errors.CodeOf(err).String()
 				}
 				mAttrs := serverMetricAttrs(svc, meth, statusStr, protoName)
-				tp.Meter().Counter("argos.server.requests", 1, mAttrs...)
-				tp.Meter().Histogram("argos.server.duration_ms", elapsedMS, mAttrs...)
+				telemetry.RecordCounter(spanCtx, tp.Meter(), "argos.server.requests", 1, mAttrs...)
+				telemetry.RecordHistogram(spanCtx, tp.Meter(), "argos.server.duration_ms", elapsedMS, mAttrs...)
 
 				var endErr error
 				if err != nil {
@@ -691,7 +731,7 @@ func ClientInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 				if stageStr == "" {
 					stageStr = string(pipeline.StageClientLogical)
 				}
-				fullMethod := svc + "/" + meth
+				fullMethod := spanOperationName(svc, meth)
 				start := time.Now()
 				spanAttrs := []telemetry.Attr{
 					{Key: "rpc.service", Value: svc},
@@ -733,8 +773,8 @@ func ClientInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 					statusStr = errors.CodeOf(err).String()
 				}
 				mAttrs := clientMetricAttrs(svc, meth, statusStr, protoName, stageStr)
-				tp.Meter().Counter("argos.client.requests", 1, mAttrs...)
-				tp.Meter().Histogram("argos.client.duration_ms", elapsedMS, mAttrs...)
+				telemetry.RecordCounter(spanCtx, tp.Meter(), "argos.client.requests", 1, mAttrs...)
+				telemetry.RecordHistogram(spanCtx, tp.Meter(), "argos.client.duration_ms", elapsedMS, mAttrs...)
 
 				var endErr error
 				if err != nil {
@@ -750,7 +790,7 @@ func ClientInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 				if stageStr == "" {
 					stageStr = string(pipeline.StageClientLogical)
 				}
-				fullMethod := svc + "/" + meth
+				fullMethod := spanOperationName(svc, meth)
 				start := time.Now()
 				spanAttrs := []telemetry.Attr{
 					{Key: "rpc.service", Value: svc},
@@ -792,8 +832,8 @@ func ClientInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 					statusStr = errors.CodeOf(err).String()
 				}
 				mAttrs := clientMetricAttrs(svc, meth, statusStr, protoName, stageStr)
-				tp.Meter().Counter("argos.client.requests", 1, mAttrs...)
-				tp.Meter().Histogram("argos.client.duration_ms", elapsedMS, mAttrs...)
+				telemetry.RecordCounter(spanCtx, tp.Meter(), "argos.client.requests", 1, mAttrs...)
+				telemetry.RecordHistogram(spanCtx, tp.Meter(), "argos.client.duration_ms", elapsedMS, mAttrs...)
 
 				var endErr error
 				if err != nil {
@@ -806,16 +846,24 @@ func ClientInterceptor(tp telemetry.Provider, redactor security.Redactor) pipeli
 	}
 }
 
+func spanOperationName(svc, meth string) string {
+	if svc == "_unmatched" && meth == "_unmatched" {
+		return "_unmatched"
+	}
+	return svc + "/" + meth
+}
+
 func extractCallAttrs(ctx context.Context, env *message.Envelope) (svc, meth, protoName, stageStr string, attempt int, sensitive []string) {
 	if ci, ok := pipeline.CallInfoFromContext(ctx); ok {
-		svc = ci.Service
-		meth = ci.Method
 		protoName = ci.Protocol
 		stageStr = string(ci.Stage)
 		attempt = ci.Attempt
-		if ci.Operation != nil {
-			sensitive = ci.Operation.SensitiveFields
+		if ci.Operation == nil {
+			return "_unmatched", "_unmatched", protoName, stageStr, attempt, nil
 		}
+		svc = ci.Service
+		meth = ci.Method
+		sensitive = ci.Operation.SensitiveFields
 	}
 	if env != nil {
 		if svc == "" {
