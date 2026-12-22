@@ -122,3 +122,20 @@ func TestYAMLParserRejectsNullKeysDuplicateNormalizedKeysAndNonFiniteFloats(t *t
 	}
 }
 
+func TestYAMLParserRejectsAliasBomb(t *testing.T) {
+	t.Parallel()
+	// Billion-laughs style alias bomb (~500 bytes, expands to >10^6 nodes).
+	bomb := `
+a: &a ["lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+`
+	_, err := yamlconfig.Parser{}.Parse([]byte(bomb))
+	if errors.CodeOf(err) != errors.CodeResourceExhausted {
+		t.Fatalf("expected RESOURCE_EXHAUSTED for YAML alias bomb, got %v", err)
+	}
+}
+
