@@ -144,7 +144,10 @@ func UnpackDetail(detail errors.Detail, dst proto.Message) error {
 	}
 	wantName := string(dst.ProtoReflect().Descriptor().FullName())
 	gotName := normalizeTypeName(detail.Type)
-	if gotName != "" && gotName != wantName {
+	if gotName == "" {
+		return errors.Newf(errors.CodeInvalidArgument, "detail type is empty (want %q)", wantName)
+	}
+	if gotName != wantName {
 		return errors.Newf(errors.CodeInvalidArgument, "detail type mismatch: got %q want %q", gotName, wantName)
 	}
 	if err := proto.Unmarshal(detail.Value, dst); err != nil {
