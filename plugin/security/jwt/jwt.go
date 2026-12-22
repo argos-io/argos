@@ -160,6 +160,7 @@ func WithHTTPClient(c *http.Client) Option {
 	return func(a *Authenticator) {
 		if c != nil {
 			a.httpClient = c
+			a.ownsHTTPClient = false
 		}
 	}
 }
@@ -245,10 +246,14 @@ type jwkKey struct {
 	alg string
 }
 
+type jwksRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 // Authenticator verifies incoming Bearer/header JWT tokens and projects verified claims into *security.Identity.
 type Authenticator struct {
-	mu        sync.RWMutex
-	refreshMu sync.Mutex
+	mu sync.RWMutex
 
 	// baseOpts stores programmatic Options (excluding dynamic config keys) so Reload
 	// rebuilds verifier state cleanly without stale fields left over from old configs.
@@ -263,6 +268,7 @@ type Authenticator struct {
 	failureBackoff    time.Duration
 	failureBackoffMax time.Duration
 	httpClient        *http.Client
+	ownsHTTPClient    bool
 	proxy             func(*http.Request) (*url.URL, error)
 	maxTokenBytes     int
 	allowedAlgs       []string
@@ -275,10 +281,11 @@ type Authenticator struct {
 	// JWKS cache state.
 	jwksGen         uint64 // bumped whenever jwksURL changes so in-flight fetches for the old URL are discarded
 	jwksKeys        map[string]jwkKey
-	jwksFetchedAt   time.Time // last successful fetch
-	lastRefreshAt   time.Time // last completed fetch attempt (unknown-kid cooldown anchor)
-	refreshFailures int       // consecutive failed fetches
-	nextRefreshAt   time.Time // negative-cache deadline after a failed fetch (zero when healthy)
+	jwksFetchedAt   time.Time        // last successful fetch
+	lastRefreshAt   time.Time        // last completed fetch attempt (unknown-kid cooldown anchor)
+	refreshFailures int              // consecutive failed fetches
+	nextRefreshAt   time.Time        // negative-cache deadline after a failed fetch (zero when healthy)
+	refreshInFlight *jwksRefreshCall // coalesced background-detached refresh call
 }
 
 var (
@@ -291,9 +298,13 @@ var (
 )
 
 func newDefaultHTTPClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = proxy // nil by default: never read HTTP_PROXY/HTTPS_PROXY implicitly
-	tr.ResponseHeaderTimeout = 5 * time.Second
+	tr := &http.Transport{
+		Proxy:                 proxy, // nil by default: never read HTTP_PROXY/HTTPS_PROXY implicitly
+		MaxIdleConns:          16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
 	return &http.Client{
 		Transport: tr,
 		Timeout:   5 * time.Second,
@@ -327,6 +338,7 @@ func NewAuthenticator(opts ...Option) (*Authenticator, error) {
 	}
 	if a.httpClient == nil {
 		a.httpClient = newDefaultHTTPClient(a.proxy)
+		a.ownsHTTPClient = true
 	}
 	if err := a.validateSettings(); err != nil {
 		return nil, err
@@ -334,12 +346,13 @@ func NewAuthenticator(opts ...Option) (*Authenticator, error) {
 	return a, nil
 }
 
-// Stop closes idle JWKS HTTP transport connections.
+// Stop closes idle JWKS HTTP transport connections for clients owned by this Authenticator.
 func (a *Authenticator) Stop(_ context.Context) error {
 	a.mu.RLock()
 	hc := a.httpClient
+	owned := a.ownsHTTPClient
 	a.mu.RUnlock()
-	if hc != nil {
+	if owned && hc != nil {
 		hc.CloseIdleConnections()
 	}
 	return nil
@@ -390,6 +403,7 @@ func (a *Authenticator) applySettingsLocked(src *Authenticator) {
 	a.failureBackoff = src.failureBackoff
 	a.failureBackoffMax = src.failureBackoffMax
 	a.httpClient = src.httpClient
+	a.ownsHTTPClient = src.ownsHTTPClient
 	a.proxy = src.proxy
 	a.maxTokenBytes = src.maxTokenBytes
 	a.allowedAlgs = src.allowedAlgs
@@ -634,8 +648,11 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	}
 
 	a.mu.Lock()
+	oldClient := a.httpClient
+	oldOwned := a.ownsHTTPClient
 	cand := newBareAuthenticator()
 	cand.httpClient = a.httpClient
+	cand.ownsHTTPClient = a.ownsHTTPClient
 	for _, opt := range a.baseOpts {
 		if opt != nil {
 			opt(cand)
@@ -643,6 +660,7 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 	}
 	if cand.httpClient == nil {
 		cand.httpClient = newDefaultHTTPClient(cand.proxy)
+		cand.ownsHTTPClient = true
 	}
 
 	_, hasJWKS := cfg.Get("jwks_url")
@@ -686,6 +704,7 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 		return err
 	}
 	urlChanged := cand.jwksURL != a.jwksURL
+	clientChanged := cand.httpClient != oldClient
 	a.applySettingsLocked(cand)
 	if urlChanged {
 		a.jwksGen++
@@ -694,10 +713,14 @@ func (a *Authenticator) Reload(ctx context.Context, cfg config.Decoder) error {
 		a.lastRefreshAt = time.Time{}
 		a.refreshFailures = 0
 		a.nextRefreshAt = time.Time{}
+		a.refreshInFlight = nil
 	}
 	hasNewURL := a.jwksURL != ""
 	a.mu.Unlock()
 
+	if oldOwned && oldClient != nil && (urlChanged || clientChanged) {
+		oldClient.CloseIdleConnections()
+	}
 	if urlChanged && hasNewURL {
 		return a.RefreshJWKS(ctx)
 	}
@@ -748,16 +771,16 @@ func (a *Authenticator) RefreshJWKS(ctx context.Context) error {
 		return err
 	}
 	now := a.now()
-	// Any completed attempt (initial, explicit, or request-path) anchors the unknown-kid cooldown.
-	a.lastRefreshAt = now
 	if err != nil {
-		// A caller-side cancellation says nothing about endpoint health; don't back off for it.
+		// A caller-side cancellation says nothing about endpoint health; don't anchor cooldown or back off for it.
 		if ctx.Err() == nil {
+			a.lastRefreshAt = now
 			a.refreshFailures++
 			a.nextRefreshAt = now.Add(a.failureDelayLocked())
 		}
 		return err
 	}
+	a.lastRefreshAt = now
 	a.jwksKeys = parsed
 	a.jwksFetchedAt = now
 	a.refreshFailures = 0
@@ -929,12 +952,9 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid, tokenAlg
 	}
 	a.mu.RUnlock()
 
-	// 2. Cache stale/empty or unknown kid: coalesce a single refresh, guarded by the unknown-kid
-	// cooldown (fresh cache) and the failure backoff (after a failed fetch).
-	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
-
-	a.mu.RLock()
+	// 2. Cache stale/empty or unknown kid: coalesce a single refresh detached from the
+	// first caller's cancel while allowing each waiter to abort on its own ctx.Done().
+	a.mu.Lock()
 	now := a.now()
 	fresh := a.jwksFreshLocked(now)
 	cached, found := findKey(a.jwksKeys, kid)
@@ -943,16 +963,18 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid, tokenAlg
 		backoffLeft = a.nextRefreshAt.Sub(now)
 	}
 	recentlyRefreshed := !a.lastRefreshAt.IsZero() && now.Sub(a.lastRefreshAt) < a.refreshCooldown
-	a.mu.RUnlock()
 
 	if fresh && found {
+		a.mu.Unlock()
 		return verifyJWKAlg(cached, kid, tokenAlg)
 	}
 	if fresh && (recentlyRefreshed || backoffLeft > 0) {
 		// Within TTL the cached set is authoritative; don't let unknown kids hammer the endpoint.
+		a.mu.Unlock()
 		return nil, errUnknownKid(kid)
 	}
 	if backoffLeft > 0 {
+		a.mu.Unlock()
 		// Stale cache during failure backoff: serve the last good key if we have it.
 		if found {
 			return verifyJWKAlg(cached, kid, tokenAlg)
@@ -960,7 +982,39 @@ func (a *Authenticator) lookupVerificationKey(ctx context.Context, kid, tokenAlg
 		return nil, errKeysUnavailable(backoffLeft)
 	}
 
-	if err := a.RefreshJWKS(ctx); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		return nil, errors.From(err)
+	}
+
+	call := a.refreshInFlight
+	if call == nil {
+		call = &jwksRefreshCall{done: make(chan struct{})}
+		a.refreshInFlight = call
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		go func(c *jwksRefreshCall, fCtx context.Context, cancelFn context.CancelFunc) {
+			defer cancelFn()
+			defer close(c.done)
+			c.err = a.RefreshJWKS(fCtx)
+			a.mu.Lock()
+			if a.refreshInFlight == c {
+				a.refreshInFlight = nil
+			}
+			a.mu.Unlock()
+		}(call, fetchCtx, cancel)
+	}
+	a.mu.Unlock()
+
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return nil, errors.From(ctx.Err())
+	}
+
+	if call.err != nil {
 		if found {
 			return verifyJWKAlg(cached, kid, tokenAlg) // stale-if-error
 		}
