@@ -131,9 +131,10 @@ func WithWatchIdleTimeout(d time.Duration) Option {
 
 // Registry speaks the native etcd v3 HTTP/JSON API (/v3/*) without gRPC dependencies.
 type Registry struct {
-	opts   Options
-	client *http.Client
-	nextEP atomic.Uint64
+	opts       Options
+	client     *http.Client
+	ownsClient bool
+	nextEP     atomic.Uint64
 
 	mu      sync.Mutex
 	stopCtx context.Context
@@ -174,22 +175,29 @@ func New(opts ...Option) (*Registry, error) {
 	}
 
 	hc := o.HTTPClient
+	ownsClient := false
 	if hc == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = o.Proxy
-		tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+		tr := &http.Transport{
+			Proxy:                 o.Proxy,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		}
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
 		hc = &http.Client{Transport: tr}
+		ownsClient = true
 	}
 
 	stopCtx, cancel := context.WithCancel(context.Background())
 	return &Registry{
-		opts:    o,
-		client:  hc,
-		stopCtx: stopCtx,
-		cancel:  cancel,
+		opts:       o,
+		client:     hc,
+		ownsClient: ownsClient,
+		stopCtx:    stopCtx,
+		cancel:     cancel,
 	}, nil
 }
 
@@ -218,7 +226,7 @@ func (r *Registry) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if r.client != nil {
+	if r.ownsClient && r.client != nil {
 		r.client.CloseIdleConnections()
 	}
 	return nil
@@ -856,12 +864,26 @@ func (r *Registry) servicePrefix(target string) string {
 	return r.opts.Prefix + t + "/"
 }
 
+var etcdConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"properties": {
+		"endpoints": {"type": "array", "items": {"type": "string"}, "description": "etcd v3 HTTP/JSON client endpoint URLs."},
+		"prefix": {"type": "string", "default": "/argos/services/", "description": "Key prefix used to store and discover service endpoints."},
+		"token": {"type": "string", "x-sensitive": true, "description": "etcd v3 auth token header."},
+		"password": {"type": "string", "x-sensitive": true, "description": "etcd auth password (sensitive)."},
+		"lease_ttl": {"type": "integer", "default": 15, "description": "Registration lease TTL in seconds."},
+		"keepalive_interval": {"type": "string", "default": "5s", "description": "Lease keepalive interval duration string (e.g. \"5s\")."}
+	}
+}`)
+
 // Descriptor exposes etcd naming registry registration metadata for plugin.Catalog.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindRegistry, Name: "etcd"},
-		Version:     "0.1.0",
-		Description: "Zero-dependency etcd v3 HTTP/JSON Registry and Lease Registrar",
+		Ref:          plugin.Ref{Kind: plugin.KindRegistry, Name: "etcd"},
+		Version:      "0.1.0",
+		Description:  "Zero-dependency etcd v3 HTTP/JSON Registry and Lease Registrar",
+		ConfigSchema: append(json.RawMessage(nil), etcdConfigSchema...),
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			var opts []Option
 			if cfg != nil {

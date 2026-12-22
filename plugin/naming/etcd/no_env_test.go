@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"testing"
@@ -35,9 +36,22 @@ func TestEtcdDisablesEnvProxyAndRejectsBareDuration(t *testing.T) {
 	if tr.ResponseHeaderTimeout != 10*time.Second {
 		t.Fatalf("ResponseHeaderTimeout = %v, want 10s", tr.ResponseHeaderTimeout)
 	}
+	if tr == http.DefaultTransport {
+		t.Fatal("must not reference http.DefaultTransport directly")
+	}
 
-	// Descriptor must reject bare integer keepalive_interval.
+	// Descriptor must reject bare integer keepalive_interval and mark token/password x-sensitive.
 	desc := Descriptor()
+	var schema map[string]any
+	if err := json.Unmarshal(desc.ConfigSchema, &schema); err != nil {
+		t.Fatalf("invalid etcd ConfigSchema: %v", err)
+	}
+	props := schema["properties"].(map[string]any)
+	for _, secret := range []string{"token", "password"} {
+		if props[secret].(map[string]any)["x-sensitive"] != true {
+			t.Fatalf("expected etcd schema field %q marked x-sensitive", secret)
+		}
+	}
 	dec := config.NewMapDecoder(map[string]any{
 		"endpoints":          []string{"http://127.0.0.1:2379"},
 		"keepalive_interval": 5,
