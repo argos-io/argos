@@ -176,8 +176,9 @@ func WithTokenRefreshInterval(d time.Duration) Option {
 
 // Registry implements naming.Registry against Kubernetes discovery.k8s.io/v1 EndpointSlices.
 type Registry struct {
-	opts   Options
-	client *http.Client
+	opts       Options
+	client     *http.Client
+	ownsClient bool
 
 	mu      sync.Mutex
 	stopCtx context.Context
@@ -194,6 +195,36 @@ var (
 	_ plugin.ReadyChecker = (*Registry)(nil)
 	_ plugin.Stopper      = (*Registry)(nil)
 )
+
+func isRFC1123Label(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(s)-1 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateTargetLabels(ns, svc string) error {
+	if !isRFC1123Label(ns) {
+		return errors.Newf(errors.CodeInvalidArgument, "k8s namespace %q must be a valid RFC 1123 DNS label", ns)
+	}
+	if !isRFC1123Label(svc) {
+		return errors.Newf(errors.CodeInvalidArgument, "k8s target service %q must be a valid RFC 1123 DNS label", svc)
+	}
+	return nil
+}
 
 func defaultRegistryOptions() Options {
 	return Options{
@@ -224,6 +255,9 @@ func New(opts ...Option) (*Registry, error) {
 	if o.Namespace == "" {
 		o.Namespace = "default"
 	}
+	if !isRFC1123Label(o.Namespace) {
+		return nil, errors.Newf(errors.CodeInvalidArgument, "k8s namespace %q must be a valid RFC 1123 DNS label", o.Namespace)
+	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = defaultRequestTimeout
 	}
@@ -241,20 +275,27 @@ func New(opts ...Option) (*Registry, error) {
 	}
 
 	hc := o.HTTPClient
+	ownsClient := false
 	if hc == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = o.Proxy
-		tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+		tr := &http.Transport{
+			Proxy:                 o.Proxy,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		}
 		if o.TLSConfig != nil {
 			tr.TLSClientConfig = o.TLSConfig
 		}
 		hc = &http.Client{Transport: tr}
+		ownsClient = true
 	}
 
 	stopCtx, cancel := context.WithCancel(context.Background())
 	return &Registry{
 		opts:        o,
 		client:      hc,
+		ownsClient:  ownsClient,
 		stopCtx:     stopCtx,
 		cancel:      cancel,
 		token:       o.Token,
@@ -354,7 +395,7 @@ func (r *Registry) Stop(context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if r.client != nil {
+	if r.ownsClient && r.client != nil {
 		r.client.CloseIdleConnections()
 	}
 	return nil
@@ -365,6 +406,9 @@ func (r *Registry) Resolve(ctx context.Context, target string) ([]naming.Endpoin
 	ns, svc, portName := r.parseTarget(target)
 	if svc == "" {
 		return nil, errors.New(errors.CodeInvalidArgument, "k8s target service cannot be empty")
+	}
+	if err := validateTargetLabels(ns, svc); err != nil {
+		return nil, err
 	}
 	list, err := r.listSlices(ctx, ns, svc)
 	if err != nil {
@@ -381,6 +425,9 @@ func (r *Registry) Watch(ctx context.Context, target string) (<-chan naming.Even
 	ns, svc, portName := r.parseTarget(target)
 	if svc == "" {
 		return nil, errors.New(errors.CodeInvalidArgument, "k8s target service cannot be empty")
+	}
+	if err := validateTargetLabels(ns, svc); err != nil {
+		return nil, err
 	}
 
 	initList, err := r.listSlices(ctx, ns, svc)
@@ -754,12 +801,27 @@ func (r *Registry) deriveWatchCtx(ctx context.Context) (context.Context, context
 	}
 }
 
+var k8sConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"properties": {
+		"api_server": {"type": "string", "description": "Kubernetes API server base URL (e.g. https://kubernetes.default.svc)."},
+		"namespace": {"type": "string", "default": "default", "description": "Default Kubernetes namespace (RFC 1123 DNS label)."},
+		"token": {"type": "string", "x-sensitive": true, "description": "Bearer ServiceAccount token for API authentication."},
+		"password": {"type": "string", "x-sensitive": true, "description": "Optional API password (sensitive)."},
+		"port_name": {"type": "string", "description": "Named port selected from EndpointSlice ports[]."},
+		"default_port": {"type": "integer", "default": 80, "description": "Fallback TCP port when EndpointSlice ports are omitted."},
+		"in_cluster": {"type": "boolean", "default": false, "description": "Load ServiceAccount credentials and CA from standard in-cluster paths."}
+	}
+}`)
+
 // Descriptor exposes Kubernetes naming registry registration metadata for plugin.Catalog.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindRegistry, Name: "k8s"},
-		Version:     "0.1.0",
-		Description: "Zero-dependency Kubernetes discovery.k8s.io/v1 EndpointSlice Registry",
+		Ref:          plugin.Ref{Kind: plugin.KindRegistry, Name: "k8s"},
+		Version:      "0.1.0",
+		Description:  "Zero-dependency Kubernetes discovery.k8s.io/v1 EndpointSlice Registry",
+		ConfigSchema: append(json.RawMessage(nil), k8sConfigSchema...),
 		New: func(_ context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			var opts []Option
 			if cfg != nil {
