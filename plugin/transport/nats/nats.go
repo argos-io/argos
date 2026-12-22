@@ -5,11 +5,11 @@ package natstransport
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -545,17 +545,13 @@ func (s *ServerTransport) serveJetStream(
 		return err
 	}
 
-	consCfg := jetstream.ConsumerConfig{
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       opts.AckWait,
-		FilterSubject: opts.FilterSubject,
+	filterSubj := opts.FilterSubject
+	if filterSubj == "" {
+		filterSubj = subj
 	}
-	if opts.DurableName != "" {
-		consCfg.Durable = opts.DurableName
-	}
-	cons, err := js.CreateOrUpdateConsumer(ctx, streamName, consCfg)
+	cons, err := ensureJetStreamConsumer(ctx, js, streamName, opts.DurableName, filterSubj, opts.AckWait, opts.AllowStreamUpdate)
 	if err != nil {
-		return errors.Wrap(errors.CodeUnavailable, "JetStream CreateOrUpdateConsumer failed", err)
+		return err
 	}
 
 	iter, err := cons.Messages(jetstream.PullMaxMessages(1))
@@ -667,6 +663,57 @@ func ensureJetStreamStream(ctx context.Context, js jetstream.JetStream, streamNa
 		return errors.Wrap(errors.CodeUnavailable, "JetStream UpdateStream failed", uerr)
 	}
 	return nil
+}
+
+// ensureJetStreamConsumer creates a consumer with filterSubj when absent, or
+// validates an existing durable consumer's FilterSubject without overwriting
+// operator-tuned configuration unless allowUpdate is true.
+func ensureJetStreamConsumer(
+	ctx context.Context,
+	js jetstream.JetStream,
+	streamName, durableName, filterSubj string,
+	ackWait time.Duration,
+	allowUpdate bool,
+) (jetstream.Consumer, error) {
+	consCfg := jetstream.ConsumerConfig{
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       ackWait,
+		FilterSubject: filterSubj,
+	}
+	if durableName != "" {
+		consCfg.Durable = durableName
+		existing, err := js.Consumer(ctx, streamName, durableName)
+		if err == nil {
+			existingCfg := existing.CachedInfo().Config
+			if existingCfg.FilterSubject == filterSubj {
+				return existing, nil
+			}
+			if !allowUpdate {
+				return nil, errors.Newf(errors.CodeFailedPrecondition,
+					"JetStream durable consumer %q on stream %q already exists with filter_subject %q (expected %q)",
+					durableName, streamName, existingCfg.FilterSubject, filterSubj).
+					WithDomain(errors.DomainFramework).
+					WithRemediation("Use a matching filter_subject/durable name, update the consumer out-of-band, or pass natstransport.WithStreamUpdate(true).")
+			}
+			existingCfg.FilterSubject = filterSubj
+			if ackWait > 0 {
+				existingCfg.AckWait = ackWait
+			}
+			cons, uerr := js.CreateOrUpdateConsumer(ctx, streamName, existingCfg)
+			if uerr != nil {
+				return nil, errors.Wrap(errors.CodeUnavailable, "JetStream CreateOrUpdateConsumer failed", uerr)
+			}
+			return cons, nil
+		}
+		if !stderrors.Is(err, jetstream.ErrConsumerNotFound) {
+			return nil, errors.Wrap(errors.CodeUnavailable, "JetStream Consumer lookup failed", err)
+		}
+	}
+	cons, err := js.CreateOrUpdateConsumer(ctx, streamName, consCfg)
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeUnavailable, "JetStream CreateOrUpdateConsumer failed", err)
+	}
+	return cons, nil
 }
 
 // Close cancels acceptance of new messages and closes an owned *nats.Conn once
@@ -971,12 +1018,130 @@ func (c *ClientTransport) Stop(ctx context.Context) error {
 	return c.Close(ctx)
 }
 
+var natsConfigSchema = json.RawMessage(`{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"url": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "NATS server URL(s)."
+		},
+		"subject": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "Primary NATS subscribe or publish subject."
+		},
+		"queue_group": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "NATS Core queue group name for load-balanced consumption."
+		},
+		"jetstream": {
+			"type": "boolean",
+			"default": false,
+			"x-mutability": "static",
+			"description": "Enable durable JetStream stream/consumer mode."
+		},
+		"stream": {
+			"type": "string",
+			"default": "ARGOS",
+			"x-mutability": "static",
+			"description": "JetStream stream name."
+		},
+		"durable": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "JetStream durable consumer name."
+		},
+		"filter_subject": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "JetStream consumer filter subject (defaults to subject)."
+		},
+		"dlq_subject": {
+			"type": "string",
+			"x-mutability": "static",
+			"description": "Dead-letter subject for failed deliveries."
+		},
+		"ack_wait": {
+			"type": "string",
+			"default": "30s",
+			"x-mutability": "static",
+			"description": "JetStream consumer AckWait duration string (e.g. \"30s\")."
+		},
+		"max_recv_msg_size": {
+			"type": "integer",
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum accepted inbound NATS message payload size in bytes."
+		},
+		"max_send_msg_size": {
+			"type": "integer",
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum outbound NATS message payload size in bytes."
+		},
+		"max_redeliveries": {
+			"type": "integer",
+			"default": 5,
+			"minimum": 0,
+			"x-mutability": "static",
+			"description": "Maximum redeliveries per message before dead-lettering."
+		},
+		"allowed_reply_prefixes": {
+			"type": "array",
+			"items": { "type": "string" },
+			"x-mutability": "static",
+			"description": "Permitted server-side reply_to destination subject prefixes."
+		},
+		"allow_stream_update": {
+			"type": "boolean",
+			"default": false,
+			"x-mutability": "static",
+			"description": "Allow updating existing JetStream stream/consumer configuration on mismatch."
+		}
+	}
+}`)
+
+func stringList(cfg config.Decoder, key string) []string {
+	v, ok := cfg.Get(key)
+	if !ok || v == nil {
+		return nil
+	}
+	var out []string
+	add := func(s string) {
+		for _, tok := range strings.Split(s, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	switch vv := v.(type) {
+	case string:
+		add(vv)
+	case []string:
+		for _, s := range vv {
+			add(s)
+		}
+	case []any:
+		for _, e := range vv {
+			if s, ok := e.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
 // Descriptor exposes NATS transport registration metadata for plugin.Catalog.
 func Descriptor() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Ref:         plugin.Ref{Kind: plugin.KindTransport, Name: "nats"},
-		Version:     "0.1.0",
-		Description: "NATS Core and JetStream PacketStream transport",
+		Ref:          plugin.Ref{Kind: plugin.KindTransport, Name: "nats"},
+		Version:      "0.1.0",
+		Description:  "NATS Core and JetStream PacketStream transport",
+		ConfigSchema: natsConfigSchema,
 		New: func(ctx context.Context, cfg config.Decoder, _ plugin.Resolver) (plugin.Instance, error) {
 			var opts []Option
 			if cfg != nil {
@@ -992,8 +1157,16 @@ func Descriptor() *plugin.Descriptor {
 				if cfg.Bool("jetstream", false) {
 					opts = append(opts, WithJetStream(cfg.String("stream", ""), cfg.String("durable", "")))
 				}
+				if fs := cfg.String("filter_subject", ""); fs != "" {
+					opts = append(opts, WithFilterSubject(fs))
+				}
 				if dlq := cfg.String("dlq_subject", ""); dlq != "" {
 					opts = append(opts, WithDLQSubject(dlq))
+				}
+				if d, err := cfg.Duration("ack_wait", 0); err != nil {
+					return nil, err
+				} else if d > 0 {
+					opts = append(opts, WithAckWait(d))
 				}
 				if n := cfg.Int("max_recv_msg_size", 0); n > 0 {
 					opts = append(opts, WithMaxRecvMsgSize(n))
@@ -1003,6 +1176,12 @@ func Descriptor() *plugin.Descriptor {
 				}
 				if n := cfg.Int("max_redeliveries", 0); n > 0 {
 					opts = append(opts, WithMaxRedeliveries(n))
+				}
+				if prefixes := stringList(cfg, "allowed_reply_prefixes"); len(prefixes) > 0 {
+					opts = append(opts, WithAllowedReplyPrefixes(prefixes...))
+				}
+				if cfg.Bool("allow_stream_update", false) {
+					opts = append(opts, WithStreamUpdate(true))
 				}
 			}
 			st := &ServerTransport{
@@ -1140,10 +1319,16 @@ func (s *natsPacketStream) WritePacket(ctx context.Context, pkt *transport.Packe
 				msg.Header[k] = slices.Clone(vals)
 			}
 		}
-		if pkt.Attrs != nil {
-			if rt := pkt.Attrs["mq.reply_to"]; rt != "" && (pkt.Attrs["mq.topic"] != "" && pkt.Attrs["mq.topic"] != subj) {
-				// Reply subject only set when publishing requests expecting replies on NATS native Reply field if desired.
-				_ = rt
+		if !s.isServer {
+			rt := ""
+			if pkt.Attrs != nil {
+				rt = pkt.Attrs["mq.reply_to"]
+			}
+			if rt == "" && pkt.Headers != nil {
+				rt = pkt.Headers.Get(headerReplyTo)
+			}
+			if rt != "" && subj != rt {
+				msg.Reply = rt
 			}
 		}
 	}
@@ -1275,6 +1460,30 @@ func (d *coreDelivery) Nack(ctx context.Context, opts message.NackOptions) error
 
 func (d *coreDelivery) Extend(context.Context, int64) error { return nil }
 
+var _ message.DrainReleaser = (*coreDelivery)(nil)
+
+func (d *coreDelivery) ReleaseOnDrain(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done || d.nc == nil || d.msg == nil {
+		return nil
+	}
+	repub := nats.NewMsg(d.msg.Subject)
+	repub.Data = slices.Clone(d.msg.Data)
+	repub.Header = cloneNATSHeader(d.msg.Header)
+	repub.Reply = d.msg.Reply
+	if err := d.nc.PublishMsg(repub); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "NATS ReleaseOnDrain publish failed", err).
+			WithRetryable(true)
+	}
+	if err := d.nc.Flush(); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "NATS ReleaseOnDrain flush failed", err).
+			WithRetryable(true)
+	}
+	d.done = true
+	return nil
+}
+
 func (d *coreDelivery) DeadLetter(_ context.Context, reason error) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1387,9 +1596,30 @@ func (d *jsDelivery) Nack(_ context.Context, opts message.NackOptions) error {
 }
 
 func (d *jsDelivery) Extend(context.Context, int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
+		return errors.New(errors.CodeFailedPrecondition, "JetStream delivery already settled")
+	}
 	if err := d.msg.InProgress(); err != nil {
 		return errors.Wrap(errors.CodeUnavailable, "JetStream InProgress failed", err)
 	}
+	return nil
+}
+
+var _ message.DrainReleaser = (*jsDelivery)(nil)
+
+func (d *jsDelivery) ReleaseOnDrain(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.done {
+		return nil
+	}
+	if err := d.msg.Nak(); err != nil {
+		return errors.Wrap(errors.CodeUnavailable, "JetStream ReleaseOnDrain Nak failed", err).
+			WithRetryable(true)
+	}
+	d.done = true
 	return nil
 }
 
@@ -1565,6 +1795,5 @@ func connectNATS(o Options) (*nats.Conn, bool, error) {
 		return nil, false, errors.Wrap(errors.CodeUnavailable, "failed to connect to NATS", err).
 			WithRetryable(true)
 	}
-	_ = http.StatusOK
 	return nc, true, nil
 }
