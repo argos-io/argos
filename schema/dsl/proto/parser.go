@@ -212,6 +212,10 @@ func (p *parser) parseFile() error {
 			if err := p.parseService(); err != nil {
 				return err
 			}
+		case "extend":
+			if err := p.skipExtend(); err != nil {
+				return err
+			}
 		default:
 			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unsupported top-level keyword %q", t.line, t.val)
 		}
@@ -239,6 +243,7 @@ func (p *parser) parseEnum(parentScope []string) error {
 		Name:        irName,
 		Description: kw.doc,
 		Values:      []ir.EnumValue{},
+		Scope:       scope,
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 		t := p.peek()
@@ -308,6 +313,7 @@ func (p *parser) parseMessage(parentScope []string) error {
 		Name:        irName,
 		Description: kw.doc,
 		Fields:      []*ir.Field{},
+		Scope:       scope,
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 		t := p.peek()
@@ -338,6 +344,11 @@ func (p *parser) parseMessage(parentScope []string) error {
 					return err
 				}
 				continue
+			case "extend":
+				if err := p.skipExtend(); err != nil {
+					return err
+				}
+				continue
 			case "oneof":
 				if err := p.parseOneof(msg); err != nil {
 					return err
@@ -360,6 +371,31 @@ func (p *parser) parseMessage(parentScope []string) error {
 	return nil
 }
 
+func (p *parser) skipExtend() error {
+	p.next() // extend
+	if _, err := p.readQualifiedIdent(true); err != nil {
+		return err
+	}
+	if err := p.expectSym("{"); err != nil {
+		return err
+	}
+	depth := 1
+	for depth > 0 {
+		t := p.next()
+		if t.kind == tokEOF {
+			return errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: unterminated extend block", t.line)
+		}
+		if t.kind == tokSym {
+			if t.val == "{" {
+				depth++
+			} else if t.val == "}" {
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
 func (p *parser) parseOneof(msg *ir.MessageType) error {
 	p.next() // oneof
 	nameTok := p.next()
@@ -368,6 +404,17 @@ func (p *parser) parseOneof(msg *ir.MessageType) error {
 	}
 	if err := p.expectSym("{"); err != nil {
 		return err
+	}
+	oneofName := nameTok.val
+	seenOneof := false
+	for _, existing := range msg.Oneofs {
+		if existing == oneofName {
+			seenOneof = true
+			break
+		}
+	}
+	if !seenOneof {
+		msg.Oneofs = append(msg.Oneofs, oneofName)
 	}
 	for p.peek().kind != tokEOF && !(p.peek().kind == tokSym && p.peek().val == "}") {
 		t := p.peek()
@@ -386,6 +433,7 @@ func (p *parser) parseOneof(msg *ir.MessageType) error {
 		if err != nil {
 			return err
 		}
+		f.Oneof = oneofName
 		msg.Fields = append(msg.Fields, f)
 	}
 	return p.expectSym("}")
@@ -459,6 +507,7 @@ func (p *parser) parseField(inOneof bool) (*ir.Field, error) {
 		if inOneof {
 			return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: oneof field cannot be marked optional", first.line)
 		}
+		f.Optional = true
 		typ, err := p.readQualifiedIdent(true)
 		if err != nil {
 			return nil, err
@@ -911,7 +960,10 @@ func (p *parser) readOptionValue() (any, error) {
 		}
 		n, err := strconv.ParseInt(t.val, 0, 64)
 		if err != nil {
-			// Fall back to float64 if integer exceeds int64 (e.g. large unsigned or float literal).
+			if u, uerr := strconv.ParseUint(t.val, 0, 64); uerr == nil {
+				return u, nil
+			}
+			// Fall back to float64 if integer exceeds uint64 (or negative int64 overflow).
 			f, ferr := strconv.ParseFloat(t.val, 64)
 			if ferr != nil {
 				return nil, errors.Newf(errors.CodeInvalidArgument, "proto parse error at line %d: invalid number %q", t.line, t.val)
@@ -960,6 +1012,8 @@ func applyValidateSubOption(vr *ir.ValidateRule, key string, val any) {
 	case "min":
 		if i64, ok := val.(int64); ok {
 			vr.MinInt = &i64
+		} else if u64, ok := val.(uint64); ok {
+			vr.MinUint = &u64
 		}
 		if n, ok := asFloat(val); ok {
 			vr.Min = &n
@@ -967,6 +1021,8 @@ func applyValidateSubOption(vr *ir.ValidateRule, key string, val any) {
 	case "max":
 		if i64, ok := val.(int64); ok {
 			vr.MaxInt = &i64
+		} else if u64, ok := val.(uint64); ok {
+			vr.MaxUint = &u64
 		}
 		if n, ok := asFloat(val); ok {
 			vr.Max = &n
@@ -1045,6 +1101,35 @@ func applyFieldOptions(f *ir.Field, opts map[string]any) {
 	}
 }
 
+func applyToolSubOption(m *ir.MethodDef, key string, val any) {
+	switch key {
+	case "hidden":
+		if b, ok := val.(bool); ok {
+			m.Tool.Hidden = b
+		}
+	case "exposed":
+		if b, ok := val.(bool); ok {
+			m.Tool.Exposed = &b
+		}
+	case "name":
+		if s, ok := val.(string); ok {
+			m.Tool.Name = s
+		}
+	case "title":
+		if s, ok := val.(string); ok {
+			m.Tool.Title = s
+		}
+	case "stream_mode":
+		if s, ok := val.(string); ok {
+			m.Tool.StreamMode = s
+		}
+	case "max_items":
+		if n, ok := asInt(val); ok {
+			m.Tool.MaxItems = n
+		}
+	}
+}
+
 func applyMethodOption(m *ir.MethodDef, name string, val any) {
 	switch {
 	case name == "argos.description" || name == "description":
@@ -1083,21 +1168,40 @@ func applyMethodOption(m *ir.MethodDef, name string, val any) {
 		if s, ok := val.(string); ok {
 			m.MQ = &contract.MQBinding{Topic: s}
 		}
-	case name == "argos.tool_hidden" || name == "tool_hidden":
+	case name == "argos.tool" || name == "tool":
+		if tm, ok := val.(map[string]any); ok {
+			subKeys := make([]string, 0, len(tm))
+			for sk := range tm {
+				subKeys = append(subKeys, sk)
+			}
+			sort.Strings(subKeys)
+			for _, sk := range subKeys {
+				applyToolSubOption(m, sk, tm[sk])
+			}
+		}
+	case name == "argos.tool_hidden" || name == "argos.tool.hidden" || name == "tool_hidden":
 		if b, ok := val.(bool); ok {
 			m.Tool.Hidden = b
 		}
-	case name == "argos.tool_exposed" || name == "tool_exposed":
+	case name == "argos.tool_exposed" || name == "argos.tool.exposed" || name == "tool_exposed":
 		if b, ok := val.(bool); ok {
 			m.Tool.Exposed = &b
 		}
-	case name == "argos.tool_name" || name == "tool_name":
+	case name == "argos.tool_name" || name == "argos.tool.name" || name == "tool_name":
 		if s, ok := val.(string); ok {
 			m.Tool.Name = s
 		}
-	case name == "argos.tool_title" || name == "tool_title":
+	case name == "argos.tool_title" || name == "argos.tool.title" || name == "tool_title":
 		if s, ok := val.(string); ok {
 			m.Tool.Title = s
+		}
+	case name == "argos.tool_stream_mode" || name == "argos.tool.stream_mode" || name == "tool_stream_mode":
+		if s, ok := val.(string); ok {
+			m.Tool.StreamMode = s
+		}
+	case name == "argos.tool_max_items" || name == "argos.tool.max_items" || name == "tool_max_items":
+		if n, ok := asInt(val); ok {
+			m.Tool.MaxItems = n
 		}
 	case name == "argos.http" || name == "google.api.http":
 		if hm, ok := val.(map[string]any); ok {
@@ -1148,6 +1252,11 @@ func asInt(v any) (int, bool) {
 	switch x := v.(type) {
 	case int64:
 		return int(x), true
+	case uint64:
+		if int64(x) >= 0 {
+			return int(x), true
+		}
+		return 0, false
 	case int:
 		return x, true
 	case float64:
@@ -1162,6 +1271,8 @@ func asFloat(v any) (float64, bool) {
 	case float64:
 		return x, true
 	case int64:
+		return float64(x), true
+	case uint64:
 		return float64(x), true
 	case int:
 		return float64(x), true

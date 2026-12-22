@@ -3,6 +3,7 @@ package protoparser
 import (
 	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/schema/ir"
 )
+
+const maxProtoFileBytes = 16 << 20 // 16 MiB
 
 // ParseOptions configures multi-file .proto parsing and import resolution.
 type ParseOptions struct {
@@ -31,14 +34,31 @@ func ParseFile(path string, opts ...ParseOptions) (*ir.Schema, error) {
 		importPaths = append(importPaths, o.ImportPaths...)
 	}
 	cleanPath := filepath.Clean(path)
-	raw, err := os.ReadFile(cleanPath)
+	raw, err := readProtoFileLimited(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	return ParseWithImports(cleanPath, string(raw), importPaths)
+}
+
+func readProtoFileLimited(path string) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if stderrors.Is(err, os.ErrNotExist) {
 			return nil, errors.Wrap(errors.CodeNotFound, fmt.Sprintf("proto file not found: %s", path), err)
 		}
 		return nil, errors.Wrap(errors.CodeInternal, fmt.Sprintf("read proto file %s", path), err)
 	}
-	return ParseWithImports(cleanPath, string(raw), importPaths)
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxProtoFileBytes+1))
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeInternal, fmt.Sprintf("read proto file %s", path), err)
+	}
+	if int64(len(data)) > maxProtoFileBytes {
+		return nil, errors.Newf(errors.CodeResourceExhausted, "proto file %s exceeds maximum size of %d bytes", path, maxProtoFileBytes)
+	}
+	return data, nil
 }
 
 // ParseWithImports parses Proto3 source src (with optional entry filename) and
@@ -94,7 +114,7 @@ func ParseWithImports(filename, src string, importPaths []string) (*ir.Schema, e
 		return nil, err
 	}
 
-	return mergeAndResolveUnits(rootUnit, loader.ordered), nil
+	return mergeAndResolveUnits(rootUnit, loader.ordered)
 }
 
 type resolvedChild struct {
@@ -152,9 +172,9 @@ func (l *importLoader) loadImports(parent *parsedUnit) error {
 			continue
 		}
 
-		raw, readErr := os.ReadFile(foundPath)
+		raw, readErr := readProtoFileLimited(foundPath)
 		if readErr != nil {
-			return errors.Wrap(errors.CodeInternal, fmt.Sprintf("read imported proto %s", foundPath), readErr)
+			return readErr
 		}
 		childP, parseErr := parseSingleRaw(string(raw))
 		if parseErr != nil {
@@ -250,17 +270,19 @@ func canonicalFileKey(p string) string {
 	return abs
 }
 
-func mergeAndResolveUnits(rootUnit *parsedUnit, importedUnits []*parsedUnit) *ir.Schema {
+func mergeAndResolveUnits(rootUnit *parsedUnit, importedUnits []*parsedUnit) (*ir.Schema, error) {
 	rootPkg := rootUnit.p.schema.Package
 	allUnits := make([]*parsedUnit, 0, len(importedUnits)+1)
 	allUnits = append(allUnits, importedUnits...)
 	allUnits = append(allUnits, rootUnit)
 
+	allImportedSymbols := make(map[string]string)
+
 	for _, u := range allUnits {
 		uPkg := u.p.schema.Package
 		uGoPkg := u.p.schema.GoPackage
 		isRoot := u == rootUnit
-		samePkgAsRoot := isRoot || uPkg == rootPkg || uPkg == ""
+		samePkgAsRoot := isRoot || uPkg == rootPkg
 		u.ownSymbols = make(map[string]string)
 
 		for _, en := range u.p.schema.Enums {
@@ -297,6 +319,14 @@ func mergeAndResolveUnits(rootUnit *parsedUnit, importedUnits []*parsedUnit) *ir
 			registerUnitSymbol(u.ownSymbols, uPkg, localDot, localIR, finalIR)
 		}
 
+		if !isRoot {
+			for k, v := range u.ownSymbols {
+				if _, exists := allImportedSymbols[k]; !exists {
+					allImportedSymbols[k] = v
+				}
+			}
+		}
+
 		u.publicExports = make(map[string]string, len(u.ownSymbols))
 		for k, v := range u.ownSymbols {
 			u.publicExports[k] = v
@@ -326,18 +356,38 @@ func mergeAndResolveUnits(rootUnit *parsedUnit, importedUnits []*parsedUnit) *ir
 			scope := u.p.msgScopes[msg]
 			for _, f := range msg.Fields {
 				if f.MapKeyType != "" {
-					f.MapKeyType = resolveScopedType(f.MapKeyType, uPkg, rootPkg, scope, visible)
-					f.MapValueType = resolveScopedType(f.MapValueType, uPkg, rootPkg, scope, visible)
+					rk, err := resolveScopedTypeStrict(u.displayPath, f.MapKeyType, uPkg, rootPkg, scope, visible, allImportedSymbols)
+					if err != nil {
+						return nil, err
+					}
+					rv, err := resolveScopedTypeStrict(u.displayPath, f.MapValueType, uPkg, rootPkg, scope, visible, allImportedSymbols)
+					if err != nil {
+						return nil, err
+					}
+					f.MapKeyType = rk
+					f.MapValueType = rv
 				} else {
-					f.Type = resolveScopedType(f.Type, uPkg, rootPkg, scope, visible)
+					rt, err := resolveScopedTypeStrict(u.displayPath, f.Type, uPkg, rootPkg, scope, visible, allImportedSymbols)
+					if err != nil {
+						return nil, err
+					}
+					f.Type = rt
 				}
 			}
 		}
 		if isRoot {
 			for _, svc := range u.p.schema.Services {
 				for _, m := range svc.Methods {
-					m.InputType = resolveScopedType(m.InputType, uPkg, rootPkg, nil, visible)
-					m.OutputType = resolveScopedType(m.OutputType, uPkg, rootPkg, nil, visible)
+					inT, err := resolveScopedTypeStrict(u.displayPath, m.InputType, uPkg, rootPkg, nil, visible, allImportedSymbols)
+					if err != nil {
+						return nil, err
+					}
+					outT, err := resolveScopedTypeStrict(u.displayPath, m.OutputType, uPkg, rootPkg, nil, visible, allImportedSymbols)
+					if err != nil {
+						return nil, err
+					}
+					m.InputType = inT
+					m.OutputType = outT
 				}
 			}
 		}
@@ -359,7 +409,22 @@ func mergeAndResolveUnits(rootUnit *parsedUnit, importedUnits []*parsedUnit) *ir
 		mergedMsgs = append(mergedMsgs, out.Messages...)
 		out.Messages = mergedMsgs
 	}
-	return out
+	return out, nil
+}
+
+func resolveScopedTypeStrict(unitPath, raw, curPkg, rootPkg string, msgScope []string, visible, allImported map[string]string) (string, error) {
+	resolved, matched := resolveScopedTypeMatch(raw, curPkg, rootPkg, msgScope, visible)
+	if matched {
+		return resolved, nil
+	}
+	if _, hidden := resolveScopedTypeMatch(raw, curPkg, rootPkg, msgScope, allImported); hidden {
+		return "", errors.Newf(
+			errors.CodeInvalidArgument,
+			"in %s: type %q is not directly imported or re-exported via import public",
+			unitPath, raw,
+		).WithRemediation("Import the defining .proto file directly or use `import public` in the intermediate file.")
+	}
+	return resolved, nil
 }
 
 func registerUnitSymbol(syms map[string]string, pkg, localDot, localIR, finalIR string) {
@@ -372,27 +437,27 @@ func registerUnitSymbol(syms map[string]string, pkg, localDot, localIR, finalIR 
 	}
 }
 
-func resolveScopedType(raw, curPkg, rootPkg string, msgScope []string, visible map[string]string) string {
+func resolveScopedTypeMatch(raw, curPkg, rootPkg string, msgScope []string, visible map[string]string) (string, bool) {
 	if raw == "" {
-		return ""
+		return "", true
 	}
 	if !strings.HasPrefix(raw, ".") && isProtoBuiltinScalar(raw) {
-		return raw
+		return raw, true
 	}
 	if strings.HasPrefix(raw, ".") {
 		trimmed := strings.TrimPrefix(raw, ".")
 		if irName, ok := visible[trimmed]; ok {
-			return irName
+			return irName, true
 		}
 		if wkt, ok := ir.LookupWKT(trimmed); ok {
-			return wkt.CanonicalName
+			return wkt.CanonicalName, true
 		}
 		if curPkg == rootPkg && curPkg != "" {
 			if withoutPkg, ok := strings.CutPrefix(trimmed, curPkg+"."); ok {
-				return withoutPkg
+				return withoutPkg, false
 			}
 		}
-		return trimmed
+		return trimmed, false
 	}
 
 	var comps []string
@@ -406,17 +471,17 @@ func resolveScopedType(raw, curPkg, rootPkg string, msgScope []string, visible m
 			cand = strings.Join(comps[:k], ".") + "." + raw
 		}
 		if irName, ok := visible[cand]; ok {
-			return irName
+			return irName, true
 		}
 		if wkt, ok := ir.LookupWKT(cand); ok {
-			return wkt.CanonicalName
+			return wkt.CanonicalName, true
 		}
 	}
 
 	if curPkg == rootPkg && curPkg != "" {
 		if withoutPkg, ok := strings.CutPrefix(raw, curPkg+"."); ok {
-			return withoutPkg
+			return withoutPkg, false
 		}
 	}
-	return raw
+	return raw, false
 }

@@ -6,6 +6,7 @@ package schema
 import (
 	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,9 @@ import (
 	"github.com/argos-io/argos/schema/ir"
 )
 
+// MaxSchemaFileBytes caps schema file reads at 16 MiB to prevent unbounded memory use.
+const MaxSchemaFileBytes = 16 << 20
+
 // LoadOptions configures schema file loading and .proto import resolution.
 type LoadOptions struct {
 	// ImportPaths lists additional root directories searched when resolving .proto
@@ -25,6 +29,7 @@ type LoadOptions struct {
 }
 
 // LoadFile loads and parses a .proto or .json schema file from disk.
+// Files larger than 16 MiB are rejected with CodeResourceExhausted.
 // For .proto inputs, imported .proto files are resolved across filepath.Dir(path)
 // followed by opts.ImportPaths, with built-in google/protobuf/*.proto Well-Known
 // Types handled virtually.
@@ -34,12 +39,9 @@ func LoadFile(path string, opts ...LoadOptions) (*ir.Schema, error) {
 	}
 	cleanPath := filepath.Clean(path)
 	if strings.HasSuffix(strings.ToLower(cleanPath), ".json") {
-		raw, err := os.ReadFile(cleanPath)
+		raw, err := readFileLimited(cleanPath, MaxSchemaFileBytes)
 		if err != nil {
-			if stderrors.Is(err, os.ErrNotExist) {
-				return nil, errors.Wrap(errors.CodeNotFound, fmt.Sprintf("schema file not found: %s", path), err)
-			}
-			return nil, errors.Wrap(errors.CodeInternal, fmt.Sprintf("read schema file %s", path), err)
+			return nil, err
 		}
 		return jsonschemadsl.Parse(raw)
 	}
@@ -51,6 +53,26 @@ func LoadFile(path string, opts ...LoadOptions) (*ir.Schema, error) {
 	return protoparser.ParseFile(cleanPath, protoparser.ParseOptions{
 		ImportPaths: importPaths,
 	})
+}
+
+func readFileLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if stderrors.Is(err, os.ErrNotExist) {
+			return nil, errors.Wrap(errors.CodeNotFound, fmt.Sprintf("schema file not found: %s", path), err)
+		}
+		return nil, errors.Wrap(errors.CodeInternal, fmt.Sprintf("read schema file %s", path), err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, errors.Wrap(errors.CodeInternal, fmt.Sprintf("read schema file %s", path), err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.Newf(errors.CodeResourceExhausted, "schema file %s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, nil
 }
 
 // LoadFileWithOptions loads and parses a .proto or .json schema file from disk,

@@ -251,6 +251,35 @@ func Schema(s *ir.Schema) []Diagnostic {
 				})
 			}
 
+			if meth.Tool.StreamMode != "" {
+				if meth.Tool.StreamMode != "collect_last" && meth.Tool.StreamMode != "collect_array" {
+					diags = append(diags, Diagnostic{
+						Severity:    "error",
+						Code:        "INVALID_TOOL_STREAM_MODE",
+						Path:        opPath,
+						Message:     fmt.Sprintf("invalid tool.stream_mode %q", meth.Tool.StreamMode),
+						Remediation: "Use \"collect_last\" or \"collect_array\" on server-streaming methods, or leave empty.",
+					})
+				} else if !meth.ServerStreaming || meth.ClientStreaming || meth.OneWay {
+					diags = append(diags, Diagnostic{
+						Severity:    "error",
+						Code:        "INVALID_TOOL_STREAM_MODE",
+						Path:        opPath,
+						Message:     fmt.Sprintf("tool.stream_mode %q is only supported on server_stream methods", meth.Tool.StreamMode),
+						Remediation: "Remove tool.stream_mode or change the method to server streaming.",
+					})
+				}
+			}
+			if meth.Tool.MaxItems < 0 {
+				diags = append(diags, Diagnostic{
+					Severity:    "error",
+					Code:        "INVALID_TOOL_MAX_ITEMS",
+					Path:        opPath,
+					Message:     fmt.Sprintf("tool.max_items (%d) must be >= 0", meth.Tool.MaxItems),
+					Remediation: "Set tool.max_items to a non-negative integer.",
+				})
+			}
+
 			if isMethodToolExposed(meth) {
 				toolName := meth.Tool.Name
 				if toolName == "" {
@@ -415,22 +444,82 @@ func validateFieldRules(fieldPath string, vr *ir.ValidateRule) []Diagnostic {
 			Remediation: "Ensure min_len <= max_len.",
 		})
 	}
-	if vr.Min != nil && vr.Max != nil {
-		minExceedsMax := *vr.Min > *vr.Max
-		if vr.MinInt != nil && vr.MaxInt != nil {
+	if vr.MinItems != nil && *vr.MinItems < 0 {
+		diags = append(diags, Diagnostic{
+			Severity:    "error",
+			Code:        "INVALID_VALIDATE_RULE",
+			Path:        fieldPath,
+			Message:     fmt.Sprintf("validate.min_items (%d) must be >= 0", *vr.MinItems),
+			Remediation: "Set min_items to a non-negative integer.",
+		})
+	}
+	if vr.MaxItems != nil && *vr.MaxItems < 0 {
+		diags = append(diags, Diagnostic{
+			Severity:    "error",
+			Code:        "INVALID_VALIDATE_RULE",
+			Path:        fieldPath,
+			Message:     fmt.Sprintf("validate.max_items (%d) must be >= 0", *vr.MaxItems),
+			Remediation: "Set max_items to a non-negative integer.",
+		})
+	}
+	if vr.MinItems != nil && vr.MaxItems != nil && *vr.MinItems >= 0 && *vr.MaxItems >= 0 && *vr.MinItems > *vr.MaxItems {
+		diags = append(diags, Diagnostic{
+			Severity:    "error",
+			Code:        "INVALID_VALIDATE_RULE",
+			Path:        fieldPath,
+			Message:     fmt.Sprintf("validate.min_items (%d) cannot exceed validate.max_items (%d)", *vr.MinItems, *vr.MaxItems),
+			Remediation: "Ensure min_items <= max_items.",
+		})
+	}
+	hasMin := vr.Min != nil || vr.MinInt != nil || vr.MinUint != nil
+	hasMax := vr.Max != nil || vr.MaxInt != nil || vr.MaxUint != nil
+	if hasMin && hasMax {
+		minExceedsMax := false
+		switch {
+		case vr.MinInt != nil && vr.MaxInt != nil:
 			minExceedsMax = *vr.MinInt > *vr.MaxInt
+		case vr.MinUint != nil && vr.MaxUint != nil:
+			minExceedsMax = *vr.MinUint > *vr.MaxUint
+		case vr.MinInt != nil && vr.MaxUint != nil:
+			if *vr.MinInt >= 0 {
+				minExceedsMax = uint64(*vr.MinInt) > *vr.MaxUint
+			}
+		case vr.MinUint != nil && vr.MaxInt != nil:
+			if *vr.MaxInt < 0 {
+				minExceedsMax = true
+			} else {
+				minExceedsMax = *vr.MinUint > uint64(*vr.MaxInt)
+			}
+		case vr.Min != nil && vr.Max != nil:
+			minExceedsMax = *vr.Min > *vr.Max
 		}
 		if minExceedsMax {
 			diags = append(diags, Diagnostic{
 				Severity:    "error",
 				Code:        "INVALID_VALIDATE_RULE",
 				Path:        fieldPath,
-				Message:     fmt.Sprintf("validate.min (%v) cannot exceed validate.max (%v)", *vr.Min, *vr.Max),
+				Message:     fmt.Sprintf("validate.min (%s) cannot exceed validate.max (%s)", formatRuleBound(vr.Min, vr.MinInt, vr.MinUint), formatRuleBound(vr.Max, vr.MaxInt, vr.MaxUint)),
 				Remediation: "Ensure min <= max.",
 			})
 		}
 	}
+	if vr.Items != nil {
+		diags = append(diags, validateFieldRules(fieldPath+".items", vr.Items)...)
+	}
 	return diags
+}
+
+func formatRuleBound(f *float64, i *int64, u *uint64) string {
+	switch {
+	case u != nil:
+		return fmt.Sprintf("%d", *u)
+	case i != nil:
+		return fmt.Sprintf("%d", *i)
+	case f != nil:
+		return fmt.Sprintf("%v", *f)
+	default:
+		return ""
+	}
 }
 
 // HasErrors returns true if any diagnostic has Severity == "error".
@@ -459,6 +548,9 @@ func isMethodToolExposed(m *ir.MethodDef) bool {
 	}
 	if m.Tool.Exposed != nil {
 		return *m.Tool.Exposed
+	}
+	if m.ServerStreaming && !m.ClientStreaming && !m.OneWay {
+		return m.Tool.StreamMode == "collect_last" || m.Tool.StreamMode == "collect_array"
 	}
 	return !m.OneWay && !m.ClientStreaming && !m.ServerStreaming
 }

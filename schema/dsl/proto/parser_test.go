@@ -462,3 +462,110 @@ message M { string id = 1; }
 		t.Fatalf("expected CodeInvalidArgument on '../' import traversal, got %v", err)
 	}
 }
+
+func TestProtoS02S03S04S07S09Regressions(t *testing.T) {
+	t.Parallel()
+
+	// S-02, S-03, S-04, S-09 in a single proto file.
+	src := `syntax = "proto3";
+package acme.reg.v1;
+
+extend google.protobuf.MethodOptions {
+  string custom_opt = 50001 [(nested) = { key: "val}" }];
+}
+
+message Req {
+  extend google.protobuf.MessageOptions {
+    bool nested_ext = 50002;
+  }
+  optional string note = 1;
+  uint64 big_num = 2 [(argos.validate) = { min: 9223372036854775809, max: 18446744073709551615 }];
+  oneof kind {
+    string a = 3;
+    int32 b = 4;
+  }
+}
+
+message Resp { string ok = 1; }
+
+service RegService {
+  rpc StreamDot(Req) returns (stream Resp) {
+    option (argos.tool.hidden) = true;
+    option (argos.tool.stream_mode) = "collect_last";
+    option (argos.tool.max_items) = 25;
+  }
+  rpc StreamFlat(Req) returns (stream Resp) {
+    option (argos.tool_hidden) = false;
+    option (argos.tool_stream_mode) = "collect_array";
+    option (argos.tool_max_items) = 10;
+  }
+  rpc StreamBlock(Req) returns (stream Resp) {
+    option (argos.tool) = { stream_mode: "collect_array", max_items: 5 };
+  }
+}
+`
+	s, err := protoparser.Parse(src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	req := s.FindMessage("Req")
+	if req == nil || len(req.Oneofs) != 1 || req.Oneofs[0] != "kind" {
+		t.Fatalf("expected oneof kind recorded on Req, got %+v", req)
+	}
+	if !req.Fields[0].Optional {
+		t.Fatalf("expected optional note field")
+	}
+	if req.Fields[1].Validate == nil || req.Fields[1].Validate.MinUint == nil || *req.Fields[1].Validate.MinUint != 9223372036854775809 {
+		t.Fatalf("expected exact MinUint, got %+v", req.Fields[1].Validate)
+	}
+	if req.Fields[1].Validate.MaxUint == nil || *req.Fields[1].Validate.MaxUint != 18446744073709551615 {
+		t.Fatalf("expected exact MaxUint, got %+v", req.Fields[1].Validate)
+	}
+	if req.Fields[2].Oneof != "kind" || req.Fields[3].Oneof != "kind" {
+		t.Fatalf("expected oneof tag on a/b fields: %+v %+v", req.Fields[2], req.Fields[3])
+	}
+	m0, m1, m2 := s.Services[0].Methods[0], s.Services[0].Methods[1], s.Services[0].Methods[2]
+	if !m0.Tool.Hidden || m0.Tool.StreamMode != "collect_last" || m0.Tool.MaxItems != 25 {
+		t.Fatalf("unexpected dotted tool options: %+v", m0.Tool)
+	}
+	if m1.Tool.Hidden || m1.Tool.StreamMode != "collect_array" || m1.Tool.MaxItems != 10 {
+		t.Fatalf("unexpected flat tool options: %+v", m1.Tool)
+	}
+	if m2.Tool.StreamMode != "collect_array" || m2.Tool.MaxItems != 5 {
+		t.Fatalf("unexpected block tool options: %+v", m2.Tool)
+	}
+
+	// S-07: no-package import colliding name with packaged root, and non-public transitive import rejected.
+	tmp := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	write("nopkg.proto", `syntax = "proto3"; message Shared { string from_nopkg = 1; }`)
+	rootNoPkg := write("root_nopkg.proto", `syntax = "proto3"; package acme.v1; import "nopkg.proto"; message Shared { string from_root = 1; } message Use { Shared local = 1; .Shared global = 2; }`)
+	sn, err := protoparser.ParseFile(rootNoPkg)
+	if err != nil {
+		t.Fatalf("no-package import failed: %v", err)
+	}
+	use := sn.FindMessage("Use")
+	if use == nil || use.Fields[0].Type != "Shared" || use.Fields[1].Type != ".Shared" {
+		t.Fatalf("expected distinct local Shared vs no-package .Shared, got %+v", use)
+	}
+
+	write("secret.proto", `syntax = "proto3"; package sec.v1; message Secret { string val = 1; }`)
+	write("mid.proto", `syntax = "proto3"; package mid.v1; import "secret.proto"; message Mid { sec.v1.Secret s = 1; }`)
+	badTrans := write("bad_trans.proto", `syntax = "proto3"; package root.v1; import "mid.proto"; message Root { sec.v1.Secret leaked = 1; }`)
+	if _, err := protoparser.ParseFile(badTrans); errors.CodeOf(err) != errors.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument on non-public transitive import reference, got %v", err)
+	}
+	write("mid_pub.proto", `syntax = "proto3"; package mid.v1; import public "secret.proto"; message Mid { sec.v1.Secret s = 1; }`)
+	okTrans := write("ok_trans.proto", `syntax = "proto3"; package root.v1; import "mid_pub.proto"; message Root { sec.v1.Secret ok = 1; }`)
+	if _, err := protoparser.ParseFile(okTrans); err != nil {
+		t.Fatalf("expected import public transitive reference to succeed, got %v", err)
+	}
+}
+

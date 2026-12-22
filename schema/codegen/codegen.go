@@ -25,10 +25,16 @@ import (
 
 // Options configures code generation.
 type Options struct {
-	PackageName   string
-	BaseName      string
-	DocVersion    string
-	ExternalTypes bool
+	PackageName     string
+	BaseName        string
+	DocVersion      string
+	ExternalTypes   bool
+	OmitContractDoc bool
+	OmitEmptyType   bool
+	// OutDir optionally enables auto-deduplication of shared package-level
+	// declarations (ContractDocument, Empty) when sibling *.gen.go files in
+	// OutDir already define them for the same Go package.
+	OutDir string
 }
 
 // Output holds the generated Go source and Agent Tool Manifest bytes.
@@ -64,23 +70,73 @@ func Generate(s *ir.Schema, opts Options) (*Output, error) {
 		docVer = "1.0.0"
 	}
 
+	goFilename := base + "_argos.gen.go"
+	hasSiblingDoc, hasSiblingEmpty := detectSiblingDecls(opts.OutDir, goFilename, pkgName)
+	omitDoc := opts.OmitContractDoc || hasSiblingDoc
+	omitEmpty := opts.OmitEmptyType || hasSiblingEmpty
+
 	doc := s.ToContractDocument(docVer)
 	manifestBytes, err := ir.GenerateToolsManifest(doc)
 	if err != nil {
 		return nil, err
 	}
 
-	goBytes, err := generateGoSource(s, doc, pkgName, opts.ExternalTypes)
+	goBytes, err := generateGoSource(s, doc, pkgName, base, opts.ExternalTypes, omitDoc, omitEmpty)
 	if err != nil {
 		return nil, err
 	}
 
 	return &Output{
-		GoFilename:       base + "_argos.gen.go",
+		GoFilename:       goFilename,
 		GoCode:           goBytes,
 		ManifestFilename: base + ".tools.manifest.json",
 		ToolsManifest:    manifestBytes,
 	}, nil
+}
+
+func detectSiblingDecls(outDir, selfFilename, pkgName string) (hasContractDoc, hasEmpty bool) {
+	if strings.TrimSpace(outDir) == "" {
+		return false, false
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		return false, false
+	}
+	fset := token.NewFileSet()
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if name == selfFilename || !strings.HasSuffix(name, ".gen.go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(outDir, name), nil, parser.SkipObjectResolution)
+		if err != nil || f.Name == nil || f.Name.Name != pkgName {
+			continue
+		}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil && d.Name.Name == "ContractDocument" {
+					hasContractDoc = true
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil && ts.Name.Name == "Empty" {
+						hasEmpty = true
+					}
+				}
+			}
+		}
+		if hasContractDoc && hasEmpty {
+			break
+		}
+	}
+	return hasContractDoc, hasEmpty
 }
 
 // CheckUpToDate verifies whether the files in outDir match out byte-for-byte.
@@ -100,9 +156,14 @@ func CheckUpToDate(outDir string, out *Output) error {
 	return nil
 }
 
-func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, externalTypes bool) ([]byte, error) {
+func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName, base string, externalTypes, omitContractDoc, omitEmptyType bool) ([]byte, error) {
 	var body bytes.Buffer
 	extPkgs := newExtPkgResolver(s, pkgName, externalTypes)
+	docPrefix := ident(base, false)
+	docFuncName := docPrefix + "ContractDocument"
+	rawDocConst := "raw" + docPrefix + "ContractDocJSON"
+	loadDocVar := "load" + docPrefix + "ContractDoc"
+	streamWrapperType := lowerFirst(docPrefix) + "ValidatingStream"
 
 	// Emit Enums (skipped when external types from protoc-gen-go are used)
 	if !externalTypes {
@@ -131,7 +192,7 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 	}
 
 	// Synthesize zero-dependency Empty struct when google.protobuf.Empty is referenced in stdlib mode.
-	if !externalTypes && schemaReferencesEmptyWKT(s) && !hasLocalEmptyGoType(s) {
+	if !externalTypes && !omitEmptyType && schemaReferencesEmptyWKT(s) && !hasLocalEmptyGoType(s) {
 		fmt.Fprintf(&body, "// Empty represents google.protobuf.Empty.\n")
 		fmt.Fprintf(&body, "type Empty struct{}\n\n")
 		fmt.Fprintf(&body, "func (m *Empty) Validate() error {\n")
@@ -148,7 +209,7 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 		if m == nil {
 			continue
 		}
-		if externalTypes && extPkgs.isExternalMessage(m) {
+		if externalTypes && m.Imported {
 			continue
 		}
 		mGo := extPkgs.localMessageIdent(s, m, externalTypes)
@@ -169,20 +230,26 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 				}
 				fGo := fieldNames[f]
 				tGo := goFieldType(s, f, false, extPkgs)
-				fmt.Fprintf(&body, "\t%s %s `json:\"%s,omitempty\"`\n", fGo, tGo, f.EffectiveJSONName())
+				omitEmpty := !(f.Validate != nil && f.Validate.Required)
+				fmt.Fprintf(&body, "\t%s %s %s\n", fGo, tGo, formatJSONStructTag(f.EffectiveJSONName(), omitEmpty))
 			}
 			fmt.Fprintf(&body, "}\n\n")
 		}
 
 		// Precompiled regex variables
 		for _, f := range m.Fields {
-			if f == nil {
+			if f == nil || f.Validate == nil {
 				continue
 			}
 			effType := effectiveScalarFieldType(f.Type, externalTypes)
-			if f.Validate != nil && f.Validate.Pattern != "" && effType == "string" && !f.Repeated && f.MapKeyType == "" {
-				fmt.Fprintf(&body, "var %s_%s_pattern = regexp.MustCompile(%q)\n\n",
-					lowerFirst(mGo), fieldNames[f], f.Validate.Pattern)
+			if effType == "string" && f.MapKeyType == "" {
+				if !f.Repeated && f.Validate.Pattern != "" {
+					fmt.Fprintf(&body, "var %s_%s_pattern = regexp.MustCompile(%q)\n\n",
+						lowerFirst(mGo), fieldNames[f], f.Validate.Pattern)
+				} else if f.Repeated && f.Validate.Items != nil && f.Validate.Items.Pattern != "" {
+					fmt.Fprintf(&body, "var %s_%s_item_pattern = regexp.MustCompile(%q)\n\n",
+						lowerFirst(mGo), fieldNames[f], f.Validate.Items.Pattern)
+				}
 			}
 		}
 
@@ -194,6 +261,9 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 				continue
 			}
 			emitFieldValidation(&body, s, mGo, f, fieldNames[f], externalTypes, extPkgs)
+		}
+		if !externalTypes {
+			emitOneofMutualExclusion(&body, s, m, fieldNames)
 		}
 		fmt.Fprintf(&body, "\treturn nil\n}\n\n")
 
@@ -208,9 +278,21 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 			if f == nil {
 				continue
 			}
-			emitFieldBinding(&body, s, f, fieldNames[f], extraAliases[f], usedCases, externalTypes, extPkgs)
+			emitFieldBinding(&body, s, mGo, f, fieldNames[f], extraAliases[f], usedCases, externalTypes, extPkgs)
 		}
 		fmt.Fprintf(&body, "\t}\n\treturn nil\n}\n\n")
+	}
+
+	// Emit validating stream wrapper only if any service defines a streaming method.
+	if schemaHasStreamingMethod(s) {
+		fmt.Fprintf(&body, "type %s struct {\n\tpipeline.Stream\n}\n\n", streamWrapperType)
+		fmt.Fprintf(&body, "func (s %s) Unwrap() pipeline.Stream { return s.Stream }\n\n", streamWrapperType)
+		fmt.Fprintf(&body, "func (s %s) Recv() (*message.Envelope, error) {\n", streamWrapperType)
+		fmt.Fprintf(&body, "\tenv, err := s.Stream.Recv()\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+		fmt.Fprintf(&body, "\tif env != nil && env.Body != nil {\n")
+		fmt.Fprintf(&body, "\t\tif v, ok := env.Body.(interface{ Validate() error }); ok {\n")
+		fmt.Fprintf(&body, "\t\t\tif err := v.Validate(); err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+		fmt.Fprintf(&body, "\t\t}\n\t}\n\treturn env, nil\n}\n\n")
 	}
 
 	// Emit Services, Servers, Clients, Mocks
@@ -219,20 +301,27 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 			continue
 		}
 		svcGo := ident(stripPkg(s, svc.Name), externalTypes)
-		emitService(&body, s, svc, svcGo, externalTypes, extPkgs)
+		emitService(&body, s, svc, svcGo, docFuncName, streamWrapperType, externalTypes, extPkgs)
 	}
 
-	// Emit embedded ContractDocument()
+	// Emit embedded file-prefixed ContractDocument() cached via sync.OnceValue.
 	docJSON, err := json.Marshal(doc)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(&body, "const rawContractDocJSON = %q\n\n", string(docJSON))
-	fmt.Fprintf(&body, "// ContractDocument returns the compiled Canonical IR for this schema.\n")
-	fmt.Fprintf(&body, "func ContractDocument() *contract.Document {\n")
+	fmt.Fprintf(&body, "const %s = %q\n\n", rawDocConst, string(docJSON))
+	fmt.Fprintf(&body, "var %s = sync.OnceValue(func() *contract.Document {\n", loadDocVar)
 	fmt.Fprintf(&body, "\tvar doc contract.Document\n")
-	fmt.Fprintf(&body, "\t_ = json.Unmarshal([]byte(rawContractDocJSON), &doc)\n")
-	fmt.Fprintf(&body, "\treturn &doc\n}\n")
+	fmt.Fprintf(&body, "\t_ = json.Unmarshal([]byte(%s), &doc)\n", rawDocConst)
+	fmt.Fprintf(&body, "\treturn &doc\n})\n\n")
+	fmt.Fprintf(&body, "// %s returns the compiled Canonical IR for this schema.\n", docFuncName)
+	fmt.Fprintf(&body, "func %s() *contract.Document {\n", docFuncName)
+	fmt.Fprintf(&body, "\treturn %s()\n}\n", loadDocVar)
+	if !omitContractDoc {
+		fmt.Fprintf(&body, "\n// ContractDocument returns the compiled Canonical IR for this schema.\n")
+		fmt.Fprintf(&body, "func ContractDocument() *contract.Document {\n")
+		fmt.Fprintf(&body, "\treturn %s()\n}\n", docFuncName)
+	}
 
 	// Assemble final header + imports. Imports are derived from the package
 	// selectors actually present in the generated AST (never from raw text), so
@@ -287,6 +376,35 @@ func generateGoSource(s *ir.Schema, doc *contract.Document, pkgName string, exte
 	return formatted, nil
 }
 
+func formatJSONStructTag(jsonName string, omitEmpty bool) string {
+	tagVal := jsonName
+	if omitEmpty {
+		tagVal += ",omitempty"
+	}
+	tag := "json:" + strconv.Quote(tagVal)
+	if strings.ContainsRune(tag, '`') {
+		return strconv.Quote(tag)
+	}
+	return "`" + tag + "`"
+}
+
+func schemaHasStreamingMethod(s *ir.Schema) bool {
+	if s == nil {
+		return false
+	}
+	for _, svc := range s.Services {
+		if svc == nil {
+			continue
+		}
+		for _, m := range svc.Methods {
+			if m != nil && (m.ClientStreaming || m.ServerStreaming) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type generatedImport struct {
 	name string
 	path string
@@ -300,8 +418,10 @@ var (
 		{"json", "encoding/json"},
 		{"fmt", "fmt"},
 		{"regexp", "regexp"},
+		{"slices", "slices"},
 		{"strconv", "strconv"},
 		{"strings", "strings"},
+		{"sync", "sync"},
 		{"utf8", "unicode/utf8"},
 	}
 	generatedArgosImports = []generatedImport{
@@ -407,109 +527,275 @@ func collectHTTPParamAliases(s *ir.Schema, m *ir.MessageType) map[*ir.Field][]st
 	return out
 }
 
+func isScalarOrEnumValuePointer(s *ir.Schema, f *ir.Field, externalTypes bool) bool {
+	if f == nil || f.Repeated || f.MapKeyType != "" || f.Type == "map" || (externalTypes && f.Oneof != "") {
+		return false
+	}
+	wantPtr := f.Optional || (!externalTypes && f.Nullable)
+	if !wantPtr {
+		return false
+	}
+	effType := effectiveScalarFieldType(f.Type, externalTypes)
+	if effType == "bytes" {
+		return false
+	}
+	if wkt, ok := ir.LookupWKT(f.Type); ok {
+		if externalTypes {
+			return !wkt.IsMessage
+		}
+		return wkt.StdlibScalarKind != "" && wkt.StdlibScalarKind != "bytes"
+	}
+	if s.FindEnum(f.Type) != nil {
+		return true
+	}
+	return isNumericOrBool(effType) || effType == "string"
+}
+
 func emitFieldValidation(b *bytes.Buffer, s *ir.Schema, mGo string, f *ir.Field, fGo string, externalTypes bool, extPkgs *extPkgResolver) {
 	jName := f.EffectiveJSONName()
 	vr := f.Validate
 	effType := effectiveScalarFieldType(f.Type, externalTypes)
 	wkt, isWKT := ir.LookupWKT(f.Type)
+	isPtr := isScalarOrEnumValuePointer(s, f, externalTypes)
+	valExpr := "m." + fGo
+
+	// In --external-types mode, protobuf oneof fields live behind a wrapper struct
+	// *<Msg>_<Field> assigned to m.<Oneof>.
+	inOneofWrapper := externalTypes && f.Oneof != ""
+	origB := b
+	var oneofBuf bytes.Buffer
+	if inOneofWrapper {
+		b = &oneofBuf
+		valExpr = "_w." + fGo
+	}
 
 	if vr != nil {
-		if vr.Required {
+		if vr.Required && !inOneofWrapper {
 			switch {
+			case isPtr:
+				fmt.Fprintf(b, "\tif %s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a value for "+jName+".")
 			case f.Repeated || effType == "bytes" || f.MapKeyType != "":
-				fmt.Fprintf(b, "\tif len(m.%s) == 0 {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a non-empty value for "+jName+".")
+				fmt.Fprintf(b, "\tif len(%s) == 0 {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a non-empty value for "+jName+".")
 			case !externalTypes && isWKT && wkt.StdlibLenRequired:
-				fmt.Fprintf(b, "\tif len(m.%s) == 0 {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a non-empty value for "+jName+".")
+				fmt.Fprintf(b, "\tif len(%s) == 0 {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a non-empty value for "+jName+".")
 			case !externalTypes && isWKT && wkt.StdlibNilRequired:
-				fmt.Fprintf(b, "\tif m.%s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a value for "+jName+".")
+				fmt.Fprintf(b, "\tif %s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a value for "+jName+".")
 			case effType == "string":
-				fmt.Fprintf(b, "\tif strings.TrimSpace(m.%s) == \"\" {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a non-empty string for "+jName+".")
-			case isNumericType(effType):
-				fmt.Fprintf(b, "\tif m.%s == 0 {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a non-zero number for "+jName+".")
+				fmt.Fprintf(b, "\tif strings.TrimSpace(%s) == \"\" {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a non-empty string for "+jName+".")
+			case isNumericOrBool(effType):
+				// Per A5: value-typed numeric and bool fields do NOT fail Required on 0 or false.
 			case s.FindEnum(f.Type) != nil:
-				// Generated enums are string-typed; protoc-gen-go enums are int32-typed
-				// where the zero value is the conventional *_UNSPECIFIED sentinel.
 				zero := `""`
 				if externalTypes {
 					zero = "0"
 				}
-				fmt.Fprintf(b, "\tif m.%s == %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, zero, jName+" is required", "Provide a valid enum value for "+jName+".")
+				fmt.Fprintf(b, "\tif %s == %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, zero, jName+" is required", "Provide a valid enum value for "+jName+".")
 			case externalTypes && isWKT:
 				if wkt.IsMessage {
-					fmt.Fprintf(b, "\tif m.%s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-						fGo, jName+" is required", "Provide a value for "+jName+".")
+					fmt.Fprintf(b, "\tif %s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+						valExpr, jName+" is required", "Provide a value for "+jName+".")
 				}
-			case !isNumericOrBool(effType):
+			default:
 				// Message references are emitted as pointers in both modes.
-				fmt.Fprintf(b, "\tif m.%s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, jName+" is required", "Provide a value for "+jName+".")
+				fmt.Fprintf(b, "\tif %s == nil {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, jName+" is required", "Provide a value for "+jName+".")
 			}
 		}
 
-		if effType == "string" && !f.Repeated && f.MapKeyType == "" {
-			if vr.MinLen != nil {
-				if vr.Required {
-					fmt.Fprintf(b, "\tif utf8.RuneCountInString(m.%s) < %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-						fGo, *vr.MinLen, fmt.Sprintf("%s length must be >= %d", jName, *vr.MinLen), fmt.Sprintf("Set %s with at least %d characters.", jName, *vr.MinLen))
-				} else {
-					fmt.Fprintf(b, "\tif m.%s != \"\" && utf8.RuneCountInString(m.%s) < %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-						fGo, fGo, *vr.MinLen, fmt.Sprintf("%s length must be >= %d", jName, *vr.MinLen), fmt.Sprintf("Set %s with at least %d characters.", jName, *vr.MinLen))
-				}
+		// Array minItems/maxItems and per-element items rules.
+		if f.Repeated && f.MapKeyType == "" {
+			if vr.MinItems != nil && *vr.MinItems > 0 {
+				fmt.Fprintf(b, "\tif len(%s) < %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, *vr.MinItems, fmt.Sprintf("%s must contain at least %d items", jName, *vr.MinItems), fmt.Sprintf("Provide at least %d items for %s.", *vr.MinItems, jName))
 			}
-			if vr.MaxLen != nil {
-				fmt.Fprintf(b, "\tif utf8.RuneCountInString(m.%s) > %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, *vr.MaxLen, fmt.Sprintf("%s length must be <= %d", jName, *vr.MaxLen), fmt.Sprintf("Shorten %s to at most %d characters.", jName, *vr.MaxLen))
+			if vr.MaxItems != nil {
+				fmt.Fprintf(b, "\tif len(%s) > %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, *vr.MaxItems, fmt.Sprintf("%s must contain at most %d items", jName, *vr.MaxItems), fmt.Sprintf("Limit %s to at most %d items.", jName, *vr.MaxItems))
 			}
-			if vr.Pattern != "" {
-				fmt.Fprintf(b, "\tif m.%s != \"\" && !%s_%s_pattern.MatchString(m.%s) {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-					fGo, lowerFirst(mGo), fGo, fGo, fmt.Sprintf("%s failed pattern validation", jName), fmt.Sprintf("Ensure %s matches regex %s.", jName, vr.Pattern))
+			if vr.Items != nil {
+				emitArrayItemValidation(b, s, mGo, f, fGo, effType, valExpr, jName, vr.Items, externalTypes, extPkgs)
 			}
 		}
 
-		if len(vr.Enum) > 0 && f.MapKeyType == "" {
-			emitEnumRuleValidation(b, s, f, effType, fGo, jName, vr, externalTypes, extPkgs)
-		}
-
-		if isNumericType(effType) && !f.Repeated && f.MapKeyType == "" {
-			emitNumericBoundsValidation(b, effType, fGo, jName, vr)
+		if isPtr {
+			var sub bytes.Buffer
+			emitScalarConstraints(&sub, s, mGo, f, fGo, effType, "_v", jName, vr, true, externalTypes, extPkgs)
+			if sub.Len() > 0 {
+				fmt.Fprintf(b, "\tif %s != nil {\n\t\t_v := *%s\n", valExpr, valExpr)
+				b.Write(sub.Bytes())
+				fmt.Fprintf(b, "\t}\n")
+			}
+		} else {
+			emitScalarConstraints(b, s, mGo, f, fGo, effType, valExpr, jName, vr, false, externalTypes, extPkgs)
 		}
 	}
 
 	// Recursive .Validate() on nested messages, message slices, and map message values.
-	// Built-in non-Empty WKTs (and externalTypes WKTs like timestamppb.Timestamp / emptypb.Empty)
-	// do not define an Argos .Validate() method and are skipped cleanly.
 	if f.MapKeyType != "" {
 		switch messageValidationMode(s, f.MapValueType, externalTypes, extPkgs) {
 		case valModeDirect:
-			fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\tif v != nil {\n\t\t\tif err := v.Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", fGo)
+			fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tif v != nil {\n\t\t\tif err := v.Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", valExpr)
 		case valModeOptionalInterface:
-			fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\tif v != nil {\n\t\t\tif val, ok := any(v).(interface{ Validate() error }); ok {\n\t\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n", fGo)
+			fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tif v != nil {\n\t\t\tif val, ok := any(v).(interface{ Validate() error }); ok {\n\t\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n", valExpr)
 		}
 	} else {
 		switch messageValidationMode(s, f.Type, externalTypes, extPkgs) {
 		case valModeDirect:
 			if f.Repeated {
-				fmt.Fprintf(b, "\tfor i := range m.%s {\n\t\tif m.%s[i] != nil {\n\t\t\tif err := m.%s[i].Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", fGo, fGo, fGo)
+				fmt.Fprintf(b, "\tfor i := range %s {\n\t\tif %s[i] != nil {\n\t\t\tif err := %s[i].Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", valExpr, valExpr, valExpr)
 			} else {
-				fmt.Fprintf(b, "\tif m.%s != nil {\n\t\tif err := m.%s.Validate(); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n", fGo, fGo)
+				fmt.Fprintf(b, "\tif %s != nil {\n\t\tif err := %s.Validate(); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n", valExpr, valExpr)
 			}
 		case valModeOptionalInterface:
 			if f.Repeated {
-				fmt.Fprintf(b, "\tfor i := range m.%s {\n\t\tif m.%s[i] != nil {\n\t\t\tif val, ok := any(m.%s[i]).(interface{ Validate() error }); ok {\n\t\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n", fGo, fGo, fGo)
+				fmt.Fprintf(b, "\tfor i := range %s {\n\t\tif %s[i] != nil {\n\t\t\tif val, ok := any(%s[i]).(interface{ Validate() error }); ok {\n\t\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n", valExpr, valExpr, valExpr)
 			} else {
-				fmt.Fprintf(b, "\tif m.%s != nil {\n\t\tif val, ok := any(m.%s).(interface{ Validate() error }); ok {\n\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", fGo, fGo)
+				fmt.Fprintf(b, "\tif %s != nil {\n\t\tif val, ok := any(%s).(interface{ Validate() error }); ok {\n\t\t\tif err := val.Validate(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n", valExpr, valExpr)
 			}
 		}
 	}
+
+	if inOneofWrapper && oneofBuf.Len() > 0 {
+		oneofGo := ident(f.Oneof, true)
+		fmt.Fprintf(origB, "\tif _w, _ok := m.%s.(*%s_%s); _ok && _w != nil {\n", oneofGo, mGo, fGo)
+		origB.Write(oneofBuf.Bytes())
+		fmt.Fprintf(origB, "\t}\n")
+	}
 }
 
-func emitEnumRuleValidation(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effType, fGo, jName string, vr *ir.ValidateRule, externalTypes bool, extPkgs *extPkgResolver) {
+func emitScalarConstraints(b *bytes.Buffer, s *ir.Schema, mGo string, f *ir.Field, fGo, effType, valExpr, jName string, vr *ir.ValidateRule, explicitPresence, externalTypes bool, extPkgs *extPkgResolver) {
+	if effType == "string" && !f.Repeated && f.MapKeyType == "" {
+		if vr.MinLen != nil {
+			if vr.Required || explicitPresence {
+				fmt.Fprintf(b, "\tif utf8.RuneCountInString(%s) < %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, *vr.MinLen, fmt.Sprintf("%s length must be >= %d", jName, *vr.MinLen), fmt.Sprintf("Set %s with at least %d characters.", jName, *vr.MinLen))
+			} else {
+				fmt.Fprintf(b, "\tif %s != \"\" && utf8.RuneCountInString(%s) < %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, valExpr, *vr.MinLen, fmt.Sprintf("%s length must be >= %d", jName, *vr.MinLen), fmt.Sprintf("Set %s with at least %d characters.", jName, *vr.MinLen))
+			}
+		}
+		if vr.MaxLen != nil {
+			fmt.Fprintf(b, "\tif utf8.RuneCountInString(%s) > %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+				valExpr, *vr.MaxLen, fmt.Sprintf("%s length must be <= %d", jName, *vr.MaxLen), fmt.Sprintf("Shorten %s to at most %d characters.", jName, *vr.MaxLen))
+		}
+		if vr.Pattern != "" {
+			if explicitPresence {
+				fmt.Fprintf(b, "\tif !%s_%s_pattern.MatchString(%s) {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					lowerFirst(mGo), fGo, valExpr, fmt.Sprintf("%s failed pattern validation", jName), fmt.Sprintf("Ensure %s matches regex %s.", jName, vr.Pattern))
+			} else {
+				fmt.Fprintf(b, "\tif %s != \"\" && !%s_%s_pattern.MatchString(%s) {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+					valExpr, lowerFirst(mGo), fGo, valExpr, fmt.Sprintf("%s failed pattern validation", jName), fmt.Sprintf("Ensure %s matches regex %s.", jName, vr.Pattern))
+			}
+		}
+	}
+
+	if len(vr.Enum) > 0 && f.MapKeyType == "" {
+		emitEnumRuleValidation(b, s, f, effType, valExpr, jName, vr, externalTypes, extPkgs)
+	}
+
+	if isNumericType(effType) && !f.Repeated && f.MapKeyType == "" {
+		emitNumericBoundsValidation(b, effType, valExpr, jName, vr)
+	}
+}
+
+func emitArrayItemValidation(b *bytes.Buffer, s *ir.Schema, mGo string, f *ir.Field, fGo, effType, sliceExpr, jName string, itemVR *ir.ValidateRule, externalTypes bool, extPkgs *extPkgResolver) {
+	itemLabel := jName + "[]"
+	hasStringRules := effType == "string" && (itemVR.MinLen != nil || itemVR.MaxLen != nil || itemVR.Pattern != "" || len(itemVR.Enum) > 0)
+	hasNumericRules := isNumericType(effType) && (itemVR.Min != nil || itemVR.MinInt != nil || itemVR.MinUint != nil || itemVR.Max != nil || itemVR.MaxInt != nil || itemVR.MaxUint != nil)
+	if !hasStringRules && !hasNumericRules {
+		return
+	}
+	fmt.Fprintf(b, "\tfor _, _item := range %s {\n", sliceExpr)
+	if effType == "string" {
+		if itemVR.MinLen != nil {
+			fmt.Fprintf(b, "\t\tif utf8.RuneCountInString(_item) < %d {\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n",
+				*itemVR.MinLen, fmt.Sprintf("%s length must be >= %d", itemLabel, *itemVR.MinLen), fmt.Sprintf("Set each element of %s with at least %d characters.", jName, *itemVR.MinLen))
+		}
+		if itemVR.MaxLen != nil {
+			fmt.Fprintf(b, "\t\tif utf8.RuneCountInString(_item) > %d {\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n",
+				*itemVR.MaxLen, fmt.Sprintf("%s length must be <= %d", itemLabel, *itemVR.MaxLen), fmt.Sprintf("Shorten each element of %s to at most %d characters.", jName, *itemVR.MaxLen))
+		}
+		if itemVR.Pattern != "" {
+			fmt.Fprintf(b, "\t\tif !%s_%s_item_pattern.MatchString(_item) {\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n",
+				lowerFirst(mGo), fGo, fmt.Sprintf("%s failed pattern validation", itemLabel), fmt.Sprintf("Ensure each element of %s matches regex %s.", jName, itemVR.Pattern))
+		}
+		if len(itemVR.Enum) > 0 {
+			cases := uniqueQuotedStrings(itemVR.Enum)
+			if len(cases) > 0 {
+				allowedMsg := fmt.Sprintf("%s must be one of [%s]", itemLabel, strings.Join(itemVR.Enum, ", "))
+				remed := fmt.Sprintf("Set each element of %s to one of: %s.", jName, strings.Join(itemVR.Enum, ", "))
+				fmt.Fprintf(b, "\t\tswitch _item {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n",
+					strings.Join(cases, ", "), allowedMsg, remed)
+			}
+		}
+	}
+	if hasNumericRules {
+		emitNumericBoundsValidation(b, effType, "_item", itemLabel, itemVR)
+	}
+	fmt.Fprintf(b, "\t}\n")
+}
+
+func emitOneofMutualExclusion(b *bytes.Buffer, s *ir.Schema, m *ir.MessageType, fieldNames map[*ir.Field]string) {
+	groups := make(map[string][]*ir.Field)
+	var order []string
+	seen := make(map[string]bool)
+	for _, name := range m.Oneofs {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			order = append(order, name)
+		}
+	}
+	for _, f := range m.Fields {
+		if f == nil || f.Oneof == "" {
+			continue
+		}
+		if !seen[f.Oneof] {
+			seen[f.Oneof] = true
+			order = append(order, f.Oneof)
+		}
+		groups[f.Oneof] = append(groups[f.Oneof], f)
+	}
+	for _, name := range order {
+		fields := groups[name]
+		if len(fields) < 2 {
+			continue
+		}
+		fmt.Fprintf(b, "\t{\n\t\tvar _oneofSet int\n")
+		for _, f := range fields {
+			fGo := fieldNames[f]
+			effType := effectiveScalarFieldType(f.Type, false)
+			wkt, isWKT := ir.LookupWKT(f.Type)
+			isPtr := isScalarOrEnumValuePointer(s, f, false)
+			switch {
+			case isPtr:
+				fmt.Fprintf(b, "\t\tif m.%s != nil { _oneofSet++ }\n", fGo)
+			case f.Repeated || f.MapKeyType != "" || effType == "bytes" || (isWKT && wkt.StdlibLenRequired):
+				fmt.Fprintf(b, "\t\tif len(m.%s) > 0 { _oneofSet++ }\n", fGo)
+			case isWKT && wkt.StdlibNilRequired:
+				fmt.Fprintf(b, "\t\tif m.%s != nil { _oneofSet++ }\n", fGo)
+			case effType == "string" || s.FindEnum(f.Type) != nil:
+				fmt.Fprintf(b, "\t\tif m.%s != \"\" { _oneofSet++ }\n", fGo)
+			case effType == "bool" || effType == "boolean":
+				fmt.Fprintf(b, "\t\tif m.%s { _oneofSet++ }\n", fGo)
+			case isNumericType(effType):
+				fmt.Fprintf(b, "\t\tif m.%s != 0 { _oneofSet++ }\n", fGo)
+			default:
+				fmt.Fprintf(b, "\t\tif m.%s != nil { _oneofSet++ }\n", fGo)
+			}
+		}
+		msg := fmt.Sprintf("oneof %q allows at most one field to be set", name)
+		remed := fmt.Sprintf("Set at most one field in oneof %q.", name)
+		fmt.Fprintf(b, "\t\tif _oneofSet > 1 {\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n", msg, remed)
+	}
+}
+
+func emitEnumRuleValidation(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effType, valExpr, jName string, vr *ir.ValidateRule, externalTypes bool, extPkgs *extPkgResolver) {
 	allowedMsg := fmt.Sprintf("%s must be one of [%s]", jName, strings.Join(vr.Enum, ", "))
 	remed := fmt.Sprintf("Set %s to one of: %s.", jName, strings.Join(vr.Enum, ", "))
 
@@ -520,11 +806,11 @@ func emitEnumRuleValidation(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effType,
 		}
 		caseExpr := strings.Join(cases, ", ")
 		if f.Repeated {
-			fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-				fGo, caseExpr, allowedMsg, remed)
+			fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+				valExpr, caseExpr, allowedMsg, remed)
 		} else {
-			fmt.Fprintf(b, "\tif m.%s != \"\" {\n\t\tswitch m.%s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-				fGo, fGo, caseExpr, allowedMsg, remed)
+			fmt.Fprintf(b, "\tif %s != \"\" {\n\t\tswitch %s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+				valExpr, valExpr, caseExpr, allowedMsg, remed)
 		}
 		return
 	}
@@ -545,11 +831,11 @@ func emitEnumRuleValidation(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effType,
 			}
 			caseExpr := strings.Join(cases, ", ")
 			if f.Repeated {
-				fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-					fGo, caseExpr, allowedMsg, remed)
+				fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+					valExpr, caseExpr, allowedMsg, remed)
 			} else {
-				fmt.Fprintf(b, "\tif m.%s != \"\" {\n\t\tswitch m.%s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-					fGo, fGo, caseExpr, allowedMsg, remed)
+				fmt.Fprintf(b, "\tif %s != \"\" {\n\t\tswitch %s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+					valExpr, valExpr, caseExpr, allowedMsg, remed)
 			}
 			return
 		}
@@ -572,14 +858,14 @@ func emitEnumRuleValidation(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effType,
 		}
 		caseExpr := strings.Join(cases, ", ")
 		if f.Repeated {
-			fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-				fGo, caseExpr, allowedMsg, remed)
+			fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tswitch v {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+				valExpr, caseExpr, allowedMsg, remed)
 		} else if vr.Required || seenNum[0] {
-			fmt.Fprintf(b, "\tswitch m.%s {\n\tcase %s:\n\tdefault:\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-				fGo, caseExpr, allowedMsg, remed)
+			fmt.Fprintf(b, "\tswitch %s {\n\tcase %s:\n\tdefault:\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+				valExpr, caseExpr, allowedMsg, remed)
 		} else {
-			fmt.Fprintf(b, "\tif m.%s != 0 {\n\t\tswitch m.%s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
-				fGo, fGo, caseExpr, allowedMsg, remed)
+			fmt.Fprintf(b, "\tif %s != 0 {\n\t\tswitch %s {\n\t\tcase %s:\n\t\tdefault:\n\t\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t\t}\n\t}\n",
+				valExpr, valExpr, caseExpr, allowedMsg, remed)
 		}
 	}
 }
@@ -596,19 +882,28 @@ func uniqueQuotedStrings(in []string) []string {
 	return out
 }
 
-func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr *ir.ValidateRule) {
+func emitNumericBoundsValidation(b *bytes.Buffer, effType, valExpr, jName string, vr *ir.ValidateRule) {
 	const (
 		twoPow63 = 9223372036854775808.0  // exact 2^63 in IEEE-754 float64
 		twoPow64 = 18446744073709551616.0 // exact 2^64 in IEEE-754 float64
 	)
 
+	hasMin := vr.Min != nil || vr.MinInt != nil || vr.MinUint != nil
+	hasMax := vr.Max != nil || vr.MaxInt != nil || vr.MaxUint != nil
+
 	switch effType {
-	case "int32", "sint32", "sfixed32", "integer":
-		if vr.Min != nil {
+	case "int32", "sint32", "sfixed32":
+		if hasMin {
 			var bound int64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Min, vr.MinInt)
-			if vr.MinInt != nil {
+			label := formatBoundLabel(vr.Min, vr.MinInt, vr.MinUint)
+			if vr.MinUint != nil {
+				if *vr.MinUint > math.MaxInt32 {
+					impossible = true
+				} else {
+					bound = int64(*vr.MinUint)
+				}
+			} else if vr.MinInt != nil {
 				bound = *vr.MinInt
 				impossible = bound > math.MaxInt32
 				trivial = bound < math.MinInt32
@@ -622,13 +917,19 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = int64(c)
 				}
 			}
-			emitSignedCmp(b, fGo, jName, "<", bound, label, impossible, trivial)
+			emitSignedCmp(b, valExpr, jName, "<", bound, label, impossible, trivial)
 		}
-		if vr.Max != nil {
+		if hasMax {
 			var bound int64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Max, vr.MaxInt)
-			if vr.MaxInt != nil {
+			label := formatBoundLabel(vr.Max, vr.MaxInt, vr.MaxUint)
+			if vr.MaxUint != nil {
+				if *vr.MaxUint > math.MaxInt32 {
+					trivial = true
+				} else {
+					bound = int64(*vr.MaxUint)
+				}
+			} else if vr.MaxInt != nil {
 				bound = *vr.MaxInt
 				impossible = bound < math.MinInt32
 				trivial = bound > math.MaxInt32
@@ -642,15 +943,21 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = int64(fl)
 				}
 			}
-			emitSignedCmp(b, fGo, jName, ">", bound, label, impossible, trivial)
+			emitSignedCmp(b, valExpr, jName, ">", bound, label, impossible, trivial)
 		}
 
-	case "int64", "sint64", "sfixed64":
-		if vr.Min != nil {
+	case "int64", "sint64", "sfixed64", "integer":
+		if hasMin {
 			var bound int64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Min, vr.MinInt)
-			if vr.MinInt != nil {
+			label := formatBoundLabel(vr.Min, vr.MinInt, vr.MinUint)
+			if vr.MinUint != nil {
+				if *vr.MinUint > math.MaxInt64 {
+					impossible = true
+				} else {
+					bound = int64(*vr.MinUint)
+				}
+			} else if vr.MinInt != nil {
 				bound = *vr.MinInt
 			} else {
 				c := math.Ceil(*vr.Min)
@@ -662,13 +969,19 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = int64(c)
 				}
 			}
-			emitSignedCmp(b, fGo, jName, "<", bound, label, impossible, trivial)
+			emitSignedCmp(b, valExpr, jName, "<", bound, label, impossible, trivial)
 		}
-		if vr.Max != nil {
+		if hasMax {
 			var bound int64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Max, vr.MaxInt)
-			if vr.MaxInt != nil {
+			label := formatBoundLabel(vr.Max, vr.MaxInt, vr.MaxUint)
+			if vr.MaxUint != nil {
+				if *vr.MaxUint > math.MaxInt64 {
+					trivial = true
+				} else {
+					bound = int64(*vr.MaxUint)
+				}
+			} else if vr.MaxInt != nil {
 				bound = *vr.MaxInt
 			} else {
 				fl := math.Floor(*vr.Max)
@@ -680,15 +993,21 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = int64(fl)
 				}
 			}
-			emitSignedCmp(b, fGo, jName, ">", bound, label, impossible, trivial)
+			emitSignedCmp(b, valExpr, jName, ">", bound, label, impossible, trivial)
 		}
 
 	case "uint32", "fixed32":
-		if vr.Min != nil {
+		if hasMin {
 			var bound uint64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Min, vr.MinInt)
-			if vr.MinInt != nil {
+			label := formatBoundLabel(vr.Min, vr.MinInt, vr.MinUint)
+			if vr.MinUint != nil {
+				if *vr.MinUint > math.MaxUint32 {
+					impossible = true
+				} else {
+					bound = *vr.MinUint
+				}
+			} else if vr.MinInt != nil {
 				if *vr.MinInt <= 0 {
 					trivial = true
 				} else if uint64(*vr.MinInt) > math.MaxUint32 {
@@ -706,13 +1025,19 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = uint64(c)
 				}
 			}
-			emitUnsignedCmp(b, fGo, jName, "<", bound, label, impossible, trivial)
+			emitUnsignedCmp(b, valExpr, jName, "<", bound, label, impossible, trivial)
 		}
-		if vr.Max != nil {
+		if hasMax {
 			var bound uint64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Max, vr.MaxInt)
-			if vr.MaxInt != nil {
+			label := formatBoundLabel(vr.Max, vr.MaxInt, vr.MaxUint)
+			if vr.MaxUint != nil {
+				if *vr.MaxUint > math.MaxUint32 {
+					trivial = true
+				} else {
+					bound = *vr.MaxUint
+				}
+			} else if vr.MaxInt != nil {
 				if *vr.MaxInt < 0 {
 					impossible = true
 				} else if uint64(*vr.MaxInt) > math.MaxUint32 {
@@ -730,15 +1055,21 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = uint64(fl)
 				}
 			}
-			emitUnsignedCmp(b, fGo, jName, ">", bound, label, impossible, trivial)
+			emitUnsignedCmp(b, valExpr, jName, ">", bound, label, impossible, trivial)
 		}
 
 	case "uint64", "fixed64":
-		if vr.Min != nil {
+		if hasMin {
 			var bound uint64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Min, vr.MinInt)
-			if vr.MinInt != nil {
+			label := formatBoundLabel(vr.Min, vr.MinInt, vr.MinUint)
+			if vr.MinUint != nil {
+				if *vr.MinUint == 0 {
+					trivial = true
+				} else {
+					bound = *vr.MinUint
+				}
+			} else if vr.MinInt != nil {
 				if *vr.MinInt <= 0 {
 					trivial = true
 				} else {
@@ -754,13 +1085,19 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = uint64(c)
 				}
 			}
-			emitUnsignedCmp(b, fGo, jName, "<", bound, label, impossible, trivial)
+			emitUnsignedCmp(b, valExpr, jName, "<", bound, label, impossible, trivial)
 		}
-		if vr.Max != nil {
+		if hasMax {
 			var bound uint64
 			var impossible, trivial bool
-			label := formatBoundLabel(*vr.Max, vr.MaxInt)
-			if vr.MaxInt != nil {
+			label := formatBoundLabel(vr.Max, vr.MaxInt, vr.MaxUint)
+			if vr.MaxUint != nil {
+				if *vr.MaxUint == math.MaxUint64 {
+					trivial = true
+				} else {
+					bound = *vr.MaxUint
+				}
+			} else if vr.MaxInt != nil {
 				if *vr.MaxInt < 0 {
 					impossible = true
 				} else {
@@ -776,32 +1113,38 @@ func emitNumericBoundsValidation(b *bytes.Buffer, effType, fGo, jName string, vr
 					bound = uint64(fl)
 				}
 			}
-			emitUnsignedCmp(b, fGo, jName, ">", bound, label, impossible, trivial)
+			emitUnsignedCmp(b, valExpr, jName, ">", bound, label, impossible, trivial)
 		}
 
 	default:
 		// Floating-point types (float, double, number)
-		if vr.Min != nil {
-			lit := strconv.FormatFloat(*vr.Min, 'g', -1, 64)
-			fmt.Fprintf(b, "\tif float64(m.%s) < %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-				fGo, lit, fmt.Sprintf("%s must be >= %s", jName, lit), fmt.Sprintf("Provide %s >= %s.", jName, lit))
+		if hasMin {
+			lit := formatBoundLabel(vr.Min, vr.MinInt, vr.MinUint)
+			fmt.Fprintf(b, "\tif float64(%s) < %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+				valExpr, lit, fmt.Sprintf("%s must be >= %s", jName, lit), fmt.Sprintf("Provide %s >= %s.", jName, lit))
 		}
-		if vr.Max != nil {
-			lit := strconv.FormatFloat(*vr.Max, 'g', -1, 64)
-			fmt.Fprintf(b, "\tif float64(m.%s) > %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-				fGo, lit, fmt.Sprintf("%s must be <= %s", jName, lit), fmt.Sprintf("Provide %s <= %s.", jName, lit))
+		if hasMax {
+			lit := formatBoundLabel(vr.Max, vr.MaxInt, vr.MaxUint)
+			fmt.Fprintf(b, "\tif float64(%s) > %s {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+				valExpr, lit, fmt.Sprintf("%s must be <= %s", jName, lit), fmt.Sprintf("Provide %s <= %s.", jName, lit))
 		}
 	}
 }
 
-func formatBoundLabel(f float64, exact *int64) string {
-	if exact != nil {
-		return strconv.FormatInt(*exact, 10)
+func formatBoundLabel(f *float64, exactInt *int64, exactUint *uint64) string {
+	switch {
+	case exactUint != nil:
+		return strconv.FormatUint(*exactUint, 10)
+	case exactInt != nil:
+		return strconv.FormatInt(*exactInt, 10)
+	case f != nil:
+		return strconv.FormatFloat(*f, 'g', -1, 64)
+	default:
+		return "0"
 	}
-	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-func emitSignedCmp(b *bytes.Buffer, fGo, jName, op string, bound int64, label string, impossible, trivial bool) {
+func emitSignedCmp(b *bytes.Buffer, valExpr, jName, op string, bound int64, label string, impossible, trivial bool) {
 	if trivial {
 		return
 	}
@@ -815,11 +1158,11 @@ func emitSignedCmp(b *bytes.Buffer, fGo, jName, op string, bound int64, label st
 		fmt.Fprintf(b, "\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n", errMsg, remed)
 		return
 	}
-	fmt.Fprintf(b, "\tif m.%s %s %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-		fGo, op, bound, errMsg, remed)
+	fmt.Fprintf(b, "\tif %s %s %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+		valExpr, op, bound, errMsg, remed)
 }
 
-func emitUnsignedCmp(b *bytes.Buffer, fGo, jName, op string, bound uint64, label string, impossible, trivial bool) {
+func emitUnsignedCmp(b *bytes.Buffer, valExpr, jName, op string, bound uint64, label string, impossible, trivial bool) {
 	if trivial {
 		return
 	}
@@ -833,8 +1176,8 @@ func emitUnsignedCmp(b *bytes.Buffer, fGo, jName, op string, bound uint64, label
 		fmt.Fprintf(b, "\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n", errMsg, remed)
 		return
 	}
-	fmt.Fprintf(b, "\tif m.%s %s %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
-		fGo, op, bound, errMsg, remed)
+	fmt.Fprintf(b, "\tif %s %s %d {\n\t\treturn errors.New(errors.CodeInvalidArgument, %q).WithRemediation(%q)\n\t}\n",
+		valExpr, op, bound, errMsg, remed)
 }
 
 func isBindableField(s *ir.Schema, f *ir.Field, externalTypes bool) bool {
@@ -845,8 +1188,8 @@ func isBindableField(s *ir.Schema, f *ir.Field, externalTypes bool) bool {
 	switch effType {
 	case "string",
 		"bool", "boolean",
-		"int32", "sint32", "sfixed32", "integer",
-		"int64", "sint64", "sfixed64",
+		"int32", "sint32", "sfixed32",
+		"int64", "sint64", "sfixed64", "integer",
 		"uint32", "fixed32",
 		"uint64", "fixed64",
 		"float", "double", "number":
@@ -856,7 +1199,7 @@ func isBindableField(s *ir.Schema, f *ir.Field, externalTypes bool) bool {
 	}
 }
 
-func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field, fGo string, aliases []string, usedCases map[string]bool, externalTypes bool, extPkgs *extPkgResolver) {
+func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, mGo string, f *ir.Field, fGo string, aliases []string, usedCases map[string]bool, externalTypes bool, extPkgs *extPkgResolver) {
 	if !isBindableField(s, f, externalTypes) {
 		return
 	}
@@ -889,31 +1232,53 @@ func emitFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field, fGo string, al
 		return
 	}
 
+	isPtr := isScalarOrEnumValuePointer(s, f, externalTypes)
+	inOneofWrapper := externalTypes && f.Oneof != ""
+	assign := func(expr string) {
+		switch {
+		case inOneofWrapper:
+			oneofGo := ident(f.Oneof, true)
+			fmt.Fprintf(b, "\t\tm.%s = &%s_%s{%s: %s}\n", oneofGo, mGo, fGo, fGo, expr)
+		case isPtr:
+			fmt.Fprintf(b, "\t\t_v := %s\n\t\tm.%s = &_v\n", expr, fGo)
+		default:
+			fmt.Fprintf(b, "\t\tm.%s = %s\n", fGo, expr)
+		}
+	}
+
 	switch effType {
 	case "string":
-		fmt.Fprintf(b, "\t\tm.%s = values[0]\n", fGo)
+		assign("values[0]")
 	case "bool", "boolean":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseBool(values[0])\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = v\n", fGo)
-	case "int32", "sint32", "sfixed32", "integer":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseInt(values[0], 10, 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = int32(v)\n", fGo)
-	case "int64", "sint64", "sfixed64":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseInt(values[0], 10, 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = v\n", fGo)
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseBool(values[0])\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("v")
+	case "int32", "sint32", "sfixed32":
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseInt(values[0], 10, 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("int32(v)")
+	case "int64", "sint64", "sfixed64", "integer":
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseInt(values[0], 10, 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("v")
 	case "uint32", "fixed32":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseUint(values[0], 10, 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = uint32(v)\n", fGo)
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseUint(values[0], 10, 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("uint32(v)")
 	case "uint64", "fixed64":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseUint(values[0], 10, 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = v\n", fGo)
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseUint(values[0], 10, 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("v")
 	case "float":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseFloat(values[0], 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = float32(v)\n", fGo)
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseFloat(values[0], 32)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("float32(v)")
 	case "double", "number":
-		fmt.Fprintf(b, "\t\tv, err := strconv.ParseFloat(values[0], 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\tm.%s = v\n", fGo)
+		fmt.Fprintf(b, "\t\tv, err := strconv.ParseFloat(values[0], 64)\n\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n")
+		assign("v")
 	default:
 		if en := s.FindEnum(f.Type); en != nil {
 			enGo := extPkgs.enumTypeRef(s, en, externalTypes)
 			if externalTypes {
-				fmt.Fprintf(b, "\t\tif v, ok := %s_value[values[0]]; ok {\n\t\t\tm.%s = %s(v)\n\t\t} else {\n\t\t\tn, err := strconv.ParseInt(values[0], 10, 32)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\tm.%s = %s(n)\n\t\t}\n",
-					enGo, fGo, enGo, fGo, enGo)
+				fmt.Fprintf(b, "\t\tvar _ev %s\n\t\tif v, ok := %s_value[values[0]]; ok {\n\t\t\t_ev = %s(v)\n\t\t} else {\n\t\t\tn, err := strconv.ParseInt(values[0], 10, 32)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\t_ev = %s(n)\n\t\t}\n",
+					enGo, enGo, enGo, enGo)
+				assign("_ev")
 			} else {
-				fmt.Fprintf(b, "\t\tm.%s = %s(values[0])\n", fGo, enGo)
+				assign(fmt.Sprintf("%s(values[0])", enGo))
 			}
 		}
 	}
@@ -925,9 +1290,9 @@ func emitRepeatedFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effTyp
 		fmt.Fprintf(b, "\t\tm.%s = append(m.%s, values...)\n", fGo, fGo)
 	case "bool", "boolean":
 		fmt.Fprintf(b, "\t\tfor _, raw := range values {\n\t\t\tv, err := strconv.ParseBool(raw)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\tm.%s = append(m.%s, v)\n\t\t}\n", fGo, fGo)
-	case "int32", "sint32", "sfixed32", "integer":
+	case "int32", "sint32", "sfixed32":
 		fmt.Fprintf(b, "\t\tfor _, raw := range values {\n\t\t\tv, err := strconv.ParseInt(raw, 10, 32)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\tm.%s = append(m.%s, int32(v))\n\t\t}\n", fGo, fGo)
-	case "int64", "sint64", "sfixed64":
+	case "int64", "sint64", "sfixed64", "integer":
 		fmt.Fprintf(b, "\t\tfor _, raw := range values {\n\t\t\tv, err := strconv.ParseInt(raw, 10, 64)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\tm.%s = append(m.%s, v)\n\t\t}\n", fGo, fGo)
 	case "uint32", "fixed32":
 		fmt.Fprintf(b, "\t\tfor _, raw := range values {\n\t\t\tv, err := strconv.ParseUint(raw, 10, 32)\n\t\t\tif err != nil { return errors.Wrap(errors.CodeInvalidArgument, \"invalid parameter \"+name, err) }\n\t\t\tm.%s = append(m.%s, uint32(v))\n\t\t}\n", fGo, fGo)
@@ -950,7 +1315,7 @@ func emitRepeatedFieldBinding(b *bytes.Buffer, s *ir.Schema, f *ir.Field, effTyp
 	}
 }
 
-func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string, externalTypes bool, extPkgs *extPkgResolver) {
+func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo, docFuncName, streamWrapperType string, externalTypes bool, extPkgs *extPkgResolver) {
 	fullSvc := svc.FullName
 	if fullSvc == "" {
 		if s.Package != "" {
@@ -979,7 +1344,7 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 
 	// Register Function
 	fmt.Fprintf(b, "func Register%sServer(srv *server.Server, impl %sServer) error {\n", svcGo, svcGo)
-	fmt.Fprintf(b, "\tdoc := ContractDocument()\n")
+	fmt.Fprintf(b, "\tdoc := %s()\n", docFuncName)
 	fmt.Fprintf(b, "\tops := make(map[string]*contract.Operation)\n")
 	fmt.Fprintf(b, "\tfor _, svc := range doc.Services {\n\t\tfor _, op := range svc.Operations {\n\t\t\tops[op.FullMethod()] = op\n\t\t}\n\t}\n")
 	for _, m := range svc.Methods {
@@ -996,7 +1361,9 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 			fmt.Fprintf(b, "\t\t\tOperation: op,\n")
 			fmt.Fprintf(b, "\t\t\tNewRequest: func() any { return new(%s) },\n", inGo)
 			fmt.Fprintf(b, "\t\t\tNewResponse: func() any { return new(%s) },\n", outGo)
-			fmt.Fprintf(b, "\t\t}, impl.%s); err != nil { return err }\n", mGo)
+			fmt.Fprintf(b, "\t\t}, func(ctx context.Context, stream pipeline.Stream) error {\n")
+			fmt.Fprintf(b, "\t\t\treturn impl.%s(ctx, %s{Stream: stream})\n", mGo, streamWrapperType)
+			fmt.Fprintf(b, "\t\t}); err != nil { return err }\n")
 		} else {
 			fmt.Fprintf(b, "\t\tif err := server.RegisterTypedUnary(srv, op, func(ctx context.Context, req *%s) (*%s, error) {\n", inGo, outGo)
 			switch messageValidationMode(s, m.InputType, externalTypes, extPkgs) {
@@ -1024,7 +1391,7 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 			continue
 		}
 		if !hasStreams {
-			fmt.Fprintln(b, "c.streams=make(map[string]*contract.OperationSpec); for _,svc:=range ContractDocument().Services {for _,op:=range svc.Operations {switch op.FullMethod(){")
+			fmt.Fprintf(b, "c.streams=make(map[string]*contract.OperationSpec); for _,svc:=range %s().Services {for _,op:=range svc.Operations {switch op.FullMethod(){\n", docFuncName)
 			hasStreams = true
 		}
 		fmt.Fprintf(b, "case %q: c.streams[%q]=&contract.OperationSpec{Operation:op, NewRequest:func()any{return new(%s)}, NewResponse:func()any{return new(%s)}}\n", fullSvc+"/"+m.Name, m.Name, goRPCMessageType(s, m.InputType, externalTypes, extPkgs), goRPCMessageType(s, m.OutputType, externalTypes, extPkgs))
@@ -1042,12 +1409,12 @@ func emitService(b *bytes.Buffer, s *ir.Schema, svc *ir.ServiceDef, svcGo string
 		outGo := goRPCMessageType(s, m.OutputType, externalTypes, extPkgs)
 		if m.ClientStreaming || m.ServerStreaming {
 			fmt.Fprintf(b, "func (c *%sClient) %s(ctx context.Context, opts ...client.CallOption) (pipeline.Stream, error) {\n", svcGo, mGo)
-			fmt.Fprintf(b, "opts=append(opts,client.WithStreamSpec(c.streams[%q]))\n", m.Name)
+			fmt.Fprintf(b, "\topts = append(slices.Clip(opts), client.WithStreamSpec(c.streams[%q]))\n", m.Name)
 			fmt.Fprintf(b, "\treturn c.cli.OpenStream(ctx, %q, %q, nil, opts...)\n}\n\n", fullSvc, m.Name)
 		} else {
 			fmt.Fprintf(b, "func (c *%sClient) %s(ctx context.Context, req *%s, opts ...client.CallOption) (*%s, error) {\n", svcGo, mGo, inGo, outGo)
 			if m.OneWay {
-				fmt.Fprintf(b, "\topts = append(opts, client.WithPattern(message.PatternOneWay))\n")
+				fmt.Fprintf(b, "\topts = append(slices.Clip(opts), client.WithPattern(message.PatternOneWay))\n")
 			}
 			fmt.Fprintf(b, "\treturn client.Call[%s, %s](ctx, c.cli, %q, %q, req, opts...)\n}\n\n", inGo, outGo, fullSvc, m.Name)
 		}
@@ -1096,6 +1463,9 @@ func goFieldType(s *ir.Schema, f *ir.Field, externalTypes bool, extPkgs *extPkgR
 	if f.Repeated {
 		return "[]" + elem
 	}
+	if isScalarOrEnumValuePointer(s, f, externalTypes) && !strings.HasPrefix(elem, "*") {
+		return "*" + elem
+	}
 	return elem
 }
 
@@ -1103,9 +1473,9 @@ func goScalarOrRef(s *ir.Schema, t string, externalTypes bool, extPkgs *extPkgRe
 	switch t {
 	case "string":
 		return "string"
-	case "int32", "sint32", "sfixed32", "integer":
+	case "int32", "sint32", "sfixed32":
 		return "int32"
-	case "int64", "sint64", "sfixed64":
+	case "int64", "sint64", "sfixed64", "integer":
 		return "int64"
 	case "uint32", "fixed32":
 		return "uint32"
@@ -1237,7 +1607,7 @@ func messageValidationMode(s *ir.Schema, typeName string, externalTypes bool, ex
 		return valModeNone
 	}
 	if msg := s.FindMessage(typeName); msg != nil {
-		if externalTypes && extPkgs.isExternalMessage(msg) {
+		if externalTypes && msg.Imported {
 			return valModeOptionalInterface
 		}
 		return valModeDirect
@@ -1350,16 +1720,11 @@ func (r *extPkgResolver) imports() []extGoImport {
 	return r.ordered
 }
 
-func (r *extPkgResolver) isExternalMessage(m *ir.MessageType) bool {
-	if r == nil || !r.externalTypes || m == nil || !m.Imported {
-		return false
-	}
-	_, ok := r.byGoPkg[m.GoPackage]
-	return ok
-}
-
 func (r *extPkgResolver) localMessageIdent(s *ir.Schema, m *ir.MessageType, externalTypes bool) string {
 	if externalTypes {
+		if len(m.Scope) > 0 {
+			return ident(strings.Join(m.Scope, "."), true)
+		}
 		return ident(stripOwnPkg(s, m.Name, m.Package), true)
 	}
 	return ident(stripPkg(s, m.Name), false)
@@ -1367,7 +1732,7 @@ func (r *extPkgResolver) localMessageIdent(s *ir.Schema, m *ir.MessageType, exte
 
 func (r *extPkgResolver) messageTypeRef(s *ir.Schema, m *ir.MessageType, externalTypes bool) string {
 	if externalTypes {
-		local := ident(stripOwnPkg(s, m.Name, m.Package), true)
+		local := r.localMessageIdent(s, m, true)
 		if r != nil && m.Imported {
 			if imp, ok := r.byGoPkg[m.GoPackage]; ok {
 				return imp.alias + "." + local
@@ -1381,6 +1746,9 @@ func (r *extPkgResolver) messageTypeRef(s *ir.Schema, m *ir.MessageType, externa
 func (r *extPkgResolver) enumTypeRef(s *ir.Schema, en *ir.EnumType, externalTypes bool) string {
 	if externalTypes {
 		local := ident(stripOwnPkg(s, en.Name, en.Package), true)
+		if len(en.Scope) > 0 {
+			local = ident(strings.Join(en.Scope, "."), true)
+		}
 		if r != nil && en.Imported {
 			if imp, ok := r.byGoPkg[en.GoPackage]; ok {
 				return imp.alias + "." + local
@@ -1447,6 +1815,7 @@ func ident(name string, externalTypes bool) string {
 
 // protoGoIdent converts a protobuf identifier or nested type name ("order_id",
 // "Outer.Inner", "Outer_Inner") into the exact Go identifier emitted by protoc-gen-go.
+// Non-identifier characters are strictly stripped so crafted schema names cannot inject Go code.
 func protoGoIdent(name string) string {
 	if name == "" {
 		return "ArgosItem"
@@ -1469,6 +1838,9 @@ func protoGoIdent(name string) string {
 	if r := []rune(out)[0]; unicode.IsDigit(r) {
 		out = "X" + out
 	}
+	if token.IsKeyword(out) {
+		out = "X" + out
+	}
 	return out
 }
 
@@ -1476,8 +1848,11 @@ func protoGoCamelCase(s string) string {
 	var b []byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if !isASCIIIdentByte(c) {
+			continue
+		}
 		switch {
-		case c == '_' && i == 0:
+		case c == '_' && len(b) == 0:
 			b = append(b, 'X')
 		case c == '_' && i+1 < len(s) && isASCIILower(s[i+1]):
 			// Drop underscore and uppercase the following ASCII lowercase letter.
@@ -1494,6 +1869,10 @@ func protoGoCamelCase(s string) string {
 		}
 	}
 	return string(b)
+}
+
+func isASCIIIdentByte(c byte) bool {
+	return isASCIILower(c) || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func isASCIILower(c byte) bool {
@@ -1551,13 +1930,20 @@ func sanitizePkgName(p string) string {
 			b.WriteRune(r)
 		}
 	}
-	if b.Len() > 0 && unicode.IsDigit(rune(b.String()[0])) {
-		return "v" + b.String()
+	out := b.String()
+	if out == "" {
+		return ""
 	}
-	if token.IsKeyword(b.String()) {
-		return "_" + b.String()
+	if out == "_" {
+		return "gen"
 	}
-	return b.String()
+	if unicode.IsDigit([]rune(out)[0]) {
+		return "v" + out
+	}
+	if token.IsKeyword(out) {
+		return "_" + out
+	}
+	return out
 }
 
 func pkgNameFromGoPackage(gp string) string {
@@ -1572,5 +1958,7 @@ func pkgNameFromGoPackage(gp string) string {
 }
 
 func cleanComment(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
 	return strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
 }

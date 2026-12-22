@@ -52,7 +52,7 @@ func checkImportsExact(t *testing.T, src []byte) {
 		}
 	}
 	for _, pkg := range []string{
-		"context", "json", "fmt", "regexp", "strconv", "strings", "utf8",
+		"context", "json", "fmt", "regexp", "slices", "strconv", "strings", "sync", "utf8",
 		"client", "codec", "contract", "errors", "message", "pipeline", "server",
 		"anypb", "durationpb", "emptypb", "fieldmaskpb", "structpb", "timestamppb", "wrapperspb",
 	} {
@@ -704,11 +704,14 @@ func TestGenerateMultiFileImportsAndWKTsExternalTypesCompilesAndRuns(t *testing.
 		`commonv1 "example.com/common/v1"`,
 		"Health(ctx context.Context, req *emptypb.Empty) (*emptypb.Empty, error)",
 		"Submit(ctx context.Context, req *WKTShowcaseReq) (*timestamppb.Timestamp, error)",
-		"func (m *Money) Validate() error",
+		"func (m *WKTShowcaseReq) Validate() error",
 	} {
 		if !strings.Contains(code, want) {
 			t.Fatalf("expected %q in ExternalTypes=true generated code:\n%s", want, code)
 		}
+	}
+	if strings.Contains(code, "func (m *Money) Validate() error") {
+		t.Fatalf("imported message Money must not be emitted in ExternalTypes=true code:\n%s", code)
 	}
 	for _, unusedWKT := range []string{
 		`"google.golang.org/protobuf/types/known/anypb"`,

@@ -258,3 +258,50 @@ func TestValidateWellKnownTypesAsFieldsAndRPCMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateS04S08S09Regressions(t *testing.T) {
+	t.Parallel()
+
+	uLow := uint64(18446744073709551615)
+	uHigh := uint64(18446744073709551614)
+	s := &ir.Schema{
+		Package: "acme.v1",
+		Messages: []*ir.MessageType{
+			{
+				Name: "Req",
+				Fields: []*ir.Field{
+					{Name: "arr_bad_neg", Number: 1, Type: "string", Repeated: true, Validate: &ir.ValidateRule{MinItems: intPtr(-1)}},
+					{Name: "arr_bad_ord", Number: 2, Type: "string", Repeated: true, Validate: &ir.ValidateRule{MinItems: intPtr(5), MaxItems: intPtr(2)}},
+					{Name: "arr_bad_item", Number: 3, Type: "string", Repeated: true, Validate: &ir.ValidateRule{Items: &ir.ValidateRule{Pattern: "[bad"}}},
+					{Name: "u64_bad", Number: 4, Type: "uint64", Validate: &ir.ValidateRule{MinUint: &uLow, MaxUint: &uHigh}},
+				},
+			},
+		},
+		Services: []*ir.ServiceDef{
+			{
+				Name: "Svc",
+				Methods: []*ir.MethodDef{
+					{Name: "BadMode", InputType: "Req", OutputType: "Req", ServerStreaming: true, Tool: contract.ToolAnnotations{StreamMode: "invalid"}},
+					{Name: "ModeOnUnary", InputType: "Req", OutputType: "Req", Tool: contract.ToolAnnotations{StreamMode: "collect_last"}},
+					{Name: "NegItems", InputType: "Req", OutputType: "Req", ServerStreaming: true, Tool: contract.ToolAnnotations{StreamMode: "collect_array", MaxItems: -1}},
+					{Name: "StreamOk1", InputType: "Req", OutputType: "Req", ServerStreaming: true, Tool: contract.ToolAnnotations{Name: "dup_stream", StreamMode: "collect_last", MaxItems: 1}},
+					{Name: "StreamOk2", InputType: "Req", OutputType: "Req", ServerStreaming: true, Tool: contract.ToolAnnotations{Name: "dup_stream", StreamMode: "collect_array", MaxItems: 0}},
+				},
+			},
+		},
+	}
+
+	diags := validate.Schema(s)
+	for _, code := range []string{
+		"INVALID_VALIDATE_RULE",
+		"INVALID_REGEX",
+		"INVALID_TOOL_STREAM_MODE",
+		"INVALID_TOOL_MAX_ITEMS",
+		"DUPLICATE_TOOL_NAME",
+	} {
+		if !hasCode(diags, code) {
+			t.Fatalf("expected diagnostic %s, got %+v", code, diags)
+		}
+	}
+}
+

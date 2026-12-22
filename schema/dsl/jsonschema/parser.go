@@ -38,11 +38,12 @@ func Parse(data []byte) (*ir.Schema, error) {
 	_, hasDefs := rawObj["$defs"]
 	_, hasLegacyDefs := rawObj["definitions"]
 	_, hasRef := rawObj["$ref"]
-	isJSONSchema := hasType || hasProps || hasDefs || hasLegacyDefs || hasRef
+	_, hasAllOf := rawObj["allOf"]
+	isJSONSchema := hasType || hasProps || hasDefs || hasLegacyDefs || hasRef || hasAllOf
 
 	if !isArgosContract && !isJSONSchema {
 		return nil, errors.New(errors.CodeInvalidArgument,
-			"JSON object is neither an Argos contract (services/messages/enums) nor a Draft 2020-12 JSON Schema (type/properties/$defs)")
+			"JSON object is neither an Argos contract (services/messages/enums) nor a Draft 2020-12 JSON Schema (type/properties/$defs/allOf)")
 	}
 
 	var s ir.Schema
@@ -145,7 +146,7 @@ func parseArgosContract(data []byte, rawObj map[string]any, s *ir.Schema) error 
 		return errors.Wrap(errors.CodeInvalidArgument, "failed to parse JSON schema contract", err)
 	}
 
-	// Preserve exact 64-bit integer min/max bounds from rawObj if present, and ensure non-nil slices.
+	// Preserve exact 64-bit integer/uint64 min/max bounds from rawObj if present, and ensure non-nil slices.
 	for _, en := range s.Enums {
 		if en.Values == nil {
 			en.Values = []ir.EnumValue{}
@@ -163,30 +164,68 @@ func parseArgosContract(data []byte, rawObj map[string]any, s *ir.Schema) error 
 			}
 		}
 		for fi, f := range m.Fields {
-			if f.Validate != nil && len(f.Validate.Enum) > 0 {
-				// Validate non-empty enum entries already unmarshaled; check raw array for nulls.
-				if fi < len(rawFields) {
-					if rf, ok := rawFields[fi].(map[string]any); ok {
-						if rv, ok := rf["validate"].(map[string]any); ok {
-							if err := guardStringSliceNoNull(rv, "enum"); err != nil {
-								return err
-							}
-							populateExactIntBounds(f.Validate, rv, "min", "max")
+			if f.Validate == nil || fi >= len(rawFields) {
+				continue
+			}
+			if rf, ok := rawFields[fi].(map[string]any); ok {
+				if rv, ok := rf["validate"].(map[string]any); ok {
+					if len(f.Validate.Enum) > 0 {
+						if err := guardStringSliceNoNull(rv, "enum"); err != nil {
+							return err
 						}
 					}
-				}
-			} else if f.Validate != nil && fi < len(rawFields) {
-				if rf, ok := rawFields[fi].(map[string]any); ok {
-					if rv, ok := rf["validate"].(map[string]any); ok {
-						populateExactIntBounds(f.Validate, rv, "min", "max")
+					populateExactIntBounds(f.Validate, rv, "min", "max")
+					if f.Validate.Items != nil {
+						if ritems, ok := rv["items"].(map[string]any); ok {
+							if len(f.Validate.Items.Enum) > 0 {
+								if err := guardStringSliceNoNull(ritems, "enum"); err != nil {
+									return err
+								}
+							}
+							populateExactIntBounds(f.Validate.Items, ritems, "min", "max")
+						}
 					}
 				}
 			}
 		}
 	}
-	for _, svc := range s.Services {
+	rawSvcs, _ := rawObj["services"].([]any)
+	for si, svc := range s.Services {
 		if svc.Methods == nil {
 			svc.Methods = []*ir.MethodDef{}
+		}
+		var rawMethods []any
+		if si < len(rawSvcs) {
+			if rs, ok := rawSvcs[si].(map[string]any); ok {
+				rawMethods, _ = rs["methods"].([]any)
+			}
+		}
+		for mi, meth := range svc.Methods {
+			if mi >= len(rawMethods) {
+				continue
+			}
+			rm, ok := rawMethods[mi].(map[string]any)
+			if !ok {
+				continue
+			}
+			if rawMode, exists := rm["x-tool-stream-mode"]; exists && rawMode != nil {
+				mode, ok := rawMode.(string)
+				if !ok {
+					return errors.Newf(errors.CodeInvalidArgument, "%s.%s: \"x-tool-stream-mode\" must be a string", svc.Name, meth.Name)
+				}
+				meth.Tool.StreamMode = mode
+			}
+			if rawMax, exists := rm["x-tool-max-items"]; exists && rawMax != nil {
+				num, ok := rawMax.(json.Number)
+				if !ok {
+					return errors.Newf(errors.CodeInvalidArgument, "%s.%s: \"x-tool-max-items\" must be an integer", svc.Name, meth.Name)
+				}
+				n, err := strconv.Atoi(num.String())
+				if err != nil {
+					return errors.Wrap(errors.CodeInvalidArgument, svc.Name+"."+meth.Name+": x-tool-max-items must be an integer", err)
+				}
+				meth.Tool.MaxItems = n
+			}
 		}
 	}
 	return nil
@@ -241,11 +280,15 @@ func populateExactIntBounds(vr *ir.ValidateRule, raw map[string]any, minKey, max
 	if num, ok := raw[minKey].(json.Number); ok {
 		if i64, err := strconv.ParseInt(num.String(), 10, 64); err == nil {
 			vr.MinInt = &i64
+		} else if u64, err := strconv.ParseUint(num.String(), 10, 64); err == nil {
+			vr.MinUint = &u64
 		}
 	}
 	if num, ok := raw[maxKey].(json.Number); ok {
 		if i64, err := strconv.ParseInt(num.String(), 10, 64); err == nil {
 			vr.MaxInt = &i64
+		} else if u64, err := strconv.ParseUint(num.String(), 10, 64); err == nil {
+			vr.MaxUint = &u64
 		}
 	}
 }
@@ -315,6 +358,18 @@ func compileJSONSchemaDraft(root map[string]any, isArgosContract bool, out *ir.S
 		if _, hasRef := defObj["$ref"]; hasRef {
 			continue
 		}
+		if _, hasAllOf := defObj["allOf"]; hasAllOf {
+			flattened, err := c.flattenAllOf(defObj, map[string]bool{name: true})
+			if err != nil {
+				return err
+			}
+			if isNamedObjectMessageSchema(flattened) {
+				c.namedObjs[name] = true
+			} else if isStringEnumSchema(flattened) {
+				c.namedEnums[name] = true
+			}
+			continue
+		}
 		if isStringEnumSchema(defObj) {
 			c.namedEnums[name] = true
 		} else if isNamedObjectMessageSchema(defObj) {
@@ -326,7 +381,8 @@ func compileJSONSchemaDraft(root map[string]any, isArgosContract bool, out *ir.S
 	_, rootHasType := root["type"]
 	_, rootHasProps := root["properties"]
 	_, rootHasRef := root["$ref"]
-	hasRootSchema := !isArgosContract && (rootHasType || rootHasProps || rootHasRef)
+	_, rootHasAllOf := root["allOf"]
+	hasRootSchema := !isArgosContract && (rootHasType || rootHasProps || rootHasRef || rootHasAllOf)
 	if hasRootSchema {
 		if err := validateSchemaTypeKeyword(root); err != nil {
 			return err
@@ -336,8 +392,18 @@ func compileJSONSchemaDraft(root map[string]any, isArgosContract bool, out *ir.S
 		if title == "" {
 			title = "Root"
 		}
-		if !rootHasRef && isNamedObjectMessageSchema(root) {
-			c.rootMsgName = title
+		if !rootHasRef {
+			candidate := root
+			if rootHasAllOf {
+				flattened, err := c.flattenAllOf(root, map[string]bool{"#": true})
+				if err != nil {
+					return err
+				}
+				candidate = flattened
+			}
+			if isNamedObjectMessageSchema(candidate) {
+				c.rootMsgName = title
+			}
 		}
 	}
 
@@ -380,34 +446,43 @@ func compileJSONSchemaDraft(root map[string]any, isArgosContract bool, out *ir.S
 					return err
 				}
 			}
-		} else if isStringEnumSchema(root) {
-			title, _ := root["title"].(string)
-			if strings.TrimSpace(title) == "" {
-				title = "Root"
+		} else {
+			rootObj := root
+			if rootHasAllOf {
+				flattened, err := c.flattenAllOf(root, map[string]bool{"#": true})
+				if err != nil {
+					return err
+				}
+				rootObj = flattened
 			}
-			if _, err := c.buildEnum(title, root); err != nil {
-				return err
+			if isStringEnumSchema(rootObj) {
+				title, _ := root["title"].(string)
+				if strings.TrimSpace(title) == "" {
+					title = "Root"
+				}
+				if _, err := c.buildEnum(title, rootObj); err != nil {
+					return err
+				}
+			} else if isNamedObjectMessageSchema(rootObj) {
+				if _, err := c.buildObjectMessage(c.rootMsgName, rootObj); err != nil {
+					return err
+				}
+			} else if t, _, hasT, _ := parseSchemaType(rootObj); hasT && t != "" {
+				// A top-level primitive/array JSON Schema with no $defs produces a single-field wrapper message if titled.
+				title, _ := root["title"].(string)
+				title = strings.TrimSpace(title)
+				if title == "" {
+					title = "Root"
+				}
+				f, err := c.compileField(title, "value", 1, rootObj, false, map[string]bool{"#": true})
+				if err != nil {
+					return err
+				}
+				c.schema.Messages = append(c.schema.Messages, &ir.MessageType{
+					Name:   title,
+					Fields: []*ir.Field{f},
+				})
 			}
-		} else if isNamedObjectMessageSchema(root) {
-			if _, err := c.buildObjectMessage(c.rootMsgName, root); err != nil {
-				return err
-			}
-		} else if t, _ := root["type"].(string); t != "" {
-			// A top-level primitive/array JSON Schema with no $defs produces a single-field wrapper message if titled,
-			// or if $defs already populated messages/enums, validate its structure.
-			title, _ := root["title"].(string)
-			title = strings.TrimSpace(title)
-			if title == "" {
-				title = "Root"
-			}
-			f, err := c.compileField(title, "value", 1, root, false, map[string]bool{"#": true})
-			if err != nil {
-				return err
-			}
-			c.schema.Messages = append(c.schema.Messages, &ir.MessageType{
-				Name:   title,
-				Fields: []*ir.Field{f},
-			})
 		}
 	}
 
@@ -415,19 +490,62 @@ func compileJSONSchemaDraft(root map[string]any, isArgosContract bool, out *ir.S
 }
 
 func validateSchemaTypeKeyword(obj map[string]any) error {
+	_, _, _, err := parseSchemaType(obj)
+	return err
+}
+
+func parseSchemaType(obj map[string]any) (typ string, nullable bool, hasType bool, err error) {
 	rawType, exists := obj["type"]
 	if !exists {
-		return nil
+		return "", false, false, nil
 	}
-	t, ok := rawType.(string)
-	if !ok {
-		return errors.New(errors.CodeInvalidArgument, "JSON Schema \"type\" must be a string")
+	checkType := func(t string) error {
+		switch t {
+		case "object", "string", "integer", "number", "boolean", "array", "null":
+			return nil
+		default:
+			return errors.Newf(errors.CodeInvalidArgument, "unsupported JSON Schema type %q", t)
+		}
 	}
-	switch t {
-	case "object", "string", "integer", "number", "boolean", "array", "null":
-		return nil
+	switch v := rawType.(type) {
+	case string:
+		if err := checkType(v); err != nil {
+			return "", false, false, err
+		}
+		return v, v == "null", true, nil
+	case []any:
+		if len(v) == 0 {
+			return "", false, false, errors.New(errors.CodeInvalidArgument, "JSON Schema \"type\" array cannot be empty")
+		}
+		seen := make(map[string]bool, len(v))
+		var nonNull []string
+		for _, elem := range v {
+			s, ok := elem.(string)
+			if !ok {
+				return "", false, false, errors.New(errors.CodeInvalidArgument, "JSON Schema \"type\" array elements must be strings")
+			}
+			if err := checkType(s); err != nil {
+				return "", false, false, err
+			}
+			if s == "null" {
+				nullable = true
+				continue
+			}
+			if !seen[s] {
+				seen[s] = true
+				nonNull = append(nonNull, s)
+			}
+		}
+		switch len(nonNull) {
+		case 0:
+			return "null", true, true, nil
+		case 1:
+			return nonNull[0], nullable, true, nil
+		default:
+			return "", false, false, errors.Newf(errors.CodeInvalidArgument, "JSON Schema union \"type\" %v supports at most one non-null type", nonNull)
+		}
 	default:
-		return errors.Newf(errors.CodeInvalidArgument, "unsupported JSON Schema type %q", t)
+		return "", false, false, errors.New(errors.CodeInvalidArgument, "JSON Schema \"type\" must be a string or array of strings")
 	}
 }
 
@@ -436,7 +554,10 @@ func isStringEnumSchema(obj map[string]any) bool {
 	if !hasEnum {
 		return false
 	}
-	t, hasType := obj["type"].(string)
+	t, _, hasType, err := parseSchemaType(obj)
+	if err != nil {
+		return false
+	}
 	if hasType && t != "string" {
 		return false
 	}
@@ -456,7 +577,7 @@ func isNamedObjectMessageSchema(obj map[string]any) bool {
 	if _, hasProps := obj["properties"]; hasProps {
 		return true
 	}
-	t, _ := obj["type"].(string)
+	t, _, _, _ := parseSchemaType(obj)
 	if t != "object" {
 		return false
 	}
@@ -469,71 +590,243 @@ func isNamedObjectMessageSchema(obj map[string]any) bool {
 	return true
 }
 
+func (c *schemaCompiler) flattenAllOf(obj map[string]any, chain map[string]bool) (map[string]any, error) {
+	rawAllOf, hasAllOf := obj["allOf"]
+	if !hasAllOf {
+		return obj, nil
+	}
+	if rawAllOf == nil {
+		return nil, errors.New(errors.CodeInvalidArgument, "JSON Schema \"allOf\" cannot be null")
+	}
+	branches, ok := rawAllOf.([]any)
+	if !ok {
+		return nil, errors.New(errors.CodeInvalidArgument, "JSON Schema \"allOf\" must be an array")
+	}
+
+	merged := make(map[string]any, len(obj))
+	mergedProps := make(map[string]any)
+	hasMergedProps := false
+	reqSeen := make(map[string]bool)
+	var reqList []string
+	nullable := false
+
+	mergeProps := func(src map[string]any) error {
+		rawProps, exists := src["properties"]
+		if !exists {
+			return nil
+		}
+		if rawProps == nil {
+			return errors.New(errors.CodeInvalidArgument, "JSON Schema \"properties\" cannot be null")
+		}
+		pm, ok := rawProps.(map[string]any)
+		if !ok {
+			return errors.New(errors.CodeInvalidArgument, "JSON Schema \"properties\" must be a JSON object")
+		}
+		hasMergedProps = true
+		for _, k := range sortedMapKeys(pm) {
+			if existing, dup := mergedProps[k]; dup {
+				if exMap, ok1 := existing.(map[string]any); ok1 {
+					if newMap, ok2 := pm[k].(map[string]any); ok2 {
+						mergedProps[k] = mergeSchemaMaps(newMap, exMap)
+						continue
+					}
+				}
+			}
+			mergedProps[k] = pm[k]
+		}
+		return nil
+	}
+	mergeReq := func(src map[string]any) error {
+		rawReq, exists := src["required"]
+		if !exists {
+			return nil
+		}
+		if rawReq == nil {
+			return errors.New(errors.CodeInvalidArgument, "JSON Schema \"required\" cannot be null")
+		}
+		if err := guardStringSliceNoNull(src, "required"); err != nil {
+			return err
+		}
+		for _, r := range rawReq.([]any) {
+			rs := r.(string)
+			if !reqSeen[rs] {
+				reqSeen[rs] = true
+				reqList = append(reqList, rs)
+			}
+		}
+		return nil
+	}
+
+	for _, rawBranch := range branches {
+		if rawBranch == nil {
+			return nil, errors.New(errors.CodeInvalidArgument, "JSON Schema \"allOf\" element cannot be null")
+		}
+		branchObj, ok := rawBranch.(map[string]any)
+		if !ok {
+			return nil, errors.New(errors.CodeInvalidArgument, "JSON Schema \"allOf\" element must be a JSON object")
+		}
+		target, _, nextChain, err := c.resolveSchemaTargetWithChain(branchObj, chain)
+		if err != nil {
+			return nil, err
+		}
+		flatBranch, err := c.flattenAllOf(target, nextChain)
+		if err != nil {
+			return nil, err
+		}
+		if t, nb, hasT, err := parseSchemaType(flatBranch); err != nil {
+			return nil, err
+		} else if hasT {
+			if nb {
+				nullable = true
+			}
+			if _, exists := merged["type"]; !exists && t != "null" {
+				merged["type"] = t
+			}
+		}
+		if err := mergeProps(flatBranch); err != nil {
+			return nil, err
+		}
+		if err := mergeReq(flatBranch); err != nil {
+			return nil, err
+		}
+		for _, k := range sortedMapKeys(flatBranch) {
+			if k == "properties" || k == "required" || k == "allOf" || k == "type" || k == "$ref" {
+				continue
+			}
+			if _, exists := merged[k]; !exists {
+				merged[k] = flatBranch[k]
+			}
+		}
+	}
+
+	// Overlay outer obj fields on top so local overrides take precedence.
+	if t, nb, hasT, err := parseSchemaType(obj); err != nil {
+		return nil, err
+	} else if hasT {
+		if nb {
+			nullable = true
+		}
+		if t != "null" {
+			merged["type"] = t
+		}
+	}
+	if err := mergeProps(obj); err != nil {
+		return nil, err
+	}
+	if err := mergeReq(obj); err != nil {
+		return nil, err
+	}
+	for _, k := range sortedMapKeys(obj) {
+		if k == "properties" || k == "required" || k == "allOf" || k == "type" {
+			continue
+		}
+		merged[k] = obj[k]
+	}
+	if nullable {
+		if t, ok := merged["type"].(string); ok && t != "" && t != "null" {
+			merged["type"] = []any{t, "null"}
+		} else if _, exists := merged["type"]; !exists {
+			merged["type"] = "null"
+		}
+	}
+	if hasMergedProps {
+		merged["properties"] = mergedProps
+	}
+	if len(reqList) > 0 {
+		outReq := make([]any, len(reqList))
+		for i, r := range reqList {
+			outReq[i] = r
+		}
+		merged["required"] = outReq
+	}
+	return merged, nil
+}
+
+func mergeSchemaMaps(primary, fallback map[string]any) map[string]any {
+	out := make(map[string]any, len(primary)+len(fallback))
+	for k, v := range fallback {
+		out[k] = v
+	}
+	for k, v := range primary {
+		out[k] = v
+	}
+	return out
+}
+
 // resolveSchemaTarget follows local $ref chains while detecting alias cycles.
 // If the chain reaches a named object or enum definition, it returns (defObj, defName, nil).
 func (c *schemaCompiler) resolveSchemaTarget(obj map[string]any, chain map[string]bool) (map[string]any, string, error) {
+	resolved, name, _, err := c.resolveSchemaTargetWithChain(obj, chain)
+	return resolved, name, err
+}
+
+func (c *schemaCompiler) resolveSchemaTargetWithChain(obj map[string]any, chain map[string]bool) (map[string]any, string, map[string]bool, error) {
 	if err := validateSchemaTypeKeyword(obj); err != nil {
-		return nil, "", err
+		return nil, "", chain, err
 	}
 	rawRef, hasRef := obj["$ref"]
 	if !hasRef {
 		// Also validate array items / map additionalProperties for cycles if this is an alias definition.
-		if t, _ := obj["type"].(string); t == "array" {
+		if t, _, _, _ := parseSchemaType(obj); t == "array" {
 			if itemsRaw, hasItems := obj["items"]; hasItems {
 				if itemsRaw == nil {
-					return nil, "", errors.New(errors.CodeInvalidArgument, "JSON Schema array \"items\" cannot be null")
+					return nil, "", chain, errors.New(errors.CodeInvalidArgument, "JSON Schema array \"items\" cannot be null")
 				}
 				itemsObj, ok := itemsRaw.(map[string]any)
 				if !ok {
-					return nil, "", errors.New(errors.CodeInvalidArgument, "JSON Schema array \"items\" must be an object")
+					return nil, "", chain, errors.New(errors.CodeInvalidArgument, "JSON Schema array \"items\" must be an object")
 				}
 				if _, _, err := c.resolveSchemaTarget(itemsObj, chain); err != nil {
-					return nil, "", err
+					return nil, "", chain, err
 				}
 			}
 		} else if addlRaw, hasAddl := obj["additionalProperties"]; hasAddl && addlRaw != nil {
 			if addlObj, ok := addlRaw.(map[string]any); ok {
 				if _, _, err := c.resolveSchemaTarget(addlObj, chain); err != nil {
-					return nil, "", err
+					return nil, "", chain, err
 				}
 			} else if _, isBool := addlRaw.(bool); !isBool {
-				return nil, "", errors.New(errors.CodeInvalidArgument, "JSON Schema \"additionalProperties\" must be a boolean or object")
+				return nil, "", chain, errors.New(errors.CodeInvalidArgument, "JSON Schema \"additionalProperties\" must be a boolean or object")
 			}
 		}
-		return obj, "", nil
+		return obj, "", chain, nil
 	}
 
 	ref, ok := rawRef.(string)
 	if !ok || strings.TrimSpace(ref) == "" {
-		return nil, "", errors.New(errors.CodeInvalidArgument, "JSON Schema \"$ref\" must be a non-empty string")
+		return nil, "", chain, errors.New(errors.CodeInvalidArgument, "JSON Schema \"$ref\" must be a non-empty string")
 	}
 
 	if ref == "#" {
 		if c.rootMsgName != "" {
-			return c.root, c.rootMsgName, nil
+			return c.root, c.rootMsgName, chain, nil
 		}
 		if chain["#"] {
-			return nil, "", errors.Newf(errors.CodeInvalidArgument, "cyclic $ref detected: %q", ref)
+			return nil, "", chain, errors.Newf(errors.CodeInvalidArgument, "cyclic $ref detected: %q", ref)
 		}
 		nextChain := cloneBoolMap(chain)
 		nextChain["#"] = true
-		return c.resolveSchemaTarget(c.root, nextChain)
+		return c.resolveSchemaTargetWithChain(c.root, nextChain)
 	}
 
 	defName, ok := c.lookupLocalRef(ref)
 	if !ok {
-		return nil, "", errors.Newf(errors.CodeInvalidArgument, "unresolved or unsupported $ref %q", ref)
+		return nil, "", chain, errors.Newf(errors.CodeInvalidArgument, "unresolved or unsupported $ref %q", ref)
 	}
 	defObj := c.defs[defName]
-	if c.namedObjs[defName] || c.namedEnums[defName] {
-		return defObj, defName, nil
-	}
 	if chain[defName] {
-		return nil, "", errors.Newf(errors.CodeInvalidArgument, "cyclic $ref detected: %q", ref)
+		// Named object recursion is allowed when coming through object properties, but direct allOf/alias cycles fail.
+		if c.namedObjs[defName] || c.namedEnums[defName] {
+			return defObj, defName, chain, nil
+		}
+		return nil, "", chain, errors.Newf(errors.CodeInvalidArgument, "cyclic $ref detected: %q", ref)
 	}
 	nextChain := cloneBoolMap(chain)
 	nextChain[defName] = true
-	return c.resolveSchemaTarget(defObj, nextChain)
+	if c.namedObjs[defName] || c.namedEnums[defName] {
+		return defObj, defName, nextChain, nil
+	}
+	return c.resolveSchemaTargetWithChain(defObj, nextChain)
 }
 
 func (c *schemaCompiler) lookupLocalRef(ref string) (string, bool) {
@@ -554,6 +847,13 @@ func (c *schemaCompiler) lookupLocalRef(ref string) (string, bool) {
 func (c *schemaCompiler) buildEnum(name string, obj map[string]any) (*ir.EnumType, error) {
 	if existing, ok := c.builtEnums[name]; ok {
 		return existing, nil
+	}
+	if _, hasAllOf := obj["allOf"]; hasAllOf {
+		flattened, err := c.flattenAllOf(obj, map[string]bool{name: true})
+		if err != nil {
+			return nil, err
+		}
+		obj = flattened
 	}
 	if err := guardStringSliceNoNull(obj, "enum"); err != nil {
 		return nil, err
@@ -581,6 +881,14 @@ func (c *schemaCompiler) buildObjectMessage(name string, obj map[string]any) (*i
 	}
 	if err := validateSchemaTypeKeyword(obj); err != nil {
 		return nil, err
+	}
+	if _, hasAllOf := obj["allOf"]; hasAllOf {
+		// Detect cyclic allOf before memoizing msg.
+		flattened, err := c.flattenAllOf(obj, map[string]bool{name: true})
+		if err != nil {
+			return nil, err
+		}
+		obj = flattened
 	}
 	desc, _ := obj["description"].(string)
 	msg := &ir.MessageType{
@@ -635,15 +943,33 @@ func (c *schemaCompiler) buildObjectMessage(name string, obj map[string]any) (*i
 }
 
 func (c *schemaCompiler) compileField(parentName, propName string, num int, propObj map[string]any, required bool, chain map[string]bool) (*ir.Field, error) {
+	if _, hasAllOf := propObj["allOf"]; hasAllOf {
+		flattened, err := c.flattenAllOf(propObj, chain)
+		if err != nil {
+			return nil, err
+		}
+		propObj = flattened
+	}
 	resolvedObj, refName, err := c.resolveSchemaTarget(propObj, chain)
 	if err != nil {
 		return nil, err
 	}
+	if _, hasAllOf := resolvedObj["allOf"]; hasAllOf && refName == "" {
+		flattened, err := c.flattenAllOf(resolvedObj, chain)
+		if err != nil {
+			return nil, err
+		}
+		resolvedObj = flattened
+	}
+
+	_, propNullable, _, _ := parseSchemaType(propObj)
+	typ, resNullable, _, _ := parseSchemaType(resolvedObj)
 
 	f := &ir.Field{
 		Name:     propName,
 		JSONName: propName,
 		Number:   num,
+		Nullable: propNullable || resNullable,
 	}
 	if desc, ok := firstString(propObj, resolvedObj, "description"); ok {
 		f.Description = desc
@@ -666,7 +992,6 @@ func (c *schemaCompiler) compileField(parentName, propName string, num int, prop
 		return f, nil
 	}
 
-	typ, _ := resolvedObj["type"].(string)
 	switch typ {
 	case "string":
 		if enc, _ := resolvedObj["contentEncoding"].(string); enc == "base64" {
@@ -694,11 +1019,25 @@ func (c *schemaCompiler) compileField(parentName, propName string, num int, prop
 		if !ok {
 			return nil, errors.Newf(errors.CodeInvalidArgument, "%s.%s.items must be a JSON object", parentName, propName)
 		}
+		resolvedItemObj, itemRefName, err := c.resolveSchemaTarget(itemsObj, chain)
+		if err != nil {
+			return nil, err
+		}
 		elemType, err := c.resolveElementOrValueType(parentName+"_"+propName, itemsObj, chain)
 		if err != nil {
 			return nil, err
 		}
 		f.Type = elemType
+		itemVR, err := extractJSONSchemaValidateRule(itemsObj, resolvedItemObj, false, itemRefName != "" && c.namedEnums[itemRefName])
+		if err != nil {
+			return nil, err
+		}
+		if itemVR != nil {
+			if f.Validate == nil {
+				f.Validate = &ir.ValidateRule{}
+			}
+			f.Validate.Items = itemVR
+		}
 	case "object", "":
 		if _, hasProps := resolvedObj["properties"]; hasProps {
 			inlineName := parentName + "_" + propName
@@ -740,6 +1079,13 @@ func (c *schemaCompiler) compileField(parentName, propName string, num int, prop
 }
 
 func (c *schemaCompiler) resolveElementOrValueType(synthName string, obj map[string]any, chain map[string]bool) (string, error) {
+	if _, hasAllOf := obj["allOf"]; hasAllOf {
+		flattened, err := c.flattenAllOf(obj, chain)
+		if err != nil {
+			return "", err
+		}
+		obj = flattened
+	}
 	resolvedObj, refName, err := c.resolveSchemaTarget(obj, chain)
 	if err != nil {
 		return "", err
@@ -747,7 +1093,7 @@ func (c *schemaCompiler) resolveElementOrValueType(synthName string, obj map[str
 	if refName != "" {
 		return refName, nil
 	}
-	typ, _ := resolvedObj["type"].(string)
+	typ, _, _, _ := parseSchemaType(resolvedObj)
 	switch typ {
 	case "string":
 		if enc, _ := resolvedObj["contentEncoding"].(string); enc == "base64" {
@@ -788,22 +1134,36 @@ func extractJSONSchemaValidateRule(primary, fallback map[string]any, required bo
 		vr.MaxLen = &n
 		hasAny = true
 	}
+	if n, ok, err := intFromMaps(primary, fallback, "minItems"); err != nil {
+		return nil, err
+	} else if ok {
+		vr.MinItems = &n
+		hasAny = true
+	}
+	if n, ok, err := intFromMaps(primary, fallback, "maxItems"); err != nil {
+		return nil, err
+	} else if ok {
+		vr.MaxItems = &n
+		hasAny = true
+	}
 	if pat, ok := firstString(primary, fallback, "pattern"); ok {
 		vr.Pattern = pat
 		hasAny = true
 	}
-	if f64, i64, ok, err := numFromMaps(primary, fallback, "minimum"); err != nil {
+	if f64, i64, u64, ok, err := numFromMaps(primary, fallback, "minimum"); err != nil {
 		return nil, err
 	} else if ok {
 		vr.Min = &f64
 		vr.MinInt = i64
+		vr.MinUint = u64
 		hasAny = true
 	}
-	if f64, i64, ok, err := numFromMaps(primary, fallback, "maximum"); err != nil {
+	if f64, i64, u64, ok, err := numFromMaps(primary, fallback, "maximum"); err != nil {
 		return nil, err
 	} else if ok {
 		vr.Max = &f64
 		vr.MaxInt = i64
+		vr.MaxUint = u64
 		hasAny = true
 	}
 	if !targetIsNamedEnum {
@@ -888,7 +1248,7 @@ func intFromMaps(primary, fallback map[string]any, key string) (int, bool, error
 	return 0, false, nil
 }
 
-func numFromMaps(primary, fallback map[string]any, key string) (float64, *int64, bool, error) {
+func numFromMaps(primary, fallback map[string]any, key string) (float64, *int64, *uint64, bool, error) {
 	for _, m := range []map[string]any{primary, fallback} {
 		v, exists := m[key]
 		if !exists {
@@ -896,19 +1256,22 @@ func numFromMaps(primary, fallback map[string]any, key string) (float64, *int64,
 		}
 		num, ok := v.(json.Number)
 		if !ok {
-			return 0, nil, false, errors.Newf(errors.CodeInvalidArgument, "%q must be a number", key)
+			return 0, nil, nil, false, errors.Newf(errors.CodeInvalidArgument, "%q must be a number", key)
 		}
 		var i64Ptr *int64
+		var u64Ptr *uint64
 		if i64, err := strconv.ParseInt(num.String(), 10, 64); err == nil {
 			i64Ptr = &i64
+		} else if u64, err := strconv.ParseUint(num.String(), 10, 64); err == nil {
+			u64Ptr = &u64
 		}
 		f64, err := num.Float64()
 		if err != nil {
-			return 0, nil, false, errors.Wrap(errors.CodeInvalidArgument, key+" must be a valid number", err)
+			return 0, nil, nil, false, errors.Wrap(errors.CodeInvalidArgument, key+" must be a valid number", err)
 		}
-		return f64, i64Ptr, true, nil
+		return f64, i64Ptr, u64Ptr, true, nil
 	}
-	return 0, nil, false, nil
+	return 0, nil, nil, false, nil
 }
 
 func sortedMapKeys(m map[string]any) []string {

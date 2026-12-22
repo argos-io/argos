@@ -13,15 +13,20 @@ import (
 
 // ValidateRule specifies zero-reflection field validation constraints.
 type ValidateRule struct {
-	Required bool     `json:"required,omitempty"`
-	MinLen   *int     `json:"min_len,omitempty"`
-	MaxLen   *int     `json:"max_len,omitempty"`
-	Pattern  string   `json:"pattern,omitempty"`
-	Min      *float64 `json:"min,omitempty"`
-	Max      *float64 `json:"max,omitempty"`
-	MinInt   *int64   `json:"-"`
-	MaxInt   *int64   `json:"-"`
-	Enum     []string `json:"enum,omitempty"`
+	Required bool          `json:"required,omitempty"`
+	MinLen   *int          `json:"min_len,omitempty"`
+	MaxLen   *int          `json:"max_len,omitempty"`
+	Pattern  string        `json:"pattern,omitempty"`
+	Min      *float64      `json:"min,omitempty"`
+	Max      *float64      `json:"max,omitempty"`
+	MinInt   *int64        `json:"-"`
+	MaxInt   *int64        `json:"-"`
+	MinUint  *uint64       `json:"-"`
+	MaxUint  *uint64       `json:"-"`
+	MinItems *int          `json:"min_items,omitempty"`
+	MaxItems *int          `json:"max_items,omitempty"`
+	Items    *ValidateRule `json:"items,omitempty"`
+	Enum     []string      `json:"enum,omitempty"`
 }
 
 // EnumValue describes a single enum constant.
@@ -38,6 +43,7 @@ type EnumType struct {
 	Package     string      `json:"package,omitempty"`
 	GoPackage   string      `json:"go_package,omitempty"`
 	Imported    bool        `json:"imported,omitempty"`
+	Scope       []string    `json:"scope,omitempty"`
 }
 
 // Field describes a message field in the schema.
@@ -47,6 +53,9 @@ type Field struct {
 	Number        int                  `json:"number"`
 	Type          string               `json:"type"` // string, int32, int64, uint32, uint64, float, double, bool, bytes, or Message/Enum name
 	Repeated      bool                 `json:"repeated,omitempty"`
+	Optional      bool                 `json:"optional,omitempty"`
+	Nullable      bool                 `json:"nullable,omitempty"`
+	Oneof         string               `json:"oneof,omitempty"`
 	MapKeyType    string               `json:"map_key_type,omitempty"`
 	MapValueType  string               `json:"map_value_type,omitempty"`
 	Description   string               `json:"description,omitempty"`
@@ -62,9 +71,11 @@ type MessageType struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description,omitempty"`
 	Fields      []*Field `json:"fields"`
+	Oneofs      []string `json:"oneofs,omitempty"`
 	Package     string   `json:"package,omitempty"`
 	GoPackage   string   `json:"go_package,omitempty"`
 	Imported    bool     `json:"imported,omitempty"`
+	Scope       []string `json:"scope,omitempty"`
 }
 
 // MethodDef describes an RPC/stream/event method inside a service.
@@ -108,17 +119,23 @@ func (s *Schema) FindMessage(name string) *MessageType {
 	if s == nil || name == "" {
 		return nil
 	}
+	for _, m := range s.Messages {
+		if m != nil && m.Name == name {
+			return m
+		}
+	}
 	rawNoDot := strings.TrimPrefix(name, ".")
 	trimmed := rawNoDot
 	if s.Package != "" {
 		trimmed = strings.TrimPrefix(trimmed, s.Package+".")
 	}
 	underscored := strings.ReplaceAll(trimmed, ".", "_")
+	var dotFallback *MessageType
 	for _, m := range s.Messages {
 		if m == nil {
 			continue
 		}
-		if m.Name == name || m.Name == rawNoDot || m.Name == trimmed || m.Name == underscored {
+		if m.Name == trimmed || m.Name == underscored {
 			return m
 		}
 		if m.Package != "" && strings.HasPrefix(rawNoDot, m.Package+".") {
@@ -127,8 +144,11 @@ func (s *Schema) FindMessage(name string) *MessageType {
 				return m
 			}
 		}
+		if dotFallback == nil && (m.Name == rawNoDot || strings.TrimPrefix(m.Name, ".") == rawNoDot || strings.TrimPrefix(m.Name, ".") == underscored) {
+			dotFallback = m
+		}
 	}
-	return nil
+	return dotFallback
 }
 
 // FindEnum looks up an EnumType by simple, nested, or qualified name.
@@ -136,17 +156,23 @@ func (s *Schema) FindEnum(name string) *EnumType {
 	if s == nil || name == "" {
 		return nil
 	}
+	for _, e := range s.Enums {
+		if e != nil && e.Name == name {
+			return e
+		}
+	}
 	rawNoDot := strings.TrimPrefix(name, ".")
 	trimmed := rawNoDot
 	if s.Package != "" {
 		trimmed = strings.TrimPrefix(trimmed, s.Package+".")
 	}
 	underscored := strings.ReplaceAll(trimmed, ".", "_")
+	var dotFallback *EnumType
 	for _, e := range s.Enums {
 		if e == nil {
 			continue
 		}
-		if e.Name == name || e.Name == rawNoDot || e.Name == trimmed || e.Name == underscored {
+		if e.Name == trimmed || e.Name == underscored {
 			return e
 		}
 		if e.Package != "" && strings.HasPrefix(rawNoDot, e.Package+".") {
@@ -155,8 +181,11 @@ func (s *Schema) FindEnum(name string) *EnumType {
 				return e
 			}
 		}
+		if dotFallback == nil && (e.Name == rawNoDot || strings.TrimPrefix(e.Name, ".") == rawNoDot || strings.TrimPrefix(e.Name, ".") == underscored) {
+			dotFallback = e
+		}
 	}
-	return nil
+	return dotFallback
 }
 
 // ToContractDocument compiles Schema into a Canonical contract.Document.
@@ -327,11 +356,51 @@ func (s *Schema) fieldSchema(f *Field, visiting map[string]bool) map[string]any 
 		if f.Validate.Max != nil {
 			base["maximum"] = *f.Validate.Max
 		}
+		if f.Validate.MinItems != nil {
+			base["minItems"] = *f.Validate.MinItems
+		}
+		if f.Validate.MaxItems != nil {
+			base["maxItems"] = *f.Validate.MaxItems
+		}
+		if f.Repeated && f.Validate.Items != nil {
+			if itemSchema, ok := base["items"].(map[string]any); ok {
+				applyValidateRuleToJSONSchema(itemSchema, f.Validate.Items)
+			}
+		}
 		if len(f.Validate.Enum) > 0 {
 			base["enum"] = f.Validate.Enum
 		}
 	}
+	if f.Nullable {
+		if t, ok := base["type"].(string); ok && t != "null" {
+			base["type"] = []string{t, "null"}
+		}
+	}
 	return base
+}
+
+func applyValidateRuleToJSONSchema(target map[string]any, vr *ValidateRule) {
+	if vr == nil {
+		return
+	}
+	if vr.MinLen != nil {
+		target["minLength"] = *vr.MinLen
+	}
+	if vr.MaxLen != nil {
+		target["maxLength"] = *vr.MaxLen
+	}
+	if vr.Pattern != "" {
+		target["pattern"] = vr.Pattern
+	}
+	if vr.Min != nil {
+		target["minimum"] = *vr.Min
+	}
+	if vr.Max != nil {
+		target["maximum"] = *vr.Max
+	}
+	if len(vr.Enum) > 0 {
+		target["enum"] = vr.Enum
+	}
 }
 
 func (s *Schema) scalarOrMessageSchema(t string, visiting map[string]bool) map[string]any {

@@ -403,3 +403,27 @@ service Svc {
 		t.Fatalf("expected CodeNotFound for missing json file, got %v", err)
 	}
 }
+
+func TestLoadFileRejectsOversizedFiles(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	for _, name := range []string{"big.json", "big.proto"} {
+		p := filepath.Join(tmp, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(schema.MaxSchemaFileBytes + 1); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := schema.LoadFile(p); errors.CodeOf(err) != errors.CodeResourceExhausted {
+			t.Fatalf("%s: expected CodeResourceExhausted, got %v", name, err)
+		}
+	}
+}
+
