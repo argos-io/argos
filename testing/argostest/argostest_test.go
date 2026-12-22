@@ -98,7 +98,7 @@ func TestRecordReplayWithRedactionAndFaultInjection(t *testing.T) {
 		return &message.Envelope{
 			Service: req.Service,
 			Method:  req.Method,
-			Body:    map[string]any{"token": "jwt-ok"},
+			Body:    map[string]any{"token": "jwt-ok", "status": "ok"},
 		}, nil
 	}
 	chain := rec.WrapUnary(fault.WrapUnary(biz))
@@ -121,7 +121,7 @@ func TestRecordReplayWithRedactionAndFaultInjection(t *testing.T) {
 	}
 
 	recorded := logBuf.String()
-	if strings.Contains(recorded, "hunter2") || strings.Contains(recorded, "Bearer top-secret") {
+	if strings.Contains(recorded, "hunter2") || strings.Contains(recorded, "Bearer top-secret") || strings.Contains(recorded, "jwt-ok") {
 		t.Fatalf("sensitive data leaked in recording: %s", recorded)
 	}
 
@@ -135,8 +135,12 @@ func TestRecordReplayWithRedactionAndFaultInjection(t *testing.T) {
 		t.Fatalf("replay call 1 expected CodeUnavailable, got %v", err)
 	}
 	resp2, err := replayer(t.Context(), reqEnv)
-	if err != nil || resp2.Body.(map[string]any)["token"] != "jwt-ok" {
-		t.Fatalf("replay call 2 mismatch: %+v err=%v", resp2, err)
+	if err != nil {
+		t.Fatalf("replay call 2 err=%v", err)
+	}
+	body2 := resp2.Body.(map[string]any)
+	if body2["token"] != "***REDACTED***" || body2["status"] != "ok" {
+		t.Fatalf("replay call 2 mismatch: %+v", body2)
 	}
 }
 

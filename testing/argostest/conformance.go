@@ -32,9 +32,11 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 
-		serveErr := make(chan error, 1)
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
 		go func() {
-			serveErr <- srv.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
+			defer srvWG.Done()
+			_ = srv.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
 				defer bs.Close()
 				data, err := io.ReadAll(bs.Reader())
 				if err != nil {
@@ -48,6 +50,11 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 				_ = bs.WriteTrailers(message.Metadata{"x-srv-trailer": []string{"done"}})
 				_ = bs.CloseWrite()
 			})
+		}()
+		defer func() {
+			cancel()
+			_ = srv.Close(context.Background())
+			srvWG.Wait()
 		}()
 
 		head := transport.StreamHead{
@@ -89,19 +96,20 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 		} else if respHead.Scheme == "mem" && gotTrl != "done" {
 			t.Fatalf("expected x-srv-trailer=done on mem transport, got %q", gotTrl)
 		}
-		cancel()
-		_ = srv.Close(context.Background())
-		<-serveErr
 	})
 
-	t.Run("ConcurrentStreams", func(t *testing.T) {
+	runConcurrentEcho := func(t *testing.T, workers int, pathPrefix string) {
+		t.Helper()
 		srv, cli, target, cleanup := factory(t)
 		defer cleanup()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
 		go func() {
+			defer srvWG.Done()
 			_ = srv.Serve(ctx, func(_ context.Context, bs transport.ByteStream) {
 				defer bs.Close()
 				data, err := io.ReadAll(bs.Reader())
@@ -113,14 +121,19 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 				_ = bs.CloseWrite()
 			})
 		}()
+		defer func() {
+			cancel()
+			_ = srv.Close(context.Background())
+			srvWG.Wait()
+		}()
 
-		const workers = 10
-		var wg sync.WaitGroup
-		wg.Add(workers)
+		var workerWG sync.WaitGroup
+		defer workerWG.Wait()
+		workerWG.Add(workers)
 		for i := range workers {
 			go func(idx int) {
-				defer wg.Done()
-				bs, err := cli.OpenByteStream(ctx, target, transport.StreamHead{Path: "/conformance/Concurrent"})
+				defer workerWG.Done()
+				bs, err := cli.OpenByteStream(ctx, target, transport.StreamHead{Path: pathPrefix})
 				if err != nil {
 					t.Errorf("worker %d OpenByteStream: %v", idx, err)
 					return
@@ -142,7 +155,14 @@ func VerifyByteTransport(t *testing.T, factory ByteTransportFactory) {
 				}
 			}(i)
 		}
-		wg.Wait()
+	}
+
+	t.Run("ConcurrentStreams", func(t *testing.T) {
+		runConcurrentEcho(t, 10, "/conformance/Concurrent")
+	})
+
+	t.Run("ConcurrentStreamStress", func(t *testing.T) {
+		runConcurrentEcho(t, 24, "/conformance/Stress")
 	})
 }
 
@@ -185,6 +205,129 @@ func VerifyPacketTransport(t *testing.T, factory PacketTransportFactory) {
 			if err := got.Delivery.Ack(ctx); err != nil {
 				t.Fatalf("Delivery.Ack failed: %v", err)
 			}
+		}
+	})
+
+	t.Run("NackAndRequeue", func(t *testing.T) {
+		sub, pub, cleanup := factory(t)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		pkt := &transport.Packet{
+			Headers: message.Metadata{"ce-id": []string{"evt-nack"}},
+			Payload: []byte(`{"step":"nack"}`),
+		}
+		if err := pub.WritePacket(ctx, pkt); err != nil {
+			t.Fatalf("WritePacket failed: %v", err)
+		}
+		got1, err := sub.ReadPacket(ctx)
+		if err != nil {
+			t.Fatalf("ReadPacket 1 failed: %v", err)
+		}
+		if got1.Delivery == nil {
+			t.Skip("transport does not attach Delivery handles")
+		}
+		if err := got1.Delivery.Nack(ctx, message.NackOptions{Requeue: true}); err != nil {
+			if errors.CodeOf(err) == errors.CodeUnimplemented {
+				t.Skipf("Nack(requeue) not implemented on this transport: %v", err)
+			}
+			t.Fatalf("Delivery.Nack(requeue) failed: %v", err)
+		}
+		got2, err := sub.ReadPacket(ctx)
+		if err != nil {
+			t.Fatalf("ReadPacket 2 (requeued) failed: %v", err)
+		}
+		if string(got2.Payload) != string(pkt.Payload) {
+			t.Fatalf("requeued payload mismatch: got %q want %q", got2.Payload, pkt.Payload)
+		}
+		if got2.Delivery != nil {
+			if err := got2.Delivery.Ack(ctx); err != nil {
+				t.Fatalf("Delivery.Ack (requeued) failed: %v", err)
+			}
+		}
+	})
+
+	t.Run("DeadLetter", func(t *testing.T) {
+		sub, pub, cleanup := factory(t)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		pkt := &transport.Packet{
+			Headers: message.Metadata{"ce-id": []string{"evt-dlq"}},
+			Payload: []byte(`{"step":"dlq"}`),
+		}
+		if err := pub.WritePacket(ctx, pkt); err != nil {
+			t.Fatalf("WritePacket failed: %v", err)
+		}
+		got, err := sub.ReadPacket(ctx)
+		if err != nil {
+			t.Fatalf("ReadPacket failed: %v", err)
+		}
+		if got.Delivery == nil {
+			t.Skip("transport does not attach Delivery handles")
+		}
+		err = got.Delivery.DeadLetter(ctx, errors.New(errors.CodeInvalidArgument, "conformance poison pill"))
+		if err != nil {
+			code := errors.CodeOf(err)
+			if code == errors.CodeUnimplemented || code == errors.CodeFailedPrecondition {
+				_ = got.Delivery.Nack(ctx, message.NackOptions{Requeue: false})
+				t.Skipf("DeadLetter not configured/supported on this transport: %v", err)
+			}
+			t.Fatalf("Delivery.DeadLetter failed: %v", err)
+		}
+	})
+
+	t.Run("ConcurrentPackets", func(t *testing.T) {
+		sub, pub, cleanup := factory(t)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		const count = 16
+		var pubWG sync.WaitGroup
+		defer func() {
+			cancel()
+			pubWG.Wait()
+		}()
+		pubWG.Add(count)
+		for i := range count {
+			go func(idx int) {
+				defer pubWG.Done()
+				id := fmt.Sprintf("evt-conc-%02d", idx)
+				if err := pub.WritePacket(ctx, &transport.Packet{
+					Headers: message.Metadata{"ce-id": []string{id}},
+					Payload: []byte(id),
+				}); err != nil {
+					t.Errorf("WritePacket %d failed: %v", idx, err)
+				}
+			}(i)
+		}
+
+		seen := make(map[string]struct{}, count)
+		for i := range count {
+			got, err := sub.ReadPacket(ctx)
+			if err != nil {
+				t.Fatalf("ReadPacket %d failed: %v", i, err)
+			}
+			if got.Delivery != nil {
+				if err := got.Delivery.Ack(ctx); err != nil {
+					t.Fatalf("Delivery.Ack %d failed: %v", i, err)
+				}
+			}
+			key := string(got.Payload)
+			if _, dup := seen[key]; dup {
+				t.Fatalf("duplicate packet received: %q", key)
+			}
+			seen[key] = struct{}{}
+		}
+		pubWG.Wait()
+		if len(seen) != count {
+			t.Fatalf("expected %d unique packets, got %d", count, len(seen))
 		}
 	})
 }
@@ -244,6 +387,28 @@ func VerifyFramer(t *testing.T, framer transport.Framer, payloads ...[]byte) {
 		_, err = framer.ReadPacket(bytes.NewReader(wire.Bytes()), 64)
 		if errors.CodeOf(err) != errors.CodeResourceExhausted {
 			t.Fatalf("ReadPacket expected CodeResourceExhausted, got %v", err)
+		}
+	})
+
+	t.Run("TruncatedFrame", func(t *testing.T) {
+		if framer.Name() == "sse" {
+			t.Skip("SSE permits EOF-terminated partial events per EventSource spec")
+		}
+		var wire bytes.Buffer
+		if err := framer.WritePacket(&wire, &transport.Packet{Payload: []byte("truncated-frame-payload")}, 1<<20); err != nil {
+			t.Fatalf("WritePacket setup failed: %v", err)
+		}
+		raw := wire.Bytes()
+		if len(raw) < 2 {
+			t.Fatalf("encoded frame unexpectedly short: %d bytes", len(raw))
+		}
+		if _, err := framer.ReadPacket(bytes.NewReader(raw[:len(raw)-1]), 1<<20); errors.CodeOf(err) != errors.CodeDataLoss {
+			t.Fatalf("truncated tail expected CodeDataLoss, got %v", err)
+		}
+		if len(raw) > 2 {
+			if _, err := framer.ReadPacket(bytes.NewReader(raw[:1]), 1<<20); errors.CodeOf(err) != errors.CodeDataLoss {
+				t.Fatalf("truncated header expected CodeDataLoss, got %v", err)
+			}
 		}
 	})
 }

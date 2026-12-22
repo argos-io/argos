@@ -39,9 +39,17 @@ type MemBusBroker struct {
 }
 
 type memBusSub struct {
-	topic string
-	group string
-	ch    chan *transport.Packet
+	topic     string
+	group     string
+	ch        chan *transport.Packet
+	doneCh    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *memBusSub) close() {
+	s.closeOnce.Do(func() {
+		close(s.doneCh)
+	})
 }
 
 // NewMemBusBroker creates an isolated in-memory message broker.
@@ -67,7 +75,10 @@ func (b *MemBusBroker) ServePackets(ctx context.Context, onPacketStream func(con
 	ps := b.Subscribe(ctx, "*", "default")
 	defer ps.Close()
 	onPacketStream(ctx, ps)
-	<-ctx.Done()
+	select {
+	case <-b.doneCh:
+	case <-ctx.Done():
+	}
 	return nil
 }
 
@@ -100,9 +111,10 @@ func (b *MemBusBroker) Subscribe(ctx context.Context, topic, group string) trans
 		topic = "*"
 	}
 	sub := &memBusSub{
-		topic: topic,
-		group: group,
-		ch:    make(chan *transport.Packet, 64),
+		topic:  topic,
+		group:  group,
+		ch:     make(chan *transport.Packet, 64),
+		doneCh: make(chan struct{}),
 	}
 	b.mu.Lock()
 	b.subs[topic] = append(b.subs[topic], sub)
@@ -183,6 +195,11 @@ func (b *MemBusBroker) Publish(ctx context.Context, topic string, pkt *transport
 	}
 
 	for _, sub := range selected {
+		select {
+		case <-sub.doneCh:
+			continue
+		default:
+		}
 		cloned := clonePacket(pkt)
 		if cloned.Attrs == nil {
 			cloned.Attrs = make(map[string]string)
@@ -195,6 +212,8 @@ func (b *MemBusBroker) Publish(ctx context.Context, topic string, pkt *transport
 		}
 		select {
 		case sub.ch <- cloned:
+		case <-sub.doneCh:
+			continue
 		case <-ctx.Done():
 			return errors.From(ctx.Err())
 		case <-b.doneCh:
@@ -219,9 +238,10 @@ func (b *MemBusBroker) OpenPacketStream(ctx context.Context, target transport.Ta
 	}
 	replyTopic := topic + ".reply"
 	sub := &memBusSub{
-		topic: replyTopic,
-		group: "",
-		ch:    make(chan *transport.Packet, 16),
+		topic:  replyTopic,
+		group:  "",
+		ch:     make(chan *transport.Packet, 16),
+		doneCh: make(chan struct{}),
 	}
 	b.mu.Lock()
 	if b.closed {
@@ -247,6 +267,11 @@ func (b *MemBusBroker) Close(context.Context) error {
 	if !b.closed {
 		b.closed = true
 		close(b.doneCh)
+		for _, list := range b.subs {
+			for _, sub := range list {
+				sub.close()
+			}
+		}
 	}
 	b.mu.Unlock()
 	return nil
@@ -301,8 +326,17 @@ func (s *memBusStream) ReadPacket(ctx context.Context) (*transport.Packet, error
 		return nil, io.EOF
 	}
 	select {
+	case <-s.sub.doneCh:
+		return nil, io.EOF
+	case <-s.broker.doneCh:
+		return nil, io.EOF
+	default:
+	}
+	select {
 	case pkt := <-s.sub.ch:
 		return pkt, nil
+	case <-s.sub.doneCh:
+		return nil, io.EOF
 	case <-ctx.Done():
 		return nil, errors.From(ctx.Err())
 	case <-s.broker.doneCh:
@@ -340,6 +374,9 @@ func (s *memBusStream) CloseWrite() error { return nil }
 
 func (s *memBusStream) Close() error {
 	s.closeOnce.Do(func() {
+		if s.sub != nil {
+			s.sub.close()
+		}
 		if s.broker != nil && s.sub != nil {
 			s.broker.unsubscribe(s.sub)
 		}
@@ -348,19 +385,46 @@ func (s *memBusStream) Close() error {
 }
 
 type memDelivery struct {
-	broker *MemBusBroker
-	topic  string
-	pkt    *transport.Packet
+	broker  *MemBusBroker
+	topic   string
+	pkt     *transport.Packet
+	mu      sync.Mutex
+	settled bool
+	action  string
 }
 
 func (d *memDelivery) Ack(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.settled {
+		if d.action == "ack" {
+			return nil
+		}
+		return errors.New(errors.CodeFailedPrecondition, "delivery already settled")
+	}
+	d.settled = true
+	d.action = "ack"
 	d.broker.acked.Add(1)
 	return nil
 }
 
 func (d *memDelivery) Nack(ctx context.Context, opts message.NackOptions) error {
-	d.broker.nacked.Add(1)
+	act := "nack"
+	if opts.Requeue {
+		act = "requeue"
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.settled {
+		if d.action == act {
+			return nil
+		}
+		return errors.New(errors.CodeFailedPrecondition, "delivery already settled")
+	}
 	if !opts.Requeue {
+		d.settled = true
+		d.action = act
+		d.broker.nacked.Add(1)
 		return nil
 	}
 	if opts.DelayMS > 0 {
@@ -370,17 +434,40 @@ func (d *memDelivery) Nack(ctx context.Context, opts message.NackOptions) error 
 		case <-ctx.Done():
 			timer.Stop()
 			return errors.From(ctx.Err())
+		case <-d.broker.doneCh:
+			timer.Stop()
+			return errors.New(errors.CodeUnavailable, "membus broker closed")
 		}
 	}
-	return d.broker.Publish(ctx, d.topic, d.pkt)
+	d.broker.nacked.Add(1)
+	if err := d.broker.Publish(ctx, d.topic, d.pkt); err != nil {
+		d.broker.nacked.Add(-1)
+		return err
+	}
+	d.settled = true
+	d.action = act
+	return nil
 }
 
 func (d *memDelivery) Extend(context.Context, int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.settled {
+		return errors.New(errors.CodeFailedPrecondition, "delivery already settled")
+	}
 	d.broker.extends.Add(1)
 	return nil
 }
 
 func (d *memDelivery) DeadLetter(_ context.Context, reason error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.settled {
+		if d.action == "dead_letter" {
+			return nil
+		}
+		return errors.New(errors.CodeFailedPrecondition, "delivery already settled")
+	}
 	d.broker.mu.Lock()
 	d.broker.dlq = append(d.broker.dlq, DeadLetterRecord{
 		Topic:  d.topic,
@@ -388,6 +475,8 @@ func (d *memDelivery) DeadLetter(_ context.Context, reason error) error {
 		Reason: reason,
 	})
 	d.broker.mu.Unlock()
+	d.settled = true
+	d.action = "dead_letter"
 	return nil
 }
 

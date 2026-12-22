@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -255,3 +256,334 @@ func TestReplayLargeLineOutOfOrderAndArrayRedaction(t *testing.T) {
 		t.Fatalf("out-of-order List replay failed (earlier entry skipped!): %v", err)
 	}
 }
+
+func TestMemPipeSharedTrailersAndServerContextIsolation(t *testing.T) {
+	t.Parallel()
+
+	type ctxKey string
+	const (
+		srvKey ctxKey = "srv"
+		cliKey ctxKey = "cli"
+	)
+
+	mp := argostest.NewMemPipeTransport()
+	defer mp.Close(context.Background())
+
+	srvBaseCtx, srvCancel := context.WithCancel(context.WithValue(t.Context(), srvKey, "srv-val"))
+	defer srvCancel()
+
+	cliCtx, cliCancel := context.WithCancel(context.WithValue(t.Context(), cliKey, "cli-val"))
+	defer cliCancel()
+
+	srvReady := make(chan struct{})
+	srvDone := make(chan struct{})
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		_ = mp.Serve(srvBaseCtx, func(sCtx context.Context, bs transport.ByteStream) {
+			defer bs.Close()
+			if got := sCtx.Value(srvKey); got != "srv-val" {
+				t.Errorf("server ctx missing srv value: got %v", got)
+			}
+			if got := bs.Context().Value(srvKey); got != "srv-val" {
+				t.Errorf("stream ctx missing srv value: got %v", got)
+			}
+			if got := sCtx.Value(cliKey); got != nil {
+				t.Errorf("client ctx value leaked to server: %v", got)
+			}
+			if got := bs.Context().Value(cliKey); got != nil {
+				t.Errorf("client ctx value leaked to stream ctx: %v", got)
+			}
+			close(srvReady)
+			for range 20 {
+				_ = bs.WriteTrailers(message.Metadata{"x-srv-trl": []string{"srv-done"}})
+				_ = bs.Trailers()
+			}
+			<-sCtx.Done()
+			close(srvDone)
+		})
+	}()
+	defer func() {
+		srvCancel()
+		_ = mp.Close(context.Background())
+		srvWG.Wait()
+	}()
+
+	cliBS, err := mp.OpenByteStream(cliCtx, transport.Target{Address: mp.Addr()}, transport.StreamHead{Path: "/trl"})
+	if err != nil {
+		t.Fatalf("OpenByteStream failed: %v", err)
+	}
+	<-srvReady
+
+	// Concurrent bidirectional trailer reads/writes must be race-free and visible across ends.
+	var trlWG sync.WaitGroup
+	trlWG.Add(1)
+	go func() {
+		defer trlWG.Done()
+		for range 20 {
+			_ = cliBS.WriteTrailers(message.Metadata{"x-cli-trl": []string{"cli-done"}})
+			_ = cliBS.Trailers()
+		}
+	}()
+	trlWG.Wait()
+
+	if got := cliBS.Trailers().Get("x-srv-trl"); got != "srv-done" {
+		t.Fatalf("expected shared server trailer srv-done, got %q", got)
+	}
+
+	// Canceling client ctx alone must not leak into server stream ctx.
+	cliCancel()
+	select {
+	case <-srvDone:
+		t.Fatal("server stream context canceled prematurely when client ctx was canceled")
+	default:
+	}
+
+	// Closing the client stream propagates cancellation cleanly to the server stream ctx.
+	_ = cliBS.Close()
+	select {
+	case <-srvDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected server stream context to cancel when client stream closed")
+	}
+}
+
+func TestMemBusConcurrentCloseAndDeliverySettlement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ConcurrentCloseAndPublishNoPanic", func(t *testing.T) {
+		t.Parallel()
+		broker := argostest.NewMemBusBroker()
+		defer broker.Close(context.Background())
+
+		sub := broker.Subscribe(t.Context(), "race.topic", "")
+		readErr := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				_, err := sub.ReadPacket(t.Context())
+				if err != nil {
+					readErr <- err
+					return
+				}
+			}
+		}()
+
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 40 {
+					_ = broker.Publish(t.Context(), "race.topic", &transport.Packet{Payload: []byte("p")})
+				}
+			}()
+		}
+
+		if err := sub.Close(); err != nil {
+			t.Fatalf("sub.Close failed: %v", err)
+		}
+		if err := sub.Close(); err != nil {
+			t.Fatalf("second sub.Close failed: %v", err)
+		}
+		wg.Wait()
+
+		if err := <-readErr; err != io.EOF {
+			t.Fatalf("expected io.EOF from closed subscriber, got %v", err)
+		}
+	})
+
+	t.Run("DeliverySettlementStateTransitions", func(t *testing.T) {
+		t.Parallel()
+		broker := argostest.NewMemBusBroker()
+		defer broker.Close(context.Background())
+
+		sub := broker.Subscribe(t.Context(), "settle.topic", "g1")
+		defer sub.Close()
+		if err := broker.Publish(t.Context(), "settle.topic", &transport.Packet{Payload: []byte("one")}); err != nil {
+			t.Fatalf("Publish failed: %v", err)
+		}
+		pkt, err := sub.ReadPacket(t.Context())
+		if err != nil {
+			t.Fatalf("ReadPacket failed: %v", err)
+		}
+
+		if err := pkt.Delivery.Extend(t.Context(), 5); err != nil {
+			t.Fatalf("Extend before settle failed: %v", err)
+		}
+		// Concurrent conflicting settlement attempts must allow exactly one winning outcome.
+		var wg sync.WaitGroup
+		results := make(chan error, 3)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			results <- pkt.Delivery.Ack(t.Context())
+		}()
+		go func() {
+			defer wg.Done()
+			results <- pkt.Delivery.Nack(t.Context(), message.NackOptions{Requeue: false})
+		}()
+		go func() {
+			defer wg.Done()
+			results <- pkt.Delivery.DeadLetter(t.Context(), errors.New(errors.CodeInvalidArgument, "bad"))
+		}()
+		wg.Wait()
+		close(results)
+
+		wins := 0
+		for err := range results {
+			if err == nil {
+				wins++
+				continue
+			}
+			if errors.CodeOf(err) != errors.CodeFailedPrecondition {
+				t.Fatalf("expected CodeFailedPrecondition on losing settlement, got %v", err)
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("expected exactly 1 winning settlement, got %d", wins)
+		}
+		if err := pkt.Delivery.Extend(t.Context(), 5); errors.CodeOf(err) != errors.CodeFailedPrecondition {
+			t.Fatalf("Extend after settle expected CodeFailedPrecondition, got %v", err)
+		}
+		totalOutcomes := broker.AckedCount() + broker.NackedCount() + int64(len(broker.DeadLetters()))
+		if totalOutcomes != 1 {
+			t.Fatalf("expected exactly 1 recorded outcome, got %d", totalOutcomes)
+		}
+	})
+}
+
+func TestRecordInterceptorDefaultJSONAndHeaderRedaction(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	rec := argostest.NewRecordInterceptor(&buf, nil, nil)
+	h := rec.WrapUnary(func(_ context.Context, req *message.Envelope) (*message.Envelope, error) {
+		return &message.Envelope{
+			Service: req.Service,
+			Method:  req.Method,
+			Body:    json.RawMessage(`{"access_token":"tok-resp","nested":[{"client_secret":"sec-resp"}],"big_id":9007199254740993}`),
+		}, nil
+	})
+
+	reqBody := []byte(`{"password":"pw-1","api_key":"ak-1","cookie":"ck-1","authorization":"Bearer b1","token":"t1","secret":"s1","id":9007199254740993,"safe":"keep-me"}`)
+	_, err := h(t.Context(), &message.Envelope{
+		Service: "svc.Auth",
+		Method:  "Exchange",
+		Pattern: message.PatternUnary,
+		Meta: message.Metadata{
+			"Authorization":       []string{"Bearer hdr-secret"},
+			"Cookie":              []string{"sid=hdr-cookie"},
+			"Api_Key":             []string{"hdr-api-key"},
+			"Proxy-Authorization": []string{"Basic hdr-proxy"},
+			"X-Trace-Id":          []string{"trace-ok"},
+		},
+		Body: reqBody,
+	})
+	if err != nil {
+		t.Fatalf("recorded call failed: %v", err)
+	}
+
+	recorded := buf.String()
+	for _, secret := range []string{"pw-1", "ak-1", "ck-1", "Bearer b1", "t1", "s1", "tok-resp", "sec-resp", "hdr-secret", "hdr-cookie", "hdr-api-key", "hdr-proxy"} {
+		if strings.Contains(recorded, secret) {
+			t.Fatalf("sensitive value %q leaked in recording: %s", secret, recorded)
+		}
+	}
+	if !strings.Contains(recorded, `"9007199254740993"`) && !strings.Contains(recorded, `:9007199254740993`) {
+		t.Fatalf("64-bit integer precision lost in recording: %s", recorded)
+	}
+	if !strings.Contains(recorded, `"keep-me"`) || !strings.Contains(recorded, `"trace-ok"`) {
+		t.Fatalf("non-sensitive fields missing in recording: %s", recorded)
+	}
+
+	entries, err := argostest.LoadRecordings(strings.NewReader(recorded))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("LoadRecordings failed: len=%d err=%v", len(entries), err)
+	}
+	reqMap, ok := entries[0].Request.(map[string]any)
+	if !ok {
+		t.Fatalf("expected byte JSON payload to preserve valid JSON object structure, got %T (%#v)", entries[0].Request, entries[0].Request)
+	}
+	if reqMap["password"] != "***REDACTED***" || reqMap["api_key"] != "***REDACTED***" || reqMap["safe"] != "keep-me" {
+		t.Fatalf("unexpected redacted request map: %#v", reqMap)
+	}
+	respMap, ok := entries[0].Response.(map[string]any)
+	if !ok || respMap["access_token"] != "***REDACTED***" {
+		t.Fatalf("unexpected redacted response map: %#v", entries[0].Response)
+	}
+}
+
+func TestMemBusServePacketsCloseAndRequeueOrdering(t *testing.T) {
+	t.Parallel()
+
+	// 1. ServePackets must exit promptly on broker.Close even while ctx remains open.
+	broker := argostest.NewMemBusBroker()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- broker.ServePackets(ctx, func(context.Context, transport.PacketStream) {})
+	}()
+
+	if err := broker.WaitSubscriber(ctx, "*"); err != nil {
+		t.Fatalf("WaitSubscriber failed: %v", err)
+	}
+	if err := broker.Close(context.Background()); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("ServePackets returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ServePackets did not return promptly after broker.Close")
+	}
+
+	// 2. Concurrent consumer observing a requeued packet must already see NackedCount() == 1.
+	requeueBroker := argostest.NewMemBusBroker()
+	defer requeueBroker.Close(context.Background())
+
+	sub := requeueBroker.Subscribe(t.Context(), "orders.retry", "g1")
+	defer sub.Close()
+
+	if err := requeueBroker.Publish(t.Context(), "orders.retry", &transport.Packet{Payload: []byte("job-1")}); err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		p1, err := sub.ReadPacket(t.Context())
+		if err != nil {
+			done <- err
+			return
+		}
+		go func() {
+			_ = p1.Delivery.Nack(t.Context(), message.NackOptions{Requeue: true})
+		}()
+		p2, err := sub.ReadPacket(t.Context())
+		if err != nil {
+			done <- err
+			return
+		}
+		if got := requeueBroker.NackedCount(); got != 1 {
+			done <- errors.Newf(errors.CodeInternal, "expected NackedCount=1 upon requeue delivery, got %d", got)
+			return
+		}
+		done <- p2.Delivery.Ack(t.Context())
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("requeue ordering check failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for requeued delivery")
+	}
+}
+

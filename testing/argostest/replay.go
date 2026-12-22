@@ -2,6 +2,7 @@ package argostest
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -17,6 +18,8 @@ import (
 	"github.com/argos-io/argos/core/pipeline"
 	"github.com/argos-io/argos/core/security"
 )
+
+const redactMask = "***REDACTED***"
 
 // RecordEntry is a single redacted NDJSON traffic record produced by RecordInterceptor.
 type RecordEntry struct {
@@ -47,10 +50,19 @@ func NewRecordInterceptor(out io.Writer, redactor security.Redactor, sensitiveBy
 		cloned[k] = slices.Clone(v)
 	}
 	return &RecordInterceptor{
-		out:               out,
-		redactor:          redactor,
-		sensitiveFields:   maps.Clone(cloned),
-		sensitiveMetaKeys: []string{"authorization", "x-api-key", "cookie", "set-cookie"},
+		out:             out,
+		redactor:        redactor,
+		sensitiveFields: maps.Clone(cloned),
+		sensitiveMetaKeys: []string{
+			"authorization",
+			"proxy-authorization",
+			"x-api-key",
+			"api-key",
+			"api_key",
+			"x-auth-token",
+			"cookie",
+			"set-cookie",
+		},
 	}
 }
 
@@ -62,7 +74,7 @@ func (r *RecordInterceptor) WrapUnary(next pipeline.Handler) pipeline.Handler {
 		resp, err := next(ctx, req)
 
 		full := req.Service + "/" + req.Method
-		sensitive := r.sensitiveFields[full]
+		sensitive := mergeDefaultSensitiveFields(r.sensitiveFields[full])
 
 		meta := req.Meta.Clone()
 		if r.redactor != nil {
@@ -194,30 +206,148 @@ func ReplayHandler(entries []RecordEntry) pipeline.Handler {
 	}
 }
 
+func normalizeRedactKey(k string) string {
+	k = strings.ToLower(strings.TrimSpace(k))
+	k = strings.ReplaceAll(k, "_", "")
+	k = strings.ReplaceAll(k, "-", "")
+	return k
+}
+
+func isDefaultSensitiveKey(k string) bool {
+	switch normalizeRedactKey(k) {
+	case "authorization",
+		"proxyauthorization",
+		"cookie",
+		"setcookie",
+		"token",
+		"accesstoken",
+		"refreshtoken",
+		"idtoken",
+		"authtoken",
+		"xauthtoken",
+		"bearertoken",
+		"secret",
+		"clientsecret",
+		"password",
+		"passwd",
+		"pwd",
+		"apikey",
+		"xapikey",
+		"privatekey",
+		"sessionid":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeDefaultSensitiveFields(fields []string) []string {
+	defaults := []string{
+		"authorization",
+		"proxy-authorization",
+		"cookie",
+		"set-cookie",
+		"token",
+		"access_token",
+		"refresh_token",
+		"id_token",
+		"auth_token",
+		"x-auth-token",
+		"bearer_token",
+		"secret",
+		"client_secret",
+		"password",
+		"passwd",
+		"pwd",
+		"api_key",
+		"x-api-key",
+		"private_key",
+		"session_id",
+	}
+	if len(fields) == 0 {
+		return defaults
+	}
+	merged := make([]string, 0, len(defaults)+len(fields))
+	merged = append(merged, defaults...)
+	merged = append(merged, fields...)
+	return merged
+}
+
+func shouldRedactKey(k string, fields []string) bool {
+	nk := normalizeRedactKey(k)
+	if isDefaultSensitiveKey(nk) {
+		return true
+	}
+	return slices.ContainsFunc(fields, func(f string) bool { return normalizeRedactKey(f) == nk })
+}
+
 func defaultRedactMeta(keys []string, meta message.Metadata) message.Metadata {
 	if len(meta) == 0 {
 		return meta
 	}
 	out := meta.Clone()
-	for _, k := range keys {
-		lk := strings.ToLower(k)
-		if _, ok := out[lk]; ok {
-			out[lk] = []string{"***REDACTED***"}
+	for k := range out {
+		if shouldRedactKey(k, keys) {
+			out[k] = []string{redactMask}
 		}
 	}
 	return out
 }
 
+func decodeJSONUseNumber(raw []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return decoded, true
+}
+
 func defaultRedactBody(fields []string, v any) any {
-	if v == nil || len(fields) == 0 {
+	if v == nil {
+		return nil
+	}
+	switch raw := v.(type) {
+	case json.RawMessage:
+		if decoded, ok := decodeJSONUseNumber(raw); ok {
+			redacted := redactValue(decoded, fields)
+			if out, err := json.Marshal(redacted); err == nil {
+				return json.RawMessage(out)
+			}
+		}
+		return v
+	case []byte:
+		if decoded, ok := decodeJSONUseNumber(raw); ok {
+			redacted := redactValue(decoded, fields)
+			if out, err := json.Marshal(redacted); err == nil {
+				return json.RawMessage(out)
+			}
+		}
+		return v
+	case string:
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			if decoded, ok := decodeJSONUseNumber([]byte(trimmed)); ok {
+				redacted := redactValue(decoded, fields)
+				if out, err := json.Marshal(redacted); err == nil {
+					return string(out)
+				}
+			}
+		}
 		return v
 	}
+
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return v
 	}
-	var decoded any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	decoded, ok := decodeJSONUseNumber(raw)
+	if !ok {
 		return v
 	}
 	return redactValue(decoded, fields)
@@ -227,8 +357,8 @@ func redactValue(v any, fields []string) any {
 	switch val := v.(type) {
 	case map[string]any:
 		for k, elem := range val {
-			if slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, k) }) {
-				val[k] = "***REDACTED***"
+			if shouldRedactKey(k, fields) {
+				val[k] = redactMask
 				continue
 			}
 			val[k] = redactValue(elem, fields)

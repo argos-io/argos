@@ -30,18 +30,23 @@ type MemPipeTransport struct {
 	addr    string
 	latency time.Duration
 
-	mu       sync.Mutex
-	closed   bool
-	acceptCh chan transport.ByteStream
-	doneCh   chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	acceptCh    chan transport.ByteStream
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	doneCh      <-chan struct{}
 }
 
 // NewMemPipeTransport creates an isolated in-memory ByteStream transport.
 func NewMemPipeTransport(opts ...MemPipeOption) *MemPipeTransport {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &MemPipeTransport{
-		addr:     "mempipe://local",
-		acceptCh: make(chan transport.ByteStream, 32),
-		doneCh:   make(chan struct{}),
+		addr:        "mempipe://local",
+		acceptCh:    make(chan transport.ByteStream, 32),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+		doneCh:      closeCtx.Done(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -55,6 +60,9 @@ func (m *MemPipeTransport) Addr() string          { return m.addr }
 func (m *MemPipeTransport) IsSingleSession() bool { return false }
 
 func (m *MemPipeTransport) Serve(ctx context.Context, onStream func(ctx context.Context, bs transport.ByteStream)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -71,7 +79,18 @@ func (m *MemPipeTransport) Serve(ctx context.Context, onStream func(ctx context.
 			wg.Add(1)
 			go func(stream transport.ByteStream) {
 				defer wg.Done()
-				onStream(stream.Context(), stream)
+				srvCtx := ctx
+				if ms, ok := stream.(*memByteStream); ok {
+					var cancel context.CancelFunc
+					srvCtx, cancel = context.WithCancel(ctx)
+					stopClose := context.AfterFunc(m.closeCtx, cancel)
+					ms.setContext(srvCtx, cancel)
+					defer func() {
+						stopClose()
+						cancel()
+					}()
+				}
+				onStream(srvCtx, stream)
 			}(bs)
 		}
 	}
@@ -100,25 +119,26 @@ func (m *MemPipeTransport) OpenByteStream(ctx context.Context, _ transport.Targe
 	}
 
 	srvHead := head.Clone()
-	cliTr := make(message.Metadata)
-	srvTr := make(message.Metadata)
+	cliTr := &trailerBox{}
+	srvTr := &trailerBox{}
 
 	srvStream := &memByteStream{
-		ctx:          ctx,
+		ctx:          context.Background(),
 		inHead:       srvHead,
 		reader:       c2s,
 		writer:       s2c,
-		peerTrailers: &cliTr,
-		ownTrailers:  &srvTr,
+		peerTrailers: cliTr,
+		ownTrailers:  srvTr,
 	}
 	cliStream := &memByteStream{
 		ctx:          ctx,
 		inHead:       head.Clone(),
 		reader:       s2c,
 		writer:       c2s,
-		peerTrailers: &srvTr,
-		ownTrailers:  &cliTr,
+		peerTrailers: srvTr,
+		ownTrailers:  cliTr,
 		outHeadSink:  srvStream,
+		peer:         srvStream,
 	}
 	srvStream.outHeadSink = cliStream
 
@@ -145,34 +165,89 @@ func (m *MemPipeTransport) Close(context.Context) error {
 	m.mu.Lock()
 	if !m.closed {
 		m.closed = true
-		close(m.doneCh)
+		m.closeCancel()
 	}
 	m.mu.Unlock()
 	return nil
 }
 
+type trailerBox struct {
+	mu sync.Mutex
+	md message.Metadata
+}
+
+func (b *trailerBox) get() message.Metadata {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.md.Clone()
+}
+
+func (b *trailerBox) set(md message.Metadata) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.md = md.Clone()
+	b.mu.Unlock()
+}
+
 type memByteStream struct {
+	ctxMu        sync.Mutex
 	ctx          context.Context
+	cancel       context.CancelFunc
+	pipeClosed   bool
+	headMu       sync.Mutex
 	inHead       transport.StreamHead
 	reader       *chanPipe
 	writer       *chanPipe
-	trlMu        sync.Mutex
-	peerTrailers *message.Metadata
-	ownTrailers  *message.Metadata
+	peerTrailers *trailerBox
+	ownTrailers  *trailerBox
 	outHeadSink  *memByteStream
+	peer         *memByteStream
 }
 
-func (s *memByteStream) Context() context.Context { return s.ctx }
+func (s *memByteStream) setContext(ctx context.Context, cancel context.CancelFunc) {
+	s.ctxMu.Lock()
+	s.ctx = ctx
+	s.cancel = cancel
+	alreadyClosed := s.pipeClosed
+	s.ctxMu.Unlock()
+	if alreadyClosed && cancel != nil {
+		cancel()
+	}
+}
+
+func (s *memByteStream) triggerCancel() {
+	s.ctxMu.Lock()
+	s.pipeClosed = true
+	cancel := s.cancel
+	s.ctxMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *memByteStream) Context() context.Context {
+	s.ctxMu.Lock()
+	defer s.ctxMu.Unlock()
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
 
 func (s *memByteStream) Head() transport.StreamHead {
-	s.trlMu.Lock()
-	defer s.trlMu.Unlock()
+	s.headMu.Lock()
+	defer s.headMu.Unlock()
 	return s.inHead.Clone()
 }
 
 func (s *memByteStream) WriteHead(_ context.Context, head transport.StreamHead) error {
 	if s.outHeadSink != nil {
-		s.outHeadSink.trlMu.Lock()
+		s.outHeadSink.headMu.Lock()
 		next := head.Clone()
 		if next.Scheme == "" {
 			next.Scheme = s.outHeadSink.inHead.Scheme
@@ -191,7 +266,7 @@ func (s *memByteStream) WriteHead(_ context.Context, head transport.StreamHead) 
 			}
 		}
 		s.outHeadSink.inHead = next
-		s.outHeadSink.trlMu.Unlock()
+		s.outHeadSink.headMu.Unlock()
 	}
 	return nil
 }
@@ -201,15 +276,11 @@ func (s *memByteStream) Writer() io.Writer { return s.writer }
 func (s *memByteStream) Flush() error      { return nil }
 
 func (s *memByteStream) Trailers() message.Metadata {
-	s.trlMu.Lock()
-	defer s.trlMu.Unlock()
-	return (*s.peerTrailers).Clone()
+	return s.peerTrailers.get()
 }
 
 func (s *memByteStream) WriteTrailers(trailers message.Metadata) error {
-	s.trlMu.Lock()
-	defer s.trlMu.Unlock()
-	*s.ownTrailers = trailers.Clone()
+	s.ownTrailers.set(trailers)
 	return nil
 }
 
@@ -220,6 +291,10 @@ func (s *memByteStream) CloseWrite() error {
 func (s *memByteStream) Close() error {
 	_ = s.writer.closeWrite()
 	_ = s.reader.closeRead()
+	s.triggerCancel()
+	if s.peer != nil {
+		s.peer.triggerCancel()
+	}
 	return nil
 }
 
