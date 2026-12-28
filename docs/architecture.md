@@ -42,6 +42,68 @@ flowchart TB
     L2 <--> BS
 ```
 
+### 1.1 运行时容器与工程全景图
+
+```mermaid
+flowchart TB
+    subgraph DX["Human & Agent 工程层"]
+        DSL["DSL 前端 (Protobuf / JSON Schema)"]
+        IR["Canonical IR (contract.Document)"]
+        CODE["Go Stub / ParamBinder / Validator / Mock"]
+        AGENT["Agent Tool Schema / MCP Manifest"]
+        CLI["argos CLI (全命令支持 --json)"]
+        DSL --> IR
+        IR --> CODE
+        IR --> AGENT
+        IR --> CLI
+    end
+
+    subgraph App["app.App 运行时容器 (零全局单例)"]
+        CFG["Config Store (零配置优先 / YAML / --set)"]
+        DAG["Plugin DAG 管理器 (拓扑启动 / 逆序停机)"]
+        ADM["Admin & Introspection (/healthz /readyz /introspect/*)"]
+
+        subgraph Core["对称消息处理内核 (Client / Server / Peer)"]
+            ENTRY["Typed Generic [Req, Resp] + Dynamic Call"]
+            PIPE["两级拦截器 (Logical Call / Per-Attempt & Server Stream)"]
+            ENV["Envelope + Delivery + 16 规范 Error & Detail"]
+            ENTRY --> PIPE --> ENV
+        end
+
+        subgraph Proto["协议组装与传输层"]
+            NEG["protocol.Negotiator (HTTP Header / TCP Peek)"]
+            COR["Codec Pipeline + Session / Correlator + Framer"]
+            TRANS["ByteStream (TCP/TLS/UDS/Stdio/HTTP) & PacketStream (WS/MQ/Mem)"]
+            NEG --> COR --> TRANS
+        end
+
+        subgraph Ext["插件化治理 / 安全 / 可观测"]
+            GOV["Naming / Router / LB / Retry / Breaker / RateLimit / ErrMap"]
+            OTEL["Telemetry (slog Hooks / OTel Trace·Metric·Log)"]
+            SEC["Security (mTLS / Identity / AuthN·AuthZ / Redact)"]
+        end
+
+        ENV <--> NEG
+        PIPE -. "挂载" .-> Ext
+        CFG -. "驱动与热更" .-> DAG
+        DAG -. "托管" .-> Core
+        DAG -. "托管" .-> Proto
+        DAG -. "托管" .-> Ext
+        ADM -. "只读自省" .-> DAG
+    end
+
+    CODE --> ENTRY
+    AGENT -. "嵌入运行时 Descriptor" .-> ADM
+```
+
+### 1.2 核心设计原则
+
+1. **协议无关、正交可组合**：两级显式流模型（`ByteStream` 与 `PacketStream`）+ 协议自持 `Framer` + `Session`/`Correlator`/`Negotiator`，支撑任意 RPC、流式通信、双向对等 `Peer` 与 MQ `Delivery`（`Ack`/`Nack`/`Extend`/`DeadLetter`）。
+2. **原生组装 gRPC 与 Connect RPC**：基于 Go 1.27 `net/http`（HTTP/1.1 + HTTP/2 + `h2c` + 全双工流 + Trailers）原生组装；所有运行时与插件模块**严禁引入** `google.golang.org/grpc` 与 `connectrpc.com/connect`（仅 `test/interop/` 引入做官方四向黑盒互通测试）。
+3. **纯编译期静态插件 + 零运行时全局单例**：包级仅保留无状态 `plugin.Descriptor`；运行时组件全部归属独立 `*app.App` 容器，支持拓扑启停、逆序优雅排空与同进程任意并发隔离（`t.Parallel()`）。
+4. **轻量标准库内核 + 按能力域分仓**：`core/`、`plugin/` 根模块、`testing/argostest/` **0 第三方依赖**；重依赖组件（Protobuf/`protojson`、YAML、OTel、WS、NATS、Kafka、JWT）通过嵌套子 `go.mod` 隔离，统一由 `go.work` 编排。
+5. **零配置文件一等公民与零环境变量依赖**：任何服务均无需配置文件或环境变量即可运行；优先级固定为 `默认值 < 可选 YAML (--config) < CLI (--set/flags) < Go Override`。
+
 ---
 
 ## 2. `core/` 内核无环包依赖（Acyclic Import DAG）
@@ -560,7 +622,7 @@ flowchart LR
 argos/
 ├── go.work                         # Go 1.27+ 本地工作区（17 个模块）
 ├── AGENTS.md                       # 面向人类开发者与 Coding Agent 的工程约束
-├── README.md                       # 产品化首页 + 技术架构概览
+├── README.md                       # 产品介绍、核心特性与快速上手指南
 ├── docs/                           # 文档中心、开发手册、API 速查、Agent 上下文与 ADR
 │   ├── README.md
 │   ├── developer-guide.md
@@ -572,7 +634,7 @@ argos/
 │   ├── contract-and-agent-dx.md
 │   ├── governance-observability-security.md
 │   ├── testing-and-acceptance.md
-│   └── adr/                        # ADR-0001 ~ ADR-0011
+│   └── adr/                        # ADR-0001 ~ ADR-0014
 ├── core/                           # [go.mod] 0 第三方依赖（仅标准库）
 │   ├── errors/
 │   ├── message/
@@ -606,7 +668,8 @@ argos/
 ├── test/
 │   ├── bench/                      # [go.mod] 性能微基准与 testing/synctest 混沌回归套件
 │   └── interop/                    # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
-└── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 示例工程
+├── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 示例工程
+└── .github/workflows/ci.yml        # GitHub Actions CI（门禁 + vet + race + 独立模块测试 + 基准）
 ```
 
 ### 异步工作边界

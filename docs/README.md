@@ -24,10 +24,10 @@
 | **[developer-guide.md](developer-guide.md)** | **端到端开发手册**：心智模型、单端口多协议、DDD 分层与 `errmap`、Filter/PacketFilter、零配置与热更新、插件扩展与高频避坑清单 |
 | **[api-reference.md](api-reference.md)** | **接口与包速查**：`core/`（L0–L5）全部导出类型/接口、`plugin/` 根模块与嵌套扩展子模块、`testing/argostest` 套件完整索引 |
 | **[agent-context.md](agent-context.md)** | **AI Agent 专用上下文指南**：按任务路由的最小必读文件表、5 套开发/排障 SOP Playbook、CLI `--json` 契约与退出码 |
-| **[architecture.md](architecture.md)** | L0 → L5 无环包依赖图、运行期调用数据流、六边形容器与 17 模块 Monorepo 结构 |
-| **[protocol-composition.md](protocol-composition.md)** | 两级显式流模型、两阶段解码与 6 组参考协议栈（TCP Binary、HTTP/REST+SSE、MCP、原生 gRPC/Web、Connect/WS、CloudEvents MQ） |
+| **[architecture.md](architecture.md)** | 四层架构、运行时容器全景图、核心设计原则、L0 → L5 无环包依赖图、运行期调用数据流与 17 模块 Monorepo 结构 |
+| **[protocol-composition.md](protocol-composition.md)** | 两级显式流模型、两阶段解码、6 组参考协议栈总览矩阵与线级组装蓝图（TCP Binary、HTTP/REST+SSE、MCP、原生 gRPC/Web、Connect/WS、CloudEvents MQ） |
 | **[plugin-and-config.md](plugin-and-config.md)** | `plugin.Descriptor`、Kahn 拓扑 DAG 生命周期、配置优先级覆盖与 `static`/`dynamic` 热更新规则 |
 | **[contract-and-agent-dx.md](contract-and-agent-dx.md)** | Canonical IR、零反射 `ParamBinder`/`Validator`、MCP 暴露默认规则与 `argos` CLI 规范 |
 | **[governance-observability-security.md](governance-observability-security.md)** | 命名与负载均衡、Client/Server 拦截器推荐顺序、OTel 全信号、`/introspect/*` 自省与 mTLS/JWT/RBAC/Redact 安全 |
-| **[testing-and-acceptance.md](testing-and-acceptance.md)** | `testing/argostest` 测试基础设施、四向官方黑盒互通（`test/interop/`）与 M0–M4 验收矩阵 |
+| **[testing-and-acceptance.md](testing-and-acceptance.md)** | `testing/argostest` 测试基础设施、全仓验证命令、四向官方黑盒互通（`test/interop/`）、`test/bench` 性能基准实测基线与 M0–M4 交付验收矩阵 |
 | **[adr/README.md](adr/README.md)** | 架构决策记录（ADR-0001 ~ ADR-0014）总览 |

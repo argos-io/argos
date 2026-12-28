@@ -71,6 +71,15 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 
 ## 3. 六组参考协议栈线级组装蓝图
 
+| 验收栈 | DSL / IR | Codec Pipeline + Session | Transport / Wire | 重点验证目标 |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. 自定义二进制 RPC** | Protobuf | `BinaryCodec` + `LengthPrefixed` + `ID Correlator` + 心跳控制帧 | TCP / TLS / UDS / In-Memory | 乱序多路复用、控制帧隔离、正交替换 |
+| **2. Web API + SSE** | 同一份 IR | `HTTP-REST` + `ParamBinder` + `SSE` + `JSON` | `plugin/transport/http` (H1/H2) | 多源参数绑定、流式推送、HTTP 错误映射 |
+| **3. Agent 双向协议 (MCP)** | 同一份 IR → Tool Schema | `MCP (JSON-RPC 2.0)` + `Handshaker` + `Peer` | `Stdio (NDJSON)` & `Streamable HTTP` | 双向契约投影、Server→Client 反向调用、会话管理 |
+| **4. 原生 gRPC & gRPC-Web** | 同一份 IR | `gRPC / gRPC-Web` + `envelope5` + `proto`/`protojson` + `gzip` | `plugin/transport/http` (H2/h2c) | 4 种流模式、Trailers-Only、与官方 grpc-go 黑盒互通 |
+| **5. 原生 Connect RPC** | 同一份 IR | `Connect` (Unary POST/GET + `envelope5` Stream) + `proto`/`protojson` | `http` (H1/H2) & `ws` | GET 幂等校验、`EndStreamResponse`、与官方 connect-go 黑盒互通 |
+| **6. 异步事件与队列 (MQ)** | Protobuf / JSON Schema | `CloudEvents` + `Delivery` + MQ Request-Reply | In-Memory Broker & NATS / Kafka | `OneWay` Pub/Sub、`Ack/Nack/Extend/DeadLetter`、停机排空 |
+
 ### 3.1 栈 1：自定义二进制 RPC（TCP / TLS / UDS / In-Memory）
 
 - **DSL / IR**：`.proto`（`Service/Method` + `Pattern`）
