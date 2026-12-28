@@ -587,3 +587,133 @@ func TestMemBusServePacketsCloseAndRequeueOrdering(t *testing.T) {
 	}
 }
 
+func TestMemPipeStopAcceptKeepsActiveStreamsAliveUntilClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ActiveStreamSurvivesStopAcceptUntilClose", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			mp := argostest.NewMemPipeTransport()
+			var _ transport.AcceptStopper = mp
+
+			ctx := t.Context()
+			accepted := make(chan struct{})
+			afterStopAccept := make(chan struct{})
+			streamCanceled := make(chan struct{})
+			serveErr := make(chan error, 1)
+
+			go func() {
+				serveErr <- mp.Serve(ctx, func(sCtx context.Context, bs transport.ByteStream) {
+					defer bs.Close()
+					if sCtx.Err() != nil || bs.Context().Err() != nil {
+						t.Errorf("stream context unexpectedly canceled on accept: sCtx=%v bsCtx=%v", sCtx.Err(), bs.Context().Err())
+						return
+					}
+					close(accepted)
+					<-afterStopAccept
+					if sCtx.Err() != nil || bs.Context().Err() != nil {
+						t.Errorf("stream context canceled by StopAccept: sCtx=%v bsCtx=%v", sCtx.Err(), bs.Context().Err())
+						return
+					}
+					data, err := io.ReadAll(bs.Reader())
+					if err != nil {
+						t.Errorf("server ReadAll after StopAccept failed: %v", err)
+						return
+					}
+					if _, err := bs.Writer().Write(data); err != nil {
+						t.Errorf("server Write after StopAccept failed: %v", err)
+						return
+					}
+					_ = bs.CloseWrite()
+					<-sCtx.Done()
+					close(streamCanceled)
+				})
+			}()
+
+			cliBS, err := mp.OpenByteStream(ctx, transport.Target{Address: mp.Addr()}, transport.StreamHead{Path: "/drain"})
+			if err != nil {
+				t.Fatalf("OpenByteStream failed: %v", err)
+			}
+			<-accepted
+
+			// StopAccept must be idempotent and keep the accepted stream alive.
+			if err := mp.StopAccept(ctx); err != nil {
+				t.Fatalf("first StopAccept failed: %v", err)
+			}
+			if err := mp.StopAccept(ctx); err != nil {
+				t.Fatalf("second StopAccept failed: %v", err)
+			}
+
+			// New streams must be rejected with CodeUnavailable after StopAccept.
+			if _, err := mp.OpenByteStream(ctx, transport.Target{Address: mp.Addr()}, transport.StreamHead{Path: "/rejected"}); errors.CodeOf(err) != errors.CodeUnavailable {
+				t.Fatalf("expected CodeUnavailable after StopAccept, got %v", err)
+			}
+
+			close(afterStopAccept)
+			if _, err := cliBS.Writer().Write([]byte("ping")); err != nil {
+				t.Fatalf("client Write after StopAccept failed: %v", err)
+			}
+			if err := cliBS.CloseWrite(); err != nil {
+				t.Fatalf("client CloseWrite after StopAccept failed: %v", err)
+			}
+			got, err := io.ReadAll(cliBS.Reader())
+			if err != nil {
+				t.Fatalf("client ReadAll after StopAccept failed: %v", err)
+			}
+			if string(got) != "ping" {
+				t.Fatalf("echo mismatch: got %q want %q", string(got), "ping")
+			}
+
+			synctest.Wait()
+			select {
+			case <-streamCanceled:
+				t.Fatal("active stream context canceled before Close")
+			default:
+			}
+
+			if err := mp.Close(ctx); err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+			<-streamCanceled
+			_ = cliBS.Close()
+			if err := <-serveErr; err != nil {
+				t.Fatalf("Serve returned unexpected error: %v", err)
+			}
+		})
+	})
+
+	t.Run("UnacceptedBufferedStreamClosedOnStopAccept", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			mp := argostest.NewMemPipeTransport()
+			defer mp.Close(context.Background())
+
+			cliBS, err := mp.OpenByteStream(t.Context(), transport.Target{Address: mp.Addr()}, transport.StreamHead{Path: "/queued"})
+			if err != nil {
+				t.Fatalf("OpenByteStream failed: %v", err)
+			}
+			defer cliBS.Close()
+
+			if err := mp.StopAccept(t.Context()); err != nil {
+				t.Fatalf("StopAccept failed: %v", err)
+			}
+
+			n, err := cliBS.Reader().Read(make([]byte, 16))
+			if n != 0 || err != io.EOF {
+				t.Fatalf("expected unaccepted buffered stream to read io.EOF after StopAccept, got n=%d err=%v", n, err)
+			}
+
+			called := false
+			if err := mp.Serve(t.Context(), func(context.Context, transport.ByteStream) {
+				called = true
+			}); err != nil {
+				t.Fatalf("Serve after StopAccept failed: %v", err)
+			}
+			if called {
+				t.Fatal("Serve invoked handler after StopAccept")
+			}
+		})
+	})
+}

@@ -24,29 +24,39 @@ func WithPipeLatency(d time.Duration) MemPipeOption {
 	return func(m *MemPipeTransport) { m.latency = d }
 }
 
+var (
+	_ transport.ServerTransport = (*MemPipeTransport)(nil)
+	_ transport.ClientTransport = (*MemPipeTransport)(nil)
+	_ transport.AcceptStopper   = (*MemPipeTransport)(nil)
+)
+
 // MemPipeTransport implements both transport.ServerTransport and transport.ClientTransport
 // over pure Go channel pipes (fully compatible with t.Parallel() and testing/synctest).
 type MemPipeTransport struct {
 	addr    string
 	latency time.Duration
 
-	mu          sync.Mutex
-	closed      bool
-	acceptCh    chan transport.ByteStream
-	closeCtx    context.Context
-	closeCancel context.CancelFunc
-	doneCh      <-chan struct{}
+	mu            sync.Mutex
+	acceptStopped bool
+	closed        bool
+	acceptCh      chan transport.ByteStream
+	stopAcceptCh  chan struct{}
+	openers       sync.WaitGroup
+	closeCtx      context.Context
+	closeCancel   context.CancelFunc
+	doneCh        <-chan struct{}
 }
 
 // NewMemPipeTransport creates an isolated in-memory ByteStream transport.
 func NewMemPipeTransport(opts ...MemPipeOption) *MemPipeTransport {
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &MemPipeTransport{
-		addr:        "mempipe://local",
-		acceptCh:    make(chan transport.ByteStream, 32),
-		closeCtx:    closeCtx,
-		closeCancel: closeCancel,
-		doneCh:      closeCtx.Done(),
+		addr:         "mempipe://local",
+		acceptCh:     make(chan transport.ByteStream, 32),
+		stopAcceptCh: make(chan struct{}),
+		closeCtx:     closeCtx,
+		closeCancel:  closeCancel,
+		doneCh:       closeCtx.Done(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -70,11 +80,29 @@ func (m *MemPipeTransport) Serve(ctx context.Context, onStream func(ctx context.
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-m.stopAcceptCh:
+			return nil
+		case <-m.doneCh:
+			return nil
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-m.stopAcceptCh:
+			return nil
 		case <-m.doneCh:
 			return nil
 		case bs := <-m.acceptCh:
 			if bs == nil {
 				continue
+			}
+			m.mu.Lock()
+			stopped := m.closed || m.acceptStopped
+			m.mu.Unlock()
+			if stopped {
+				_ = bs.Close()
+				return nil
 			}
 			wg.Add(1)
 			go func(stream transport.ByteStream) {
@@ -102,11 +130,13 @@ func (m *MemPipeTransport) ServePackets(context.Context, func(context.Context, t
 
 func (m *MemPipeTransport) OpenByteStream(ctx context.Context, _ transport.Target, head transport.StreamHead) (transport.ByteStream, error) {
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.acceptStopped {
 		m.mu.Unlock()
 		return nil, errors.New(errors.CodeUnavailable, "mempipe transport closed")
 	}
+	m.openers.Add(1)
 	m.mu.Unlock()
+	defer m.openers.Done()
 
 	if err := ctx.Err(); err != nil {
 		return nil, errors.From(err)
@@ -143,7 +173,27 @@ func (m *MemPipeTransport) OpenByteStream(ctx context.Context, _ transport.Targe
 	srvStream.outHeadSink = cliStream
 
 	select {
+	case <-m.stopAcceptCh:
+		_ = c2s.closeAll()
+		_ = s2c.closeAll()
+		return nil, errors.New(errors.CodeUnavailable, "mempipe transport closed")
+	case <-m.doneCh:
+		_ = c2s.closeAll()
+		_ = s2c.closeAll()
+		return nil, errors.New(errors.CodeUnavailable, "mempipe transport closed")
+	case <-ctx.Done():
+		_ = c2s.closeAll()
+		_ = s2c.closeAll()
+		return nil, errors.From(ctx.Err())
+	default:
+	}
+
+	select {
 	case m.acceptCh <- srvStream:
+	case <-m.stopAcceptCh:
+		_ = c2s.closeAll()
+		_ = s2c.closeAll()
+		return nil, errors.New(errors.CodeUnavailable, "mempipe transport closed")
 	case <-m.doneCh:
 		_ = c2s.closeAll()
 		_ = s2c.closeAll()
@@ -161,14 +211,48 @@ func (m *MemPipeTransport) OpenPacketStream(context.Context, transport.Target, t
 	return nil, errors.New(errors.CodeUnimplemented, "MemPipeTransport is a native ByteStream transport")
 }
 
+// StopAccept stops accepting new ByteStreams and closes any unaccepted buffered
+// streams without cancelling active streams, allowing core/server.Drain to
+// complete in-flight work before Close cancels remaining connections.
+func (m *MemPipeTransport) StopAccept(context.Context) error {
+	m.mu.Lock()
+	if !m.acceptStopped {
+		m.acceptStopped = true
+		close(m.stopAcceptCh)
+	}
+	m.mu.Unlock()
+	m.openers.Wait()
+	m.drainUnaccepted()
+	return nil
+}
+
 func (m *MemPipeTransport) Close(context.Context) error {
 	m.mu.Lock()
+	if !m.acceptStopped {
+		m.acceptStopped = true
+		close(m.stopAcceptCh)
+	}
 	if !m.closed {
 		m.closed = true
 		m.closeCancel()
 	}
 	m.mu.Unlock()
+	m.openers.Wait()
+	m.drainUnaccepted()
 	return nil
+}
+
+func (m *MemPipeTransport) drainUnaccepted() {
+	for {
+		select {
+		case bs := <-m.acceptCh:
+			if bs != nil {
+				_ = bs.Close()
+			}
+		default:
+			return
+		}
+	}
 }
 
 type trailerBox struct {
