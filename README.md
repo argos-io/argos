@@ -1,6 +1,10 @@
 <div align="center">
 
-# Argos
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+  <img alt="Argos — Pluggable Go Multi-Protocol & AI Agent Framework" src="docs/assets/banner-light.svg" width="100%" />
+</picture>
 
 **一份契约，一套业务代码，同时服务人类开发者、微服务集群与 AI Agent。**
 
@@ -10,6 +14,7 @@
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](go.work)
 [![Core Zero-Dep](https://img.shields.io/badge/Core-0%20Third--Party%20Deps-2ea44f)](docs/architecture.md)
 [![Native Protocols](https://img.shields.io/badge/Protocols-gRPC%20%7C%20Connect%20%7C%20REST%20%7C%20MCP%20%7C%20MQ-6f42c1)](docs/protocol-composition.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
 
@@ -161,3 +166,12 @@ go run ./cmd/argos doctor --json
 | **[docs/testing-and-acceptance.md](docs/testing-and-acceptance.md)** | `testing/argostest`、全仓验证命令、官方黑盒互通、`test/bench` 性能基准基线与 M0–M4 验收矩阵 |
 | **[docs/adr/README.md](docs/adr/README.md)** | 架构决策记录总览（ADR-0001 ~ ADR-0014） |
 | **[AGENTS.md](AGENTS.md)** · **[docs/agent-context.md](docs/agent-context.md)** | 面向 AI Coding / 运维 Agent 的硬性架构红线、上下文路由表与 CLI `--json` 契约 |
+
+---
+
+## 开源协议与参与贡献
+
+- **开源协议**：本项目采用 [MIT License](LICENSE) 开源。
+- **参与贡献**：提交 Issue 或 Pull Request 前，请阅读组织级 [贡献指南（CONTRIBUTING）](https://github.com/argos-io/.github/blob/main/CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。
+- **安全漏洞反馈**：请勿在公开 Issue 中披露安全漏洞，详见 [安全政策（SECURITY）](https://github.com/argos-io/.github/blob/main/SECURITY.md)。
+

@@ -621,10 +621,12 @@ flowchart LR
 ```text
 argos/
 ├── go.work                         # Go 1.27+ 本地工作区（17 个模块）
+├── LICENSE                         # MIT 开源许可证
 ├── AGENTS.md                       # 面向人类开发者与 Coding Agent 的工程约束
 ├── README.md                       # 产品介绍、核心特性与快速上手指南
-├── docs/                           # 文档中心、开发手册、API 速查、Agent 上下文与 ADR
+├── docs/                           # 文档中心、开发手册、API 速查、Agent 上下文、资产与 ADR
 │   ├── README.md
+│   ├── assets/                     # 暗亮自适应 SVG 品牌 Banner
 │   ├── developer-guide.md
 │   ├── api-reference.md
 │   ├── agent-context.md
