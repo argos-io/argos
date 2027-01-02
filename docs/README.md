@@ -2,6 +2,8 @@
 
 欢迎来到 **Argos** 文档中心。本索引按**角色视角**组织，无论你是开发业务的微服务工程师、构建新协议的框架扩展者，还是在仓内协同编写或运维服务的 AI Agent，都可以直接定位到精准上下文。
 
+> 项目总览：[中文 README](../README.md) · [English README](../README.en.md)
+
 ---
 
 ## 按角色快速导航
@@ -30,4 +32,4 @@
 | **[contract-and-agent-dx.md](contract-and-agent-dx.md)** | Canonical IR、零反射 `ParamBinder`/`Validator`、MCP 暴露默认规则与 `argos` CLI 规范 |
 | **[governance-observability-security.md](governance-observability-security.md)** | 命名与负载均衡、Client/Server 拦截器推荐顺序、OTel 全信号、`/introspect/*` 自省与 mTLS/JWT/RBAC/Redact 安全 |
 | **[testing-and-acceptance.md](testing-and-acceptance.md)** | `testing/argostest` 测试基础设施、全仓验证命令、四向官方黑盒互通（`test/interop/`）、`test/bench` 性能基准实测基线与 M0–M4 交付验收矩阵 |
-| **[adr/README.md](adr/README.md)** | 架构决策记录（ADR-0001 ~ ADR-0014）总览 |
+| **[adr/README.md](adr/README.md)** | 架构决策记录（ADR-0001 ~ ADR-0015）总览 |

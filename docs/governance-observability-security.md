@@ -61,6 +61,7 @@
   - 支持将跨 2~3 跳异构协议调用（如 `HTTP/REST → 自定义二进制 TCP → MQ Bus`）拼成完整单一 Trace 树。
 - **Metrics（遵循 OTel RPC/Messaging 语义约定）**：
   - 核心指标覆盖请求计数、耗时直方图（Server/Client 按 protocol、service、method、code 分维）、当前在途请求数/活跃流数、流收发帧计数与字节数、重试次数、熔断与限流拒绝次数。
+  - 实现可选 `telemetry.ContextMeter`（`RecordCounter`/`RecordHistogram`/`RecordUpDown`）并在拦截器中传入活跃 Span `ctx`，以 `TraceBasedFilter` 绑定 OTel Exemplar；未匹配路由统一收敛至 `_unmatched` 防止指标标签基数爆炸。
 - **Logs（Trace 关联结构化日志与 Body 安全控制）**：
   - 自定义 `slog.Handler` 自动从 `ctx` 提取 `trace_id`、`span_id`、`service`、`method`、`caller_kind` 并注入每条日志记录，支持 OTLP Export 与配置热更新日志级别（`dynamic`）。
   - 请求体调试日志默认关闭，仅在显式配置 `otel.WithRequestBodyLogging(true)` 时于 `Debug` 级别输出经 `Redactor` 脱敏后的 Body。
@@ -91,7 +92,7 @@
 2. **主体模型（`security.Identity`）**：
    - 严格通过 `context.Context` 传递，区分 **`PrincipalType`：`Human` / `Service` / `Agent`**，并携带 `SubjectID`、`Scopes`、`DelegatedBy`（当 Agent 代表某个人类用户发起委托调用时保留双主体审计上下文）。
 3. **插件化认证（AuthN）与细粒度授权（AuthZ）**：
-   - **`plugin/security/apikey`**：预哈希 SHA-256 常数时间校验 + 动态热轮转（`Reload` 基于 `baseOpts` 全量重建以即时吊销已移除 Key）；默认**不信任**客户端自带的 `x-delegated-by` 委托头，仅在显式配置 `WithTrustedDelegationHeader(true)`（用于受信任网关后置）时才采纳。
+   - **`plugin/security/apikey`**：预哈希 SHA-256 常数时间校验 + 动态热轮转（`Reload` 基于 `baseOpts` 全量重建以即时吊销已移除 Key）。推荐使用 `KeyEntry.KeySHA256`（配置项 `key_sha256`，支持可选 `sha256:` 前缀与大小写不敏感 64 位十六进制校验）及 `apikey.HashKey(key)` 避免明文密钥落盘；`key` 与 `key_sha256` 在同一条目中严格互斥，且 `Inspect()` 仅返回计数不泄露明文或摘要。默认**不信任**客户端自带的 `x-delegated-by` 委托头，仅在显式配置 `WithTrustedDelegationHeader(true)`（用于受信任网关后置）时才采纳。
    - **`plugin/security/jwt`**：独立 `go.mod`，使用隔离 `&http.Transport{Proxy: proxy}`（零 `http.DefaultTransport`），支持静态公钥与 RFC 7517 JWKS 自动刷新（内置 `context.WithoutCancel` 解耦、刷新冷却 `WithJWKSRefreshCooldown` 与指数退避 `WithJWKSFailureBackoff` 防击穿）；支持显式 `HS*` 与 `RS*/ES*/EdDSA` 算法白名单校验、Token 长度上限与 JWK `alg` 绑定；配置热更新严格校验证书/密钥/时长合法性。
    - **`plugin/security/rbac`**：支持基于路径/角色及 IR 语义注解授权；**默认遵循安全优先的 Fail-Closed 策略（规则集为空时默认拒绝 `PermissionDenied`，即使显式开启 `WithAllowEmptyRules(true)` 仍对全部主体 `Anonymous`/`Human`/`Service`/`Agent` 拒绝 `SideEffectDestructive` 操作并输出 `Warn` 告警）**；针对 `PrincipalAgent` 主体实行**保守破坏性保护**——不仅 `side_effect == destructive`，连未显式声明 `side_effect` 且 `idempotent == false` 的操作也视为潜在破坏性操作，必须显式授权并通过 `WithAgentApprovalHook` 审批钩子。`Reload` 基于 `baseOpts` 全量重建以即时撤销已删除规则。
 4. **基于 DSL 与安全边界的自动脱敏（PII Redaction & Error Hygiene）**：

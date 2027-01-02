@@ -46,6 +46,7 @@ type Descriptor struct {
 	Ref          Ref
 	Version      string
 	Description  string
+	ConfigPrefix string
 	DependsOn    []Ref           // 启动拓扑排序与停机逆序销毁依据
 	ConfigSchema json.RawMessage // 机器可读 JSON Schema（支持静态/动态标记、CLI 补全与 Agent 校验）
 	New          Factory
@@ -126,7 +127,7 @@ flowchart TD
 
 **升级注意**：与 Starter、Stopper 一样，App 自动识别插件已有的 `Drain(context.Context) error` 方法。请核查第三方插件的同名方法。由 WithServers 直接托管的同一 Server 不会再作为插件重复排空。仅优雅停机执行插件 Drain；启动失败仍按回滚逻辑释放资源。
 
-`WithDrainTimings` 的排空预算（默认 5s）在 PreDrainWait 后开始，Server 排空、Serve 退出与所有插件 Drain 共享，且受 Shutdown 调用方期限限制。Drain 先停止本组件接收新任务，完成已接收任务；依赖由 Stop 释放。组件必须响应取消，不得从回调重入 App 生命周期。普通错误保留首错并继续，预算耗尽则跳过余下排空，仍使用 Shutdown 的原始上下文清理资源。框架不会强杀不遵守 ctx 的回调。
+`WithDrainTimings` 的排空预算（默认 5s）在 PreDrainWait 后开始，多 `Server` 实例（通过 `WithServers` 绑定）会在该共享预算内**并发执行 `Drain`**，Serve 退出与所有插件 Drain 也共享同一预算，且受 Shutdown 调用方期限限制。Drain 先停止本组件接收新任务，完成已接收任务；依赖由 Stop 释放。组件必须响应取消，不得从回调重入 App 生命周期。普通错误保留首错并继续，预算耗尽则跳过余下排空，仍使用 Shutdown 的原始上下文清理资源。框架不会强杀不遵守 ctx 的回调。
 
 > **确定性验证保证**：上述停机时序（包括 `PreDrainWait`、`DrainTimeout` 到期强制关闭残余活跃连接与在途取消）在测试中通过 Go 1.27 `testing/synctest` 以虚拟时间精确覆盖，零等待抖动。
 

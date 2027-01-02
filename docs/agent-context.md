@@ -12,10 +12,10 @@
 
 | 任务类型 | 必读上下文与接口文件 | 黄金参考实现 |
 | :--- | :--- | :--- |
-| **新增/修改 RPC/HTTP/MCP/MQ 接口** | `docs/contract-and-agent-dx.md`、`core/contract/contract.go`、`core/server/server.go`、`core/client/client.go` | `examples/multiprotocol/main.go`、`schema/` |
+| **新增/修改 RPC/HTTP/MCP/MQ 接口** | `docs/contract-and-agent-dx.md`、`core/contract/contract.go`、`core/server/server.go`、`core/client/client.go`、`plugin/codec/mcp/elicitation.go` | `examples/multiprotocol/main.go`、`schema/` |
 | **搭建或修改 DDD 业务服务** | `docs/developer-guide.md` §4、`plugin/governance/errmap/errmap.go`、`core/errors/errors.go` | `examples/ddd_order/` |
 | **编写或编排 Filter / PacketFilter** | `core/pipeline/pipeline.go`、`core/pipeline/filter.go`、`core/transport/packet_filter.go`、`docs/adr/0008-configurable-filter-and-packet-filter.md` | `core/app/filter_test.go`、`plugin/security/apikey/apikey.go` |
-| **新增或修改 Transport / Framer / Codec** | `docs/api-reference.md`、`docs/protocol-composition.md`、`core/transport/transport.go`、`core/codec/codec.go`、`core/protocol/protocol.go`、`testing/argostest/conformance.go` | `plugin/transport/ws/`、`plugin/codec/connect/` |
+| **新增或修改 Transport / Framer / Codec** | `docs/api-reference.md`、`docs/protocol-composition.md`、`core/transport/transport.go`、`core/codec/codec.go`、`core/protocol/protocol.go`、`docs/adr/0015-mcp-elicitation-bidirectional-and-hashed-apikeys.md`、`testing/argostest/conformance.go` | `plugin/transport/ws/`、`plugin/codec/connect/` |
 | **配置 Schema / 热更新 / Admin 自省** | `docs/plugin-and-config.md`、`core/config/config.go`、`core/app/app.go` | `plugin/admin/admin.go`、`plugin/config/yaml/yaml.go` |
 | **修改 `core/` 内核或安全/门禁规则** | `docs/architecture.md`（L0→L5 DAG）、`cmd/argos/internal/cli/cli.go` | `core/*_test.go` |
 
@@ -29,11 +29,11 @@
    - `plugin/codec/proto/`：仅允许 `google.golang.org/protobuf`；
    - `plugin/config/yaml/` 与 `cmd/argos/`：仅允许 `gopkg.in/yaml.v3`（供唯一 YAML 配置解析与 `argos config explain --config` 使用）；
    - `plugin/security/jwt/`：仅允许 `github.com/golang-jwt/jwt/v5`。
-3. **禁止引入第三方 RPC 框架**：除 `test/interop/` 外，任何 `.go` 与 `go.mod` 禁止出现 `google.golang.org/grpc` 或 `connectrpc.com/connect`。
+3. **禁止引入第三方 RPC 框架与重依赖 Broker 测试库外泄**：除 `test/interop/` 外，任何 `.go` 与 `go.mod` 禁止出现 `google.golang.org/grpc` 或 `connectrpc.com/connect`，也禁止在 `test/interop/` 以外引入 `github.com/nats-io/nats-server/v2` 或 `github.com/twmb/franz-go/pkg/kfake`。
 4. **`core/` 严格无环 DAG**：Level 0 → Level 5 只允许向下依赖（仅 `codec→transport`、`server→peer`、`app→plugin` 同层许可例外，详见 [architecture.md](architecture.md)）。
 5. **有界传输与解压**：自定义 Framer 与 Compressor 必须执行 `MaxRecvMsgSize`/`MaxSendMsgSize`/`MaxDecompressedSize` 并返回 `errors.CodeResourceExhausted`；原生 `PacketStream` 由 `transport.LimitRecv` 统一兜底。
-6. **零环境变量依赖与严格时长**：禁止在框架与插件中读取进程环境变量（含 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*`）；所有时长配置必须带显式单位（如 `"5s"`，`0` 除外）。
-7. **DDD 领域隔离（若存在 `internal/domain/`）**：`internal/domain/` 禁止导入 `internal/{application,interfaces,infrastructure}`、`github.com/argos-io/argos/plugin*` 及 `core/{app,client,protocol,server,transport}`。
+6. **零环境变量依赖与严格时长**：禁止在框架与插件中读取进程环境变量（含 `ARGOS_*`、`HTTP_PROXY`、`OTEL_*`、`KUBERNETES_SERVICE_*`、`os.ExpandEnv`）或使用全局 HTTP 传输/客户端（`http.DefaultTransport`、`http.DefaultClient`、`http.{Get,Head,Post,PostForm}`，`argos doctor` 自动执行 AST 守卫）；所有时长配置必须带显式单位（如 `"5s"`，`0` 除外）。
+7. **DDD 领域隔离（若存在 `internal/domain/`）**：`internal/domain/` 禁止导入 `internal/{application,interfaces,infrastructure}`、`net/http`、`database/sql`、`github.com/argos-io/argos/plugin*` 及 `core/{app,client,protocol,server,transport}`。
 
 ---
 

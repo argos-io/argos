@@ -133,7 +133,7 @@ flowchart TD
 | :- | :--- | :--- | :--- |
 | **L0** | `core/errors` | 16 个规范错误码（对齐 gRPC/Connect）、`Domain`、`Detail{Type, Value, Debug}` | 仅 Go 标准库 |
 | **L0** | `core/message` | `Pattern`、`Metadata`、`Envelope`、`Delivery`、`DrainReleaser`、`SessionView`（只读视图） | 仅 Go 标准库 |
-| **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec`（基数树 HTTP 路由匹配） | 仅 Go 标准库 |
+| **L0** | `core/contract` | `Document`、`Service`、`Operation`、`Binding`、`OperationLookup`、`OperationSpec`（基数树 HTTP 路由匹配、动态 `Registry.Unregister` 与前缀树裁剪） | 仅 Go 标准库 |
 | **L0** | `core/security` | `Identity`（`Human`/`Service`/`Agent`）与 `Context` 存取辅助（含 `WithPeerCert`/`PeerCertFromContext`）、RBAC/Redact 接口 | 仅 Go 标准库 |
 | **L1** | `core/config` | 强类型配置 Struct 绑定、Schema 元数据、CLI Flag (`--set`) 覆盖（零环境变量层）、严格 `Duration` 单位解析、敏感路径掩码与 `Source` 溯源 | L0 |
 | **L1** | `core/telemetry` | 极简可观测钩子、`Meter` 与可选 `ContextMeter`（`Record*` 辅助）及 `log/slog` 原生注入接口（不绑定任何具体观测 SDK） | L0 |
@@ -141,12 +141,12 @@ flowchart TD
 | **L2** | `core/transport` | `ByteStream`、`PacketStream`、`StreamHead`、`Packet`、`Framer`/`ByteStreamFramer`、`EarlyResponseObserver`、`Frame()`、`LimitRecv()` 与 `LimitSend()` 适配器、可选低层 `PacketFilter`/`PacketFilterChain`、`ServerTransport`、`ClientTransport` | L0 (`errors`, `message`) |
 | **L2** | `core/codec` | `Serializer`、`Compressor`、`ParamBinder`、`EnvelopeCodec`、`Registry`（含大小上限保护） | L0 (`errors`, `message`, `contract`), L2 (`transport`) |
 | **L2** | `core/pipeline` | `Handler`、`Stream`、`Interceptor`、`CallInfo`、`Matcher`、`FilterSpec`、`FilterChain`、`HookFilter`、`WithStreamContext` | L0 (`errors`, `message`, `contract`), L1 (`naming`) |
-| **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`envelope5`、`binmeta` | L0–L2 |
-| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke`/单向通知与注册 `Handle` 响应反向请求，内置单连接并发上限、panic 兜底与错误卫生 `errors.Sanitize`） | L0–L3 |
-| **L4** | `core/server` | `Server`、方法路由注册、`OperationLookup` 实现、多协议绑定、握手超时/单连接并发上限、错误卫生与 Graceful Drain（超时强关活跃流） | L0–L3, `core/peer` |
+| **L3** | `core/protocol` | `Stack`、`Protocol`、`Negotiator`、`Correlator`、`Handshaker`、`ControlHandler`、`SessionCloser`、`RequestScopeHook`、`envelope5`、`binmeta` | L0–L2 |
+| **L4** | `core/peer` | 对称双向端点抽象（同时支持发起调用 `Invoke`/单向通知与注册 `Handle`/`Unhandle` 响应反向请求，集成 `SessionCloser`/`RequestScopeHook`，内置单连接并发上限、panic 兜底与错误卫生 `errors.Sanitize`） | L0–L3 |
+| **L4** | `core/server` | `Server`、方法路由注册与动态 `Unregister`、`OperationLookup` 实现、多协议绑定、集成 `SessionCloser`/`RequestScopeHook`、握手超时/单连接并发上限、错误卫生与 Graceful Drain（超时强关活跃流） | L0–L3, `core/peer` |
 | **L4** | `core/client` | `Client`、外层 Logical Call 与内层 Per-Attempt 管道分离（含 `OpenStream`/`DoStream`/`CloseStream`）、强类型泛型 `Call` 与 `InvokeDynamic` | L0–L3 |
 | **L5** | `core/plugin` | `Kind`（含 `KindFilter`）、`Ref`、`Descriptor`、`Factory`、`Catalog`、生命周期接口及 `FilterProvider`/`FilterFactory`/`PacketFilter*` | L0–L4 |
-| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动（自动拉起传递 `DependsOn`）、`ConfigSchema` 敏感字段自动注册、Filter/PacketFilter 动态编排与热更、逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
+| **L5** | `core/app` | `*app.App` 运行时隔离容器、插件 DAG 拓扑排序启动（自动拉起传递 `DependsOn`）、`ConfigSchema` 敏感字段自动注册、Filter/PacketFilter 动态编排与热更、`WithManagedClient` 资源接管、多 `Server` 并发 `Drain` 与逆序优雅停机、Admin/自省绑定 | L0–L5 (`plugin`) |
 
 > **关键设计约束**：`security.Identity` 严格通过 `context.Context` 传递，**不写入 `message.Envelope`**；连接级只读状态通过 `core/message.SessionView` 接口挂接，避免 L0 `message` 与 L0 `security`/L3 `protocol` 产生循环依赖。
 
@@ -518,6 +518,16 @@ type ControlHandler interface {
 type HeadFramerProvider interface {
 	NewFramerForHead(head transport.StreamHead) transport.Framer
 }
+
+// SessionCloser 在有状态连接读循环终止（含清洁 io.EOF）时于等待在途 Handler 之前触发，解除双向挂起请求并回收会话。
+type SessionCloser interface {
+	CloseSession(session message.SessionView, err error)
+}
+
+// RequestScopeHook 包裹每次入站请求执行上下文并在编码写回后执行清理（如按请求粒度支持 MCP notifications/cancelled）。
+type RequestScopeHook interface {
+	StartRequest(ctx context.Context, env *message.Envelope) (context.Context, func())
+}
 ```
 
 `core/protocol` 同时提供通用的 **`Negotiator`**（按优先级与 `Match(head)` 在单传输端口分流）与 **`Correlator`**（支持单连接 ID 乱序多路复用、FIFO 队列匹配、以及双通道非对称绑定）。
@@ -623,10 +633,11 @@ argos/
 ├── go.work                         # Go 1.27+ 本地工作区（17 个模块）
 ├── LICENSE                         # MIT 开源许可证
 ├── AGENTS.md                       # 面向人类开发者与 Coding Agent 的工程约束
-├── README.md                       # 产品介绍、核心特性与快速上手指南
+├── README.md                       # 产品介绍、核心特性与快速上手指南（简体中文）
+├── README.en.md                    # English product overview and quickstart
 ├── docs/                           # 文档中心、开发手册、API 速查、Agent 上下文、资产与 ADR
 │   ├── README.md
-│   ├── assets/                     # 暗亮自适应 SVG 品牌 Banner
+│   ├── assets/                     # 暗亮自适应中/英文 SVG 品牌 Banner
 │   ├── developer-guide.md
 │   ├── api-reference.md
 │   ├── agent-context.md
@@ -636,7 +647,7 @@ argos/
 │   ├── contract-and-agent-dx.md
 │   ├── governance-observability-security.md
 │   ├── testing-and-acceptance.md
-│   └── adr/                        # ADR-0001 ~ ADR-0014
+│   └── adr/                        # ADR-0001 ~ ADR-0015
 ├── core/                           # [go.mod] 0 第三方依赖（仅标准库）
 │   ├── errors/
 │   ├── message/
@@ -669,7 +680,7 @@ argos/
 ├── testing/argostest/              # [go.mod] 0 第三方依赖（In-Memory、Conformance Suite、Replay、Fault）
 ├── test/
 │   ├── bench/                      # [go.mod] 性能微基准与 testing/synctest 混沌回归套件
-│   └── interop/                    # [go.mod] 唯一允许引入官方 grpc-go 与 connect-go 的黑盒互通测试模块
+│   └── interop/                    # [go.mod] 官方 grpc-go / connect-go 互通、Connect-WS 及内嵌 NATS/Kafka 测试套件
 ├── examples/                       # [go.mod] multiprotocol / binary_and_mq / ddd_order 示例工程
 └── .github/workflows/ci.yml        # GitHub Actions CI（门禁 + vet + race + 独立模块测试 + 基准）
 ```

@@ -16,6 +16,8 @@
 [![Native Protocols](https://img.shields.io/badge/Protocols-gRPC%20%7C%20Connect%20%7C%20REST%20%7C%20MCP%20%7C%20MQ-6f42c1)](docs/protocol-composition.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+**简体中文** · [English](README.en.md)
+
 </div>
 
 **Argos** 是一个基于 **Go 1.27+** 的通用插件化消息与协议开发框架。只需定义一次契约（`.proto` / JSON Schema）并编写一次业务逻辑，就能在**同一端口**上同时对外提供 **Connect RPC**、**原生 gRPC / gRPC-Web**、**HTTP/REST + SSE** 与 **MCP（AI Agent 双向工具协议）**，并无缝拓展至 **TCP 二进制多路复用**与 **CloudEvents 异步事件总线（NATS / Kafka）**。
@@ -28,7 +30,7 @@
 - **人与 AI Agent 双一等公民**：同一份契约自动生成**零反射**服务端/客户端 Go 代码与 **MCP Tool Schema / Annotations**；结构化错误携带机器可读 `Code`、`Retryable` 与 `Remediation` 自愈提示；`argos` CLI 全子命令支持 `--json` 输出。
 - **零依赖标准库内核，拒绝重型框架包装**：`core/`、`plugin/` 根模块与 `testing/argostest/` **100% 仅依赖 Go 标准库**；基于 `net/http` 原生组装 gRPC 与 Connect RPC（零引入 `grpc-go` / `connect-go`）；重依赖扩展按嵌套子 `go.mod` 按需引入。
 - **零配置优先、零环境变量、零运行时全局单例**：无需任何配置文件或进程环境变量即可通过 Go Options 与 `--set` 直接启动（可选仅支持 YAML）；所有运行期状态严格归属独立 `*app.App` 容器，同进程支持任意并发隔离实例。
-- **生产级治理、安全与可观测开箱即用**：内置 Recovery、Timeout、幂等保护 Retry / Hedging、熔断、限流、mTLS / APIKey / JWT(JWKS) / RBAC、PII 自动脱敏、`errmap` 领域错误映射、OpenTelemetry 全链路追踪与可鉴权独立 Admin 自省端口。
+- **生产级治理、安全与可观测开箱即用**：内置 Recovery、Timeout、幂等保护 Retry / Hedging、熔断、限流、mTLS / APIKey（支持预计算 SHA-256 哈希）/ JWT(JWKS) / RBAC、PII 自动脱敏、`errmap` 领域错误映射、OpenTelemetry 全链路追踪与可鉴权独立 Admin 自省端口。
 - **面向演进的工程体验**：提供 `flat` 与 `ddd` 双模式脚手架、`testing/argostest` 确定性测试工具包（基于 `testing/synctest`），以及 `argos doctor` 自动化架构与依赖边界门禁。
 
 ---
@@ -38,7 +40,7 @@
 | 能力域 | 核心支持 | 深入文档 |
 | :--- | :--- | :--- |
 | **Web 与微服务 RPC** | Connect RPC（POST/GET/Stream/WS）、原生 gRPC / gRPC-Web（h2c / Trailers-Only）、HTTP/REST + SSE | [协议组装蓝图](docs/protocol-composition.md) |
-| **AI Agent 双向协议** | MCP（Stdio NDJSON / Streamable HTTP + SSE 推送）、契约自动投影 Tool Schema、双向 `Peer` 反向调用 | [契约与 Agent DX](docs/contract-and-agent-dx.md) |
+| **AI Agent 双向协议** | MCP `2025-11-25`（Stdio NDJSON / Streamable HTTP + SSE 推送）、契约自动投影 Tool Schema、动态工具注销（`tools/list_changed`）与双向 `Peer` / `Elicitation` 反向请求 | [契约与 Agent DX](docs/contract-and-agent-dx.md) |
 | **内网高性能与异步事件** | TCP / TLS / UDS 二进制乱序多路复用、CloudEvents 显式 `Ack` / `Nack` / `Extend` / `DeadLetter`（NATS / Kafka / MemBus） | [协议组装蓝图](docs/protocol-composition.md) |
 | **治理、安全与可观测** | 服务发现（Static / DNS / K8s / Etcd）、熔断/限流/重试/Hedging、mTLS/JWT/RBAC/Redact、OTel、`/introspect/*` | [治理·观测·安全](docs/governance-observability-security.md) |
 | **开发与测试工具链** | `argos` CLI（`init` / `gen` / `validate` / `inspect` / `call` / `config` / `doctor`）、`testing/argostest` 一致性套件与回放/故障注入 | [开发者手册](docs/developer-guide.md) |
@@ -51,7 +53,7 @@
 | :--- | :--- | :--- |
 | **统一 API 与 Agent 服务网关** | 单 HTTP 端口同时响应 Connect、原生 gRPC（h2c）、HTTP/REST+SSE 与 `/mcp`，`Unary` 接口自动投影为 Agent 工具 | [examples/multiprotocol/](examples/multiprotocol/) |
 | **DDD / 六边形核心业务系统** | 纯净 `internal/domain` 零框架入侵，边界 `errmap` 统一翻译错误，`argos doctor` 自动守护领域边界隔离 | [examples/ddd_order/](examples/ddd_order/) |
-| **AI Agent 双向工具与协作** | 支持 MCP Stdio / Streamable HTTP，除正向调用外支持双向 `Peer` 让 Server 主动反向请求客户端采样或通知 | [docs/protocol-composition.md](docs/protocol-composition.md) |
+| **AI Agent 双向工具与协作** | 支持 MCP `2025-11-25` Stdio / Streamable HTTP 与动态工具变更通知（`tools/list_changed`），除正向调用外支持双向 `Peer` 与 `Elicitation`（`form`/`url` 模式）让 Server 主动反向请求客户端输入、采样或通知 | [docs/protocol-composition.md](docs/protocol-composition.md) |
 | **内网高性能 RPC 与事件驱动** | TCP 二进制乱序多路复用 + CloudEvents 显式投递确认（NATS JetStream / Kafka / MemBus） | [examples/binary_and_mq/](examples/binary_and_mq/) |
 
 ---
@@ -164,7 +166,7 @@ go run ./cmd/argos doctor --json
 | **[docs/contract-and-agent-dx.md](docs/contract-and-agent-dx.md)** | Canonical IR、代码生成双模式、MCP 暴露默认规则与 `argos` CLI 契约 |
 | **[docs/governance-observability-security.md](docs/governance-observability-security.md)** | 命名与负载均衡、拦截器顺序、OTel 全信号、`/introspect/*` 自省与 mTLS/JWT/RBAC/Redact |
 | **[docs/testing-and-acceptance.md](docs/testing-and-acceptance.md)** | `testing/argostest`、全仓验证命令、官方黑盒互通、`test/bench` 性能基准基线与 M0–M4 验收矩阵 |
-| **[docs/adr/README.md](docs/adr/README.md)** | 架构决策记录总览（ADR-0001 ~ ADR-0014） |
+| **[docs/adr/README.md](docs/adr/README.md)** | 架构决策记录总览（ADR-0001 ~ ADR-0015） |
 | **[AGENTS.md](AGENTS.md)** · **[docs/agent-context.md](docs/agent-context.md)** | 面向 AI Coding / 运维 Agent 的硬性架构红线、上下文路由表与 CLI `--json` 契约 |
 
 ---

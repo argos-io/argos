@@ -49,6 +49,7 @@ go run ./cmd/argos gen --input ./proto/echo.proto --out ./gen/echov1 --pkg echov
 
 - **Unary / OneWay Handler**：优先使用零反射泛型 [`server.RegisterTypedUnary`](../core/server/server.go)；若处理 OneWay MQ 消息或动态 Body，使用 `srv.RegisterUnary(spec, handler)`，并可通过 `pipeline.CallInfoFromContext(ctx)` 获取当前实际接入的 `Protocol`、`Operation`、`Attempt`、`PeerAddr` 等上下文。
 - **Streaming Handler**：使用 `srv.RegisterStream(spec, streamHandler)`，通过 `pipeline.Stream` 的 `Send` / `Recv` / `CloseSend` 处理 `ServerStream`、`ClientStream` 或 `BidiStream`。
+- **动态注销**：运行期卸载工具或路由时，可调用 `srv.Unregister(service, method)` 或 `peer.Unhandle(service, method)`（自动裁剪空 HTTP 前缀树节点，在途请求不受影响）；若挂载了 MCP，可配合 `mcpProto.NotifyToolsListChanged(ctx)` 主动通知客户端刷新工具清单。
 - **强类型 Client 调用**：使用 [`client.Call`](../core/client/client.go)；流式交互使用 `cli.OpenStream`（配合 `defer client.CloseStream(st)` 释放底层流资源）或 `cli.DoStream`。
 
 ---
@@ -78,6 +79,7 @@ go run ./cmd/argos gen --input ./proto/echo.proto --out ./gen/echov1 --pkg echov
    ```
 2. **Protobuf 服务的预设组装**：若请求/响应为 `protoc-gen-go` 生成的 `proto.Message`，请使用 [`plugin/codec/proto`](../plugin/codec/proto/proto.go) 提供的预设函数 `protocodec.NewGRPCProtocol()`、`protocodec.NewGRPCWebProtocol()` 与 `protocodec.NewConnectProtocol()`，自动激活 `proto` 二进制与严格遵循 Proto3 JSON 规范的 `protojson`。
 3. **明文 HTTP/2（`h2c`）Client 配置**：原生 gRPC 客户端走非 TLS 端口时，须显式开启 `httptransport.NewClientTransport(httptransport.WithForceH2C(true))`。
+4. **MCP Streamable HTTP 与双向 `Elicitation`**：需要动态工具列表或反向向客户端发起交互请求时，开启 `mcp.WithToolsListChanged(true)` 并通过 `mcpProto.NotifyToolsListChanged(ctx)` 通知刷新；在工具 Handler 中可通过 `mcpProto.SessionInfo(ctx)` 读取客户端 `clientInfo` / `capabilities`，并调用 `mcpProto.Elicit(ctx, req)` 或 `mcpProto.RequestClient(ctx, method, params)` 反向请求客户端输入或采样。未认证请求（`CodeUnauthenticated`）在 `POST`/`GET`/`DELETE /mcp` 统一映射为 HTTP `401`。
 
 ---
 
@@ -158,7 +160,7 @@ application := app.New(
 
 | 场景 | 推荐插件与核心做法 |
 | :--- | :--- |
-| 认证与主体传递 | `plugin/security/apikey`（Constant-time + 热轮转）或 `plugin/security/jwt`（静态公钥 / RFC 7517 JWKS 轮换 / `act.sub` 委托），自动向 `ctx` 注入 `*security.Identity` |
+| 认证与主体传递 | `plugin/security/apikey`（Constant-time + 预计算 `KeySHA256` / `key_sha256` / `apikey.HashKey`，与明文 `key` 互斥，支持热轮转）或 `plugin/security/jwt`（静态公钥 / RFC 7517 JWKS 轮换 / `act.sub` 委托），自动向 `ctx` 注入 `*security.Identity` |
 | 细粒度授权 & Agent 审批 | `plugin/security/rbac.NewAuthorizer`（默认 0 规则 Fail-Closed，开发期可显式 `WithAllowEmptyRules(true)`）+ `WithAgentApprovalHook`（`PrincipalAgent` 执行 `destructive` 操作需显式审批） |
 | PII 脱敏 | `plugin/security/redact.NewRedactor(...)` 在结构化日志、OTel Span 与录制回放样本自动掩码为 `***REDACTED***` |
 | 韧性治理 | Client Logical 层挂载 `timeout.ClientInterceptor`（自动收敛至 `min(callerDeadline, d)`）、`breaker.Interceptor`、`retry.ClientInterceptor`（仅对 `Idempotent` + `Retryable` 错误触发）、`hedging.ClientInterceptor` |
@@ -220,6 +222,9 @@ Argos 遵循**无配置文件、无进程环境变量依赖即可生产启动**�
    - **非幂等操作保护与 Agent 安全默认**：除非 IR 明确声明 `Idempotent: true`（或调用方显式传 `client.WithIdempotent(true)`），`retry` / `hedging` 拦截器与 Connect GET 都会拒绝放行；同时未声明 `side_effect` 且非幂等的操作对 `PrincipalAgent` 保守视为潜在破坏性操作。
    - **MQ Request-Reply 回复路由与白名单**：服务端回包路由到 `mq.reply_to` 且须匹配 `WithAllowedReplyPrefixes` 白名单（Kafka 默认 `<Topic>.reply`，NATS 默认 `_INBOX.` 与 `<Subject>.reply`）；客户端发送请求必须写往目标主题 `mq.topic` / `subject`，不能在客户端误用 `mq.reply_to`（见 `plugin/transport/{nats,kafka}`）。
    - **多模块工作区通配符**：根目录无 `go.mod`，因此 `go test ./plugin/...` 必须指向实际在 `go.work` 中注册的具体模块路径或配合各模块目录运行。
+   - **`httpjson` 回退路由限制**：未声明显式 `HTTPBinding` 时的 `/{service}/{method}` 回退仅接受 `POST` 且非空请求体须为 `application/json` 或 `+json`（否则返回 HTTP `415`）；非 `POST` 请求必须在契约中显式声明 `HTTPBinding`。
+   - **MCP Streamable HTTP 请求头与跨域 Origin**：`POST /mcp` 须携带 `Content-Type: application/json`；若携带 `MCP-Protocol-Version` 头，须为 `2025-11-25`、`2025-06-18` 或 `2025-03-26`；非回环监听下的跨域浏览器请求须通过 `mcp.WithAllowedOrigins(...)` 显式放行（否则默认严格同源校验返回 `403`）。
+   - **`apikey` 预哈希配置互斥**：生产环境优先使用 `key_sha256`（`apikey.HashKey` 生成）替代明文 `key`，且同一条目不得同时设置 `key` 与 `key_sha256`。
 
 ## 异步处理与消息结算
 

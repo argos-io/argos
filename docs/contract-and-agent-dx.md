@@ -70,6 +70,9 @@ flowchart LR
    - `ServerStream` 若显式声明 `tool.stream_mode = "collect_last" | "collect_array"`（`plugin/codec/mcp` 原生提供有界同步聚合适配器，默认上限 `tool.max_items = 1024` 且受 `EffectiveMaxRecvSize()` 累计字节限制），则自动暴露为同步 Agent Tool；`OneWay` 或其他流式操作仍须显式配置异步/聚合适配器。
 3. **Agent 友好的结构化错误（Remediation Hint）**：
    - 当校验失败或业务拒绝时，`*errors.Error` 自动序列化为面向模型自愈的结构化错误输出：包含稳定 `code`、`retryable`、`retry_after` 与可行动的 `remediation` 提示（例如 `"字段 currency 必须为 ISO-4217 三位大写字母，如 USD"`），使 Agent 能在下一轮直接修正参数而无需猜测。
+4. **动态工具列表与交互式 Elicitation（MCP `2025-11-25`）**：
+   - 运行期可通过 `(*server.Server).Unregister` 安全卸载操作，并配合 `mcp.WithToolsListChanged(true)` / `(*mcp.Protocol).NotifyToolsListChanged(ctx)` 主动推送 `notifications/tools/list_changed`；
+   - 服务端可通过 `(*mcp.Protocol).RequestClient` 与 `(*mcp.Protocol).Elicit`（支持 `form`/`url` 模式及 `-32042 URLElicitationRequiredError`）在工具执行期间反向请求用户输入或确认，并通过双向 `notifications/cancelled` 及时终止在途调用。
 
 ---
 
@@ -108,4 +111,4 @@ flowchart LR
 | `argos call` | 通过动态调用路径直接向目标服务发起请求（支持 `--protocol httpjson\|connect\|grpc\|grpc-web\|mcp-http\|binary`、可重复 `--header` 与 `--timeout`） | 人类调试与 Agent 单端口全协议端到端冒烟验证 |
 | `argos config schema` | 导出当前框架与内置声明式插件（治理、安全、传输）的完整配置 JSON Schema | 辅助 IDE 自动补全与 Agent 生成合法配置或 `--set` 参数 |
 | `argos config explain` | 通过 `plugin/config/yaml` 真实加载 `--config <file.yaml>` 并合并可重复 `--set` 参数（无隐式环境变量层），输出生效配置及逐字段来源（自动脱敏） | 排查“为什么某个参数没有生效” |
-| `argos doctor` | 检查 Go 版本（1.27+）、全工作区依赖边界门禁、禁止引入 grpc/connect 框架、零隐式环境变量读取 AST 扫描、`core/` 无环 DAG 及 DDD `internal/domain` 边界隔离 | 环境诊断与 CI 前置检查 |
+| `argos doctor` | 检查 Go 版本（`1.27+`）、全工作区依赖边界门禁与依赖图（含 `core`/`plugin`/`argostest`/`schema`/`naming/{k8s,etcd}` 零外部依赖及约束模块）、禁止 `grpc-go`/`connect-go` 包装与 `nats-server/v2`/`kfake` 测试依赖外泄（仅限 `test/interop`）、零包级可变运行时单例、零隐式环境变量及 `http.DefaultTransport`/`http.{Get,Head,Post,PostForm}` AST 扫描、`core/` 无环 DAG（含测试导入）与 DDD `internal/domain` 边界隔离 | 环境诊断与 CI 前置检查 |
