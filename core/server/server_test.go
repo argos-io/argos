@@ -482,3 +482,160 @@ func TestServerCancelsHandlersWhenConnectionBreaks(t *testing.T) {
 		_ = ps.Close()
 	})
 }
+
+type hookProto struct {
+	drainProto
+	closeCh   chan message.SessionView
+	startCh   chan string
+	finishCh  chan string
+	cancelFn  atomic.Pointer[context.CancelFunc]
+	encCancel atomic.Bool
+}
+
+type hookHS struct{}
+
+func (hookHS) ServerHandshake(context.Context, transport.PacketStream) (message.SessionView, error) {
+	return &protocol.SimpleSession{SessionID: "sess-1", ProtoName: "hook"}, nil
+}
+func (hookHS) ClientHandshake(context.Context, transport.PacketStream) (message.SessionView, error) {
+	return nil, nil
+}
+
+func (p *hookProto) Handshaker() protocol.Handshaker { return hookHS{} }
+func (p *hookProto) CloseSession(s message.SessionView, _ error) {
+	select {
+	case p.closeCh <- s:
+	default:
+	}
+}
+func (p *hookProto) StartRequest(ctx context.Context, env *message.Envelope) (context.Context, func()) {
+	rctx, cancel := context.WithCancel(ctx)
+	p.cancelFn.Store(&cancel)
+	p.startCh <- env.Method
+	return rctx, func() {
+		cancel()
+		p.finishCh <- env.Method
+	}
+}
+func (p *hookProto) Codec() codec.EnvelopeCodec { return hookCodec{p: p} }
+
+type hookCodec struct{ p *hookProto }
+
+func (c hookCodec) Name() string { return "hook-codec" }
+func (c hookCodec) DecodeRequest(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, lookup contract.OperationLookup, reg *codec.Registry) (*message.Envelope, *contract.OperationSpec, error) {
+	return drainCodec{}.DecodeRequest(ctx, ps, pkt, lookup, reg)
+}
+func (c hookCodec) EncodeResponse(ctx context.Context, env *message.Envelope, err error, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	if ctx.Err() != nil {
+		c.p.encCancel.Store(true)
+	}
+	return drainCodec{}.EncodeResponse(ctx, env, err, spec, reg)
+}
+func (c hookCodec) EncodeRequest(ctx context.Context, env *message.Envelope, spec *contract.OperationSpec, reg *codec.Registry) (*transport.Packet, error) {
+	return drainCodec{}.EncodeRequest(ctx, env, spec, reg)
+}
+func (c hookCodec) DecodeResponse(ctx context.Context, ps transport.PacketStream, pkt *transport.Packet, spec *contract.OperationSpec, reg *codec.Registry) (*message.Envelope, error) {
+	return drainCodec{}.DecodeResponse(ctx, ps, pkt, spec, reg)
+}
+
+func TestServerUnregisterSessionCloserAndRequestScopeHook(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		hp := &hookProto{
+			closeCh:  make(chan message.SessionView, 1),
+			startCh:  make(chan string, 4),
+			finishCh: make(chan string, 4),
+		}
+		tr := newChanServerTransport()
+		srv := server.New(server.WithTransports(tr), server.WithProtocols(hp))
+
+		if srv.Unregister("s", "Missing") {
+			t.Fatal("expected Unregister on missing handler to return false")
+		}
+		_ = srv.RegisterUnary(&contract.OperationSpec{
+			Operation: &contract.Operation{Service: "s", Name: "Temp", Pattern: contract.PatternUnary},
+		}, func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			return &message.Envelope{}, nil
+		})
+		if !srv.Unregister("s", "Temp") {
+			t.Fatal("expected Unregister(Temp) to return true")
+		}
+		if _, ok := srv.Contracts().LookupOperation("s", "Temp"); ok {
+			t.Fatal("Temp contract must be removed")
+		}
+		// Re-register succeeds.
+		if err := srv.RegisterUnary(&contract.OperationSpec{
+			Operation: &contract.Operation{Service: "s", Name: "Temp", Pattern: contract.PatternUnary},
+		}, func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			return &message.Envelope{}, nil
+		}); err != nil {
+			t.Fatalf("re-register failed: %v", err)
+		}
+
+		// Register Wait handler blocked until CloseSession unblocks it.
+		unblock := make(chan struct{})
+		entered := make(chan struct{})
+		_ = srv.RegisterUnary(&contract.OperationSpec{
+			Operation: &contract.Operation{Service: "s", Name: "WaitEOF", Pattern: contract.PatternUnary},
+		}, func(context.Context, *message.Envelope) (*message.Envelope, error) {
+			close(entered)
+			<-unblock
+			return &message.Envelope{}, nil
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_ = srv.Serve(ctx)
+		}()
+
+		ps := &mockPS{ctx: ctx, in: make(chan *transport.Packet, 2), out: make(chan *transport.Packet, 2), done: make(chan struct{})}
+		tr.accept <- ps
+		ps.in <- &transport.Packet{Payload: []byte(`{"s":"s","m":"WaitEOF"}`)}
+		<-entered
+		if m := <-hp.startCh; m != "WaitEOF" {
+			t.Fatalf("expected StartRequest(WaitEOF), got %q", m)
+		}
+
+		// Close stream (EOF) -> CloseSession must fire BEFORE connWg.Wait so we can unblock handler.
+		_ = ps.Close()
+		select {
+		case s := <-hp.closeCh:
+			if s.ID() != "sess-1" {
+				t.Fatalf("unexpected session id %q", s.ID())
+			}
+			close(unblock)
+		case <-time.After(time.Second):
+			t.Fatal("CloseSession was not called before connWg.Wait on EOF")
+		}
+		if m := <-hp.finishCh; m != "WaitEOF" {
+			t.Fatalf("expected finish(WaitEOF), got %q", m)
+		}
+
+		// RequestScopeHook cancel propagation reaches EncodeResponse.
+		ps2 := &mockPS{ctx: ctx, in: make(chan *transport.Packet, 1), out: make(chan *transport.Packet, 1), done: make(chan struct{})}
+		entered2 := make(chan struct{})
+		_ = srv.RegisterUnary(&contract.OperationSpec{
+			Operation: &contract.Operation{Service: "s", Name: "CancelMe", Pattern: contract.PatternUnary},
+		}, func(hCtx context.Context, _ *message.Envelope) (*message.Envelope, error) {
+			close(entered2)
+			<-hCtx.Done()
+			return nil, errors.From(hCtx.Err())
+		})
+		tr.accept <- ps2
+		ps2.in <- &transport.Packet{Payload: []byte(`{"s":"s","m":"CancelMe"}`)}
+		<-entered2
+		(*hp.cancelFn.Load())()
+		<-ps2.out
+		if !hp.encCancel.Load() {
+			t.Fatal("expected cancelled handlerCtx passed to EncodeResponse")
+		}
+		_ = ps2.Close()
+		cancel()
+		_ = tr.Close(context.Background())
+		<-srvDone
+	})
+}

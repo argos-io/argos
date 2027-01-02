@@ -77,6 +77,8 @@ func TestMCPInternalProtocolGuard(t *testing.T) {
 		"initialize",
 		"session/delete",
 		"notifications/initialized",
+		mcp.CancelledNotificationMethod,
+		"client/response",
 		"tools/list",
 		"ping",
 		"notifications/stream",

@@ -281,3 +281,91 @@ func TestAPIKeyReloadRevokesDeletedKeys(t *testing.T) {
 	}
 }
 
+func TestAPIKeyPreHashedSHA256(t *testing.T) {
+	t.Parallel()
+
+	digest := apikey.HashKey("agent-secret-1")
+	auth := apikey.NewAuthenticator(apikey.WithEntries(
+		apikey.KeyEntry{
+			KeySHA256: digest,
+			Identity:  security.Identity{Subject: "agent-1", Type: security.PrincipalAgent},
+		},
+		apikey.KeyEntry{
+			KeySHA256: "SHA256:" + apikey.HashKey("agent-secret-2"),
+			Identity:  security.Identity{Subject: "agent-2", Type: security.PrincipalAgent},
+		},
+	))
+
+	id, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer agent-secret-1"}})
+	if err != nil || id.Subject != "agent-1" {
+		t.Fatalf("expected agent-1 from lowercase hex digest, got id=%+v err=%v", id, err)
+	}
+	id2, err := auth.Authenticate(t.Context(), map[string][]string{"x-api-key": {"agent-secret-2"}})
+	if err != nil || id2.Subject != "agent-2" {
+		t.Fatalf("expected agent-2 from sha256:-prefixed digest, got id=%+v err=%v", id2, err)
+	}
+	if _, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer wrong"}}); errors.CodeOf(err) != errors.CodeUnauthenticated {
+		t.Fatalf("expected Unauthenticated for wrong token, got %v", err)
+	}
+
+	// Inspect must count hashed keys and never leak digests.
+	insp := auth.Inspect().(map[string]any)
+	if insp["configured_keys"] != 2 {
+		t.Fatalf("expected configured_keys=2, got %+v", insp)
+	}
+	inspRaw, _ := json.Marshal(insp)
+	if len(digest) == 64 && json.Valid(inspRaw) && string(inspRaw) != "" {
+		if containsSubstr(string(inspRaw), digest) {
+			t.Fatalf("Inspect leaked key digest: %s", inspRaw)
+		}
+	}
+
+	// Rotation mixing plaintext and pre-hashed keys.
+	auth.UpdateKeys([]apikey.KeyEntry{
+		{Key: "plain-k", Identity: security.Identity{Subject: "plain"}},
+		{KeySHA256: apikey.HashKey("hash-k"), Identity: security.Identity{Subject: "hashed"}},
+	})
+	if id, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer plain-k"}}); err != nil || id.Subject != "plain" {
+		t.Fatalf("plain key failed after rotation: id=%+v err=%v", id, err)
+	}
+	if id, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer hash-k"}}); err != nil || id.Subject != "hashed" {
+		t.Fatalf("hashed key failed after rotation: id=%+v err=%v", id, err)
+	}
+
+	// Reload accepts valid key_sha256 entries.
+	if err := auth.Reload(t.Context(), config.NewMapDecoder(map[string]any{
+		"entries": []map[string]any{
+			{"key_sha256": apikey.HashKey("cfg-secret"), "subject": "cfg-agent", "type": "agent"},
+		},
+	})); err != nil {
+		t.Fatalf("Reload with key_sha256 failed: %v", err)
+	}
+	if id, err := auth.Authenticate(t.Context(), map[string][]string{"authorization": {"Bearer cfg-secret"}}); err != nil || id.Subject != "cfg-agent" {
+		t.Fatalf("expected cfg-agent, got id=%+v err=%v", id, err)
+	}
+
+	// Reload rejects invalid entries.
+	badConfigs := []map[string]any{
+		{"entries": []map[string]any{{"subject": "empty"}}},
+		{"entries": []map[string]any{{"key": "a", "key_sha256": digest, "subject": "both"}}},
+		{"entries": []map[string]any{{"key_sha256": "not-hex", "subject": "bad-hex"}}},
+		{"entries": []map[string]any{{"key_sha256": "abcd", "subject": "short"}}},
+	}
+	for i, bc := range badConfigs {
+		if err := auth.Reload(t.Context(), config.NewMapDecoder(bc)); errors.CodeOf(err) != errors.CodeInvalidArgument {
+			t.Fatalf("bad config[%d] expected InvalidArgument, got %v", i, err)
+		}
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) > 0 && len(s) >= len(sub) && func() bool {
+		for i := 0; i <= len(s)-len(sub); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	}()
+}
+

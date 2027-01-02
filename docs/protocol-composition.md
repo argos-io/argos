@@ -102,10 +102,14 @@ Argos 通过 **两级流模型 + 协议自持 Framer + 可选会话/关联引擎
 - **Transport 与 Framer 组合**：
   - 本地进程模式：`plugin/transport/stdio` + `NDJSONFramer`（换行符分隔 JSON，Strict 禁用嵌入式裸换行）
   - 远程 HTTP 模式：`plugin/transport/http` + `Streamable HTTP`（`POST /mcp` 按需返回 `application/json`；`GET /mcp` 校验 `Mcp-Session-Id` 与 `Accept: text/event-stream` 后打开会话绑定的长驻 SSE 服务端推送通道，由 `(*Protocol).NotifySession` / `BroadcastNotification` 有界推送 JSON-RPC 2.0 通知；`DELETE /mcp` 终止指定会话、优雅关闭活跃 SSE 推送流并返回 `204 No Content`）
-- **Streamable HTTP 会话安全与 Origin 校验（实例自有，零全局单例）**：
-  - **有状态会话表**：`initialize` 创建会话并签发 `Mcp-Session-Id`，内置空闲过期 `WithSessionIdleTTL`（默认 `30m`）与容量上限 `WithMaxSessions`（默认 `10_000`，满额先驱逐过期会话，仍满则返回 HTTP `503`）；客户端携带未知或已过期 `Mcp-Session-Id` 时返回 HTTP `404`；可选 `WithRequireSession(true)` 强制后续请求必须携带有效会话 ID；`GET /mcp` 与 `DELETE /mcp` 缺头返回 `400`、无效会话返回 `404`。
+- **版本协商与会话元信息**：默认 `MCPProtocolVersion = "2025-11-25"`，兼容协商 `2025-11-25` / `2025-06-18` / `2025-03-26`；Streamable HTTP `GET` / `DELETE` / 非 `initialize` `POST /mcp` 校验 `MCP-Protocol-Version` 头（缺省兼容，不支持版本返回 HTTP `400`）；保留并经由只读 `SessionInfo(ctx)` / `SessionInfoByID(sid)` 暴露客户端 `clientInfo`、`capabilities`（兼容 `{"elicitation": {}}` = 仅 `form`）与协商版本。
+- **Streamable HTTP 会话安全、鉴权与 Origin 校验（实例自有，零全局单例）**：
+  - **有状态会话表**：`initialize` 创建会话并签发 `Mcp-Session-Id`，内置空闲过期 `WithSessionIdleTTL`（默认 `30m`）与容量上限 `WithMaxSessions`（默认 `10_000`，满额先驱逐过期会话，仍满则返回 HTTP `503`）；客户端携带未知或已过期 `Mcp-Session-Id` 时返回 HTTP `404`；可选 `WithRequireSession(true)` 强制后续请求必须携带有效会话 ID；`GET /mcp` 与 `DELETE /mcp` 缺头返回 `400`、无效会话返回 `404`；`errors.CodeUnauthenticated` 在 `POST`/`GET`/`DELETE /mcp`（含收集式流式工具）统一映射为 HTTP `401 Unauthorized`（`tools/call` 业务 `CodePermissionDenied` 仍保持 `CallToolResult{isError:true}`）。
   - **防 DNS Rebinding / CSRF 的 Origin 策略**：支持 `WithAllowedOrigins(...)` 显式白名单；未显式配置且监听在回环地址（通过 `plugin/transport/http` 写入 `StreamHead.Attrs["local_addr"]` 识别）时，自动拒绝非 loopback Origin 请求并返回 HTTP `403`。
-- **Session & Peer**：`MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ 双向 `Peer` / `NotifySession`（支持 Server 反向发起 `sampling/createMessage` 或服务端事件通知）
+- **双向请求、Elicitation、动态工具与取消（`Session` / `Peer` / `SessionCloser` / `RequestScopeHook`）**：
+  - `MCPCodec`（JSON-RPC 2.0 路由与 `id` 关联）+ `Handshaker`（`initialize` 能力协商）+ `NotifySession` / `BroadcastNotification`（同时覆盖 Streamable HTTP 与 Stdio）+ `WithToolsListChanged(true)` / `NotifyToolsListChanged(ctx)`。
+  - **反向请求与 Elicitation**：`(*Protocol).RequestClient` 与强类型 `(*Protocol).Elicit`（支持 `form` / `url` 模式、`NotifyElicitationComplete` 与 `-32042 URLElicitationRequiredError`）。Streamable HTTP 优先在显式携带 `Accept: text/event-stream` 的 `POST /mcp` 上升级 SSE 流发送请求，否则回退投递至**单个**活跃 `GET /mcp` SSE 订阅者（避免重复投递）；客户端回传的 JSON-RPC 响应经受协议隔离与鉴权拦截器保护的 `_mcp/client/response` 关联唤醒（返回 `202 Accepted`）。Stdio 下通过 `ControlHandler` 与 `argos-srv-*` 前缀同 `core/peer.Peer`（`p-*`）无冲突共存，并借助 `protocol.SessionCloser` 在 `connWg.Wait()` 前释放挂起请求防止 EOF 死锁。
+  - **双向取消**：基于 `protocol.RequestScopeHook` 追踪在途请求，双向支持 `notifications/cancelled`（出站 `ctx` 取消/超时主动发送取消通知并丢弃迟到响应；入站取消对应 Handler，Stdio 按规范抑制响应，HTTP 正常结束 POST）。
 
 ### 3.4 栈 4：原生 gRPC & gRPC-Web（零引入 `google.golang.org/grpc`）
 

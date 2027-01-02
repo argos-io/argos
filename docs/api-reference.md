@@ -14,7 +14,7 @@
 | :--- | :--- | :--- |
 | `core/errors` | `Code`、`Domain`、`Detail`、`Error` | `CodeOK` ~ `CodeUnauthenticated`（16 个规范码对齐 gRPC/Connect）、`DomainFramework`、`DomainProtocol`、`DomainBusiness`、`New`、`Newf`、`Wrap`、`From`、`CodeOf`、`IsRetryable`、`ParseCode`、`PublicMessage`、`IsOpaque`、`Sanitize` |
 | `core/message` | `Pattern`、`Metadata`、`SessionView`、`Delivery`、`DeferredDeliverySource`、`DeferrableDelivery`、`DeferredDelivery`、`NackOptions`、`Envelope` | `PatternUnary` / `PatternOneWay` / `PatternServerStream` / `PatternClientStream` / `PatternBidiStream`、`EnsureMetadata` |
-| `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry`、`(*Operation).IsPotentiallyDestructiveForAgent` |
+| `core/contract` | `ParamSource`、`SideEffect`、`Pattern`、`ParamBinding`、`HTTPBinding`、`MQBinding`、`ToolAnnotations`、`Operation`、`Service`、`Document`、`OperationSpec`、`OperationLookup`、`Registry` | `ParamPath`/`ParamQuery`/`ParamHeader`/`ParamCookie`/`ParamBody`、`SideEffectReadOnly`/`Mutating`/`Destructive`、`NewRegistry`、`(*Registry).Unregister`、`(*Operation).IsPotentiallyDestructiveForAgent` |
 | `core/security` | `PrincipalType`、`Identity`、`Action`（含 `Idempotent`）、`Authenticator`、`Authorizer`、`Redactor` | `PrincipalAnonymous` / `PrincipalHuman` / `PrincipalService` / `PrincipalAgent`、`WithIdentity`、`IdentityFromContext` |
 
 ### Level 1（配置、可观测与命名抽象）
@@ -37,7 +37,7 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数与常量 |
 | :--- | :--- | :--- |
-| `core/protocol` | `Handshaker`、`ControlHandler`、`Protocol`、`HeadFramerProvider`、`Stack`、`Negotiator`、`Correlator[K]`、`FIFOCorrelator`、`FIFOPending`（含 `Abort`）、`SimpleSession` | `NewNegotiator`、`NewCorrelator`、`NewFIFOCorrelator` |
+| `core/protocol` | `Handshaker`、`ControlHandler`、`Protocol`、`HeadFramerProvider`、`SessionCloser`、`RequestScopeHook`、`Stack`、`Negotiator`、`Correlator[K]`、`FIFOCorrelator`、`FIFOPending`（含 `Abort`）、`SimpleSession` | `NewNegotiator`、`NewCorrelator`、`NewFIFOCorrelator` |
 | `core/protocol/envelope5` | `Framer` | `FlagCompressed (0x01)`、`FlagEndStream (0x02)`、`FlagGRPCWebTrailer (0x80)` |
 | `core/protocol/binmeta` | `-bin` Base64 头工具 | `IsBinaryKey`、`EncodeValue`、`DecodeValue` |
 
@@ -45,9 +45,9 @@
 
 | 包路径 | 核心类型 / 接口 | 主要导出函数 |
 | :--- | :--- | :--- |
-| `core/server` | `Option`、`DeferredDeliveryOptions`、`Server`（支持 `OneWay` 与解码异常对未决 `message.Delivery` 的自动 `Ack`/`Nack`/`DeadLetter` 结算） | `New`、`RegisterTypedUnary[Req, Resp]`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithDeferredDelivery`、`DeferDelivery(ctx)`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
+| `core/server` | `Option`、`DeferredDeliveryOptions`、`Server`（支持 `OneWay` 与解码异常对未决 `message.Delivery` 的自动 `Ack`/`Nack`/`DeadLetter` 结算） | `New`、`RegisterTypedUnary[Req, Resp]`、`(*Server).Unregister`、`WithContracts`、`WithTransports`、`WithProtocols`、`WithInterceptors`、`WithFilters`、`WithFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithHandshakeTimeout`、`WithDeferredDelivery`、`DeferDelivery(ctx)`、`WithMaxConcurrentRequestsPerConn`、`WithExposeInternalErrors`、`WithLogger`、`WithTelemetry` |
 | `core/client` | `Option`、`Client`、`CallOption` | `New`、`Call[Req, Resp]`、`(*Client).Close`、`WithStreamSpec`、`CloseStream`、`WithTarget`、`WithTransport`、`WithProtocol`、`WithSelector`、`WithContracts`、`WithLogicalInterceptors`、`WithAttemptInterceptors`、`WithLogicalFilters`、`WithAttemptFilters`、`WithLogicalFilterChain`、`WithAttemptFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithTelemetry`、`WithMeta`、`WithIdempotent`、`WithPattern`、`ContextWithIdempotent`、`IdempotentFromContext` |
-| `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`DefaultMaxConcurrentRequestsPerConn`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithMaxConcurrentRequestsPerConn`、`WithClassifier`、`WithLogger`、`WithExposeInternalErrors` |
+| `core/peer` | `Role`、`Classifier`、`Option`、`Peer` | `New`、`(*Peer).Unhandle`、`DefaultMaxConcurrentRequestsPerConn`、`WithRole`、`WithContracts`、`WithInboundInterceptors`、`WithOutboundInterceptors`、`WithInboundFilters`、`WithOutboundFilters`、`WithInboundFilterChain`、`WithOutboundFilterChain`、`WithPacketFilters`、`WithPacketFilterChain`、`WithMaxConcurrentRequestsPerConn`、`WithClassifier`、`WithLogger`、`WithExposeInternalErrors` |
 
 ### Level 5（静态插件与容器）
 
@@ -70,7 +70,7 @@
 | **Codec** | `plugin/codec/grpc` | `NewProtocol(opts...)`（原生支持 gRPC + gRPC-Web；`WithRegistry`、`WithWebMode`、`WithCodecName`、`WithCompressor`、`WithForceH2C`） |
 | | `plugin/codec/connect` | `NewProtocol(opts...)`（Connect Unary POST/GET + Connect Streaming） |
 | | `plugin/codec/httpjson` | `NewProtocol(opts...)`（严格声明式 `HTTP.Params` + `ParamBinder` + `WithClientSSE()`） |
-| | `plugin/codec/mcp` | `NewStdioProtocol`、`NewStreamableHTTPProtocol`、`BindServer`、`(*Protocol).NotifySession`、`(*Protocol).BroadcastNotification`（含 `GET /mcp` 会话绑定长驻 SSE 推送）、`WithServerInfo`、`WithToolLookup`、`WithSessionIdleTTL`、`WithMaxSessions`、`WithAllowedOrigins`、`WithRequireSession` |
+| | `plugin/codec/mcp` | `MCPProtocolVersion`（默认 `2025-11-25`）、`MCPProtocolVersion20250326`/`20250618`/`20251125`、`HeaderMCPProtocolVersion`、`NewStdioProtocol`、`NewStreamableHTTPProtocol`、`BindServer`、`(*Protocol).SessionInfo` / `SessionInfoByID`、`(*Protocol).RequestClient`、`(*Protocol).Elicit`、`(*Protocol).NotifyElicitationComplete`、`URLElicitationRequiredError`（`-32042`）、`(*Protocol).NotifyToolsListChanged`、`(*Protocol).NotifySession`、`(*Protocol).BroadcastNotification`（HTTP SSE + Stdio）、`WithServerInfo`、`WithToolLookup`、`WithToolsListChanged`、`WithClientInfo`、`WithClientCapabilities`、`WithMaxPendingServerRequests`、`WithSessionIdleTTL`、`WithMaxSessions`、`WithAllowedOrigins`、`WithRequireSession`、`ClientInfo`、`ClientCapabilities`、`ElicitationCapability`、`SessionInfo`、`ElicitationRequest`、`ElicitationResult` |
 | | `plugin/codec/binary` | `NewProtocol(opts...)`、`WithMuxClient`、`NewMuxClientTransport`、`WrapMuxServerTransport`（单连接多路复用 Unary + `ServerStream`/`ClientStream`/`BidiStream`） |
 | | `plugin/codec/cloudevents` | `NewProtocol(source, reg)`、`NewRequestReplyClient` |
 | | `plugin/codec/json` / `gzip` | `jsoncodec.Serializer{}` / `gzipcodec.Compressor{}`（含 `MaxDecompressedSize` 防护） |
@@ -84,7 +84,7 @@
 | | `plugin/governance/errmap` | `Is`、`As[T]`、`Func`、`GenericMessage`、`New(rules...)`、`(*Mapper).WithFallback`、`Map`、`Interceptor`、`Filters` |
 | **Naming** | `plugin/naming/static` | `NewRegistry`、`(*Registry).Set`、`RoundRobin{}`、`NewP2CEWMA()`、`NewMetadataRouter(rules...)`、`NewConsistentHash(metaKey, replicas)`（内置原子排序虚拟节点环缓存） |
 | | `plugin/naming/dns` | `NewRegistry(opts...)` |
-| **Security** | `plugin/security/apikey` | `NewAuthenticator(opts...)`、`WithTrustedDelegationHeader`、`ServerInterceptor(auth)`、`Descriptor()` |
+| **Security** | `plugin/security/apikey` | `NewAuthenticator(opts...)`、`HashKey`、`KeyEntry`（`Key` / `KeySHA256` 互斥，配置 `key_sha256` 支持 `sha256:` 前缀）、`WithTrustedDelegationHeader`、`ServerInterceptor(auth)`、`Descriptor()` |
 | | `plugin/security/mtls` | `NewReloader(cert, cas)` |
 | | `plugin/security/rbac` | `NewAuthorizer(opts...)`（默认 0 规则 Fail-Closed）、`WithRules`、`WithAllowEmptyRules`、`WithAgentApprovalHook`、`WithLogger`、`ServerInterceptor`、`Descriptor()` |
 | | `plugin/security/redact` | `Mask`、`NewRedactor(extraFields...)` |

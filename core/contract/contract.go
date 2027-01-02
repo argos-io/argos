@@ -417,6 +417,70 @@ func (r *Registry) Register(spec *OperationSpec) error {
 	return nil
 }
 
+// Unregister removes the OperationSpec and any associated HTTP route for service/method.
+// It returns true if an operation was found and removed.
+func (r *Registry) Unregister(service, method string) bool {
+	if r == nil {
+		return false
+	}
+	svc := strings.Trim(strings.TrimSpace(service), "/")
+	name := strings.Trim(strings.TrimSpace(method), "/")
+	if svc == "" || name == "" {
+		return false
+	}
+	key := opKey(svc, name)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	spec, ok := r.ops[key]
+	if !ok {
+		return false
+	}
+	delete(r.ops, key)
+
+	if spec.Operation != nil && spec.Operation.HTTP != nil && spec.Operation.HTTP.Path != "" {
+		httpMethod := strings.ToUpper(strings.TrimSpace(spec.Operation.HTTP.Method))
+		if httpMethod == "" {
+			httpMethod = "POST"
+		}
+		segs := splitPath(spec.Operation.HTTP.Path)
+		shape := routeShape(segs)
+		if methodShapes := r.shapes[httpMethod]; methodShapes != nil {
+			delete(methodShapes, shape)
+			if len(methodShapes) == 0 {
+				delete(r.shapes, httpMethod)
+			}
+		}
+		if root := r.routes[httpMethod]; root != nil {
+			if pruneTrie(root, segs) {
+				delete(r.routes, httpMethod)
+			}
+		}
+	}
+	return true
+}
+
+func pruneTrie(node *routeNode, segs []string) bool {
+	if len(segs) == 0 {
+		node.route = nil
+	} else {
+		s := segs[0]
+		if isParamSegment(s) {
+			if node.paramChild != nil && pruneTrie(node.paramChild, segs[1:]) {
+				node.paramChild = nil
+			}
+		} else if child := node.literals[s]; child != nil {
+			if pruneTrie(child, segs[1:]) {
+				delete(node.literals, s)
+				if len(node.literals) == 0 {
+					node.literals = nil
+				}
+			}
+		}
+	}
+	return node.route == nil && len(node.literals) == 0 && node.paramChild == nil
+}
+
 // routeShape normalizes a path template so templates differing only in parameter names
 // (e.g. /orders/{id} vs /orders/{order_id}) compare equal.
 func routeShape(segs []string) string {

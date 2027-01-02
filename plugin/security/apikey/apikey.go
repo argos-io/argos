@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"slices"
@@ -63,6 +64,7 @@ var apikeyConfigSchema = json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"key": {"type": "string", "x-sensitive": true},
+					"key_sha256": {"type": "string", "x-sensitive": true, "description": "Pre-computed hex-encoded SHA-256 digest of the API key (optional sha256: prefix). Mutually exclusive with key."},
 					"subject": {"type": "string"},
 					"type": {"type": "string"},
 					"scopes": {"type": "array", "items": {"type": "string"}},
@@ -96,10 +98,18 @@ func Descriptor() *plugin.Descriptor {
 	}
 }
 
-// KeyEntry associates a secret API token with its authenticated Identity.
+// HashKey returns the lowercase hex-encoded SHA-256 digest of key suitable for KeyEntry.KeySHA256.
+func HashKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+// KeyEntry associates a secret API token (or its pre-computed SHA-256 digest)
+// with its authenticated Identity. Key and KeySHA256 are mutually exclusive.
 type KeyEntry struct {
-	Key      string            `json:"key" yaml:"key"`
-	Identity security.Identity `json:"identity" yaml:"identity"`
+	Key       string            `json:"key,omitempty" yaml:"key,omitempty"`
+	KeySHA256 string            `json:"key_sha256,omitempty" yaml:"key_sha256,omitempty"`
+	Identity  security.Identity `json:"identity" yaml:"identity"`
 }
 
 type compiledEntry struct {
@@ -189,14 +199,44 @@ func NewFromConfig(ctx context.Context, cfg config.Decoder, opts ...Option) (*Au
 	return a, nil
 }
 
+func parseSHA256Hex(raw string) ([sha256.Size]byte, bool) {
+	var out [sha256.Size]byte
+	s := strings.TrimSpace(raw)
+	if len(s) >= 7 && strings.EqualFold(s[:7], "sha256:") {
+		s = strings.TrimSpace(s[7:])
+	}
+	if len(s) != sha256.Size*2 {
+		return out, false
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != sha256.Size {
+		return out, false
+	}
+	copy(out[:], b)
+	return out, true
+}
+
 func compileEntries(entries []KeyEntry) []compiledEntry {
 	cp := make([]compiledEntry, len(entries))
 	for i, e := range entries {
 		e.Identity = cloneIdentity(e.Identity)
+		hasKey := e.Key != ""
+		hasHash := strings.TrimSpace(e.KeySHA256) != ""
+		var (
+			digest [sha256.Size]byte
+			valid  bool
+		)
+		switch {
+		case hasKey && !hasHash:
+			digest = sha256.Sum256([]byte(e.Key))
+			valid = true
+		case !hasKey && hasHash:
+			digest, valid = parseSHA256Hex(e.KeySHA256)
+		}
 		cp[i] = compiledEntry{
 			entry:  e,
-			digest: sha256.Sum256([]byte(e.Key)),
-			valid:  e.Key != "",
+			digest: digest,
+			valid:  valid,
 		}
 	}
 	return cp
@@ -244,6 +284,7 @@ func (a *Authenticator) UpdateKeys(entries []KeyEntry) {
 
 type rawKeyItem struct {
 	Key         string                 `json:"key"`
+	KeySHA256   string                 `json:"key_sha256"`
 	Identity    *security.Identity     `json:"identity"`
 	Subject     string                 `json:"subject"`
 	Type        security.PrincipalType `json:"type"`
@@ -329,9 +370,20 @@ func (a *Authenticator) Reload(_ context.Context, cfg config.Decoder) error {
 		}
 		parsed := make([]KeyEntry, len(items))
 		for i, item := range items {
-			if strings.TrimSpace(item.Key) == "" {
-				return errors.New(errors.CodeInvalidArgument, "apikey: key entry must specify a non-empty key").
+			hasKey := strings.TrimSpace(item.Key) != ""
+			hasHash := strings.TrimSpace(item.KeySHA256) != ""
+			switch {
+			case !hasKey && !hasHash:
+				return errors.New(errors.CodeInvalidArgument, "apikey: key entry must specify key or key_sha256").
 					WithDomain(errors.DomainFramework)
+			case hasKey && hasHash:
+				return errors.New(errors.CodeInvalidArgument, "apikey: key entry must not specify both key and key_sha256").
+					WithDomain(errors.DomainFramework)
+			case hasHash:
+				if _, ok := parseSHA256Hex(item.KeySHA256); !ok {
+					return errors.New(errors.CodeInvalidArgument, "apikey: key_sha256 must be a valid 64-character hex SHA-256 digest").
+						WithDomain(errors.DomainFramework)
+				}
 			}
 			var id security.Identity
 			if item.Identity != nil {
@@ -361,7 +413,7 @@ func (a *Authenticator) Reload(_ context.Context, cfg config.Decoder) error {
 			if id.Type == "" {
 				id.Type = security.PrincipalService
 			}
-			parsed[i] = KeyEntry{Key: item.Key, Identity: id}
+			parsed[i] = KeyEntry{Key: item.Key, KeySHA256: item.KeySHA256, Identity: id}
 		}
 		rotated = compileEntries(parsed)
 	}

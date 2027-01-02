@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/argos-io/argos/core/codec"
 	"github.com/argos-io/argos/core/contract"
 	"github.com/argos-io/argos/core/errors"
 	"github.com/argos-io/argos/core/message"
@@ -320,6 +321,23 @@ func (p *Peer) Handle(spec *contract.OperationSpec, h pipeline.Handler) error {
 	return nil
 }
 
+// Unhandle removes the inbound handler and contract registration for service/method.
+// It returns true if a handler or contract entry was removed.
+func (p *Peer) Unhandle(service, method string) bool {
+	if p == nil {
+		return false
+	}
+	key := strings.Trim(strings.TrimSpace(service), "/") + "/" + strings.Trim(strings.TrimSpace(method), "/")
+	p.mu.Lock()
+	_, hasH := p.handlers[key]
+	if hasH {
+		delete(p.handlers, key)
+	}
+	p.mu.Unlock()
+	removedContract := p.contracts.Unregister(service, method)
+	return hasH || removedContract
+}
+
 // Session returns the negotiated SessionView once handshake completes (may be nil).
 func (p *Peer) Session() message.SessionView {
 	p.mu.RLock()
@@ -419,13 +437,29 @@ func (p *Peer) Run(ctx context.Context) (retErr error) {
 	}
 	p.markReady(nil)
 
+	var closeSessionOnce sync.Once
+	closeSession := func(err error) {
+		sess := p.Session()
+		if sess == nil {
+			return
+		}
+		if sc, ok := p.proto.(protocol.SessionCloser); ok {
+			closeSessionOnce.Do(func() {
+				sc.CloseSession(sess, err)
+			})
+		}
+	}
+
 	// Inbound handler ctx: cancelled when the connection breaks (read error
 	// other than a clean io.EOF); handlers are still awaited before Run returns.
 	handlerCtx, cancelHandlers := context.WithCancel(ctx)
 	defer cancelHandlers()
+	// LIFO defer order: closeSession runs FIRST to unblock handlers awaiting bidirectional
+	// session calls, then inFlight.Wait waits for those handlers to finish.
 	defer func() {
 		p.inFlight.Wait()
 	}()
+	defer closeSession(nil)
 
 	var connSem chan struct{}
 	if p.maxConnConcurrency > 0 {
@@ -437,15 +471,19 @@ func (p *Peer) Run(ctx context.Context) (retErr error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				cancelHandlers()
+				closeSession(errors.From(ctx.Err()))
 				p.correlator.Close(errors.From(ctx.Err()))
 				return nil
 			}
 			if err == io.EOF {
-				p.correlator.Close(errors.Wrap(errors.CodeUnavailable, "peer connection closed", err).
-					WithDomain(errors.DomainFramework).WithRetryable(true))
+				closeErr := errors.Wrap(errors.CodeUnavailable, "peer connection closed", err).
+					WithDomain(errors.DomainFramework).WithRetryable(true)
+				closeSession(closeErr)
+				p.correlator.Close(closeErr)
 				return nil
 			}
 			cancelHandlers()
+			closeSession(err)
 			p.correlator.Close(err)
 			if errors.CodeOf(err) == errors.CodeCanceled {
 				return nil
@@ -460,6 +498,7 @@ func (p *Peer) Run(ctx context.Context) (retErr error) {
 			handled, err := ch.HandleControl(ctx, ctrlStream, pkt)
 			if err != nil {
 				cancelHandlers()
+				closeSession(err)
 				p.correlator.Close(err)
 				return err
 			}
@@ -658,6 +697,9 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 	env.Session = sess
 	callInfo := p.buildCallInfo(pipeline.StagePeerInbound, env, spec, sess)
 	callCtx := pipeline.WithCallInfo(ctx, callInfo)
+	if len(env.Meta) > 0 {
+		callCtx = codec.WithRequestMeta(callCtx, env.Meta)
+	}
 	callCtx, cancelDl := applyPeerDeadlineMeta(callCtx, env.Meta)
 	defer cancelDl()
 
@@ -675,7 +717,7 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 		if respEnv == nil {
 			respEnv = env
 		}
-		p.sendResponse(callCtx, respEnv, outErr, spec, corrID)
+		p.sendResponse(callCtx, callCtx, respEnv, outErr, spec, corrID)
 		return
 	}
 
@@ -698,16 +740,24 @@ func (p *Peer) handleInboundPacket(ctx context.Context, pkt *transport.Packet, c
 		if respEnv == nil {
 			respEnv = env
 		}
-		p.sendResponse(callCtx, respEnv, outErr, spec, corrID)
+		p.sendResponse(callCtx, callCtx, respEnv, outErr, spec, corrID)
 		return
 	}
 
+	handlerCtx := callCtx
+	if rsh, ok := p.proto.(protocol.RequestScopeHook); ok {
+		var finish func()
+		handlerCtx, finish = rsh.StartRequest(callCtx, env)
+		if finish != nil {
+			defer finish()
+		}
+	}
 	wrapped := p.inboundChain.WrapUnary(callInfo, h)
-	respEnv, respErr := p.callUnary(callCtx, wrapped, env, callInfo)
+	respEnv, respErr := p.callUnary(handlerCtx, wrapped, env, callInfo)
 	if env.Pattern == message.PatternOneWay {
 		return
 	}
-	p.sendResponse(callCtx, respEnv, respErr, spec, corrID)
+	p.sendResponse(handlerCtx, callCtx, respEnv, respErr, spec, corrID)
 }
 
 func peerHeadAddrs(h transport.StreamHead) (peerAddr, localAddr string) {
@@ -760,7 +810,7 @@ func (p *Peer) buildCallInfo(stage pipeline.Stage, env *message.Envelope, spec *
 	return info
 }
 
-func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, respErr error, spec *contract.OperationSpec, corrID string) {
+func (p *Peer) sendResponse(encCtx, writeCtx context.Context, respEnv *message.Envelope, respErr error, spec *contract.OperationSpec, corrID string) {
 	if corrID != "" {
 		if respEnv == nil {
 			respEnv = &message.Envelope{Meta: make(message.Metadata)}
@@ -773,7 +823,7 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 	}
 	reg := p.proto.CodecRegistry()
 	maxSend := reg.EffectiveMaxSendSize()
-	pkt, err := p.proto.Codec().EncodeResponse(ctx, respEnv, p.wireErr(ctx, respErr), spec, reg)
+	pkt, err := p.proto.Codec().EncodeResponse(encCtx, respEnv, p.wireErr(encCtx, respErr), spec, reg)
 	if err != nil || pkt == nil || len(pkt.Payload) > maxSend {
 		failure := errors.New(errors.CodeInternal, "peer response encoding failed").WithDomain(errors.DomainProtocol)
 		if err == nil && pkt != nil && len(pkt.Payload) > maxSend {
@@ -788,10 +838,13 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 		if corrID != "" {
 			fallback.Meta.Set(HeaderCorrelationID, corrID)
 		}
-		pkt, err = p.proto.Codec().EncodeResponse(ctx, fallback, failure, spec, reg)
+		pkt, err = p.proto.Codec().EncodeResponse(encCtx, fallback, failure, spec, reg)
 		if err != nil || pkt == nil || len(pkt.Payload) > maxSend {
 			return
 		}
+	}
+	if len(pkt.Payload) == 0 && pkt.Attrs["http.skip_empty_write"] == "true" {
+		return
 	}
 	if pkt.Headers == nil {
 		pkt.Headers = make(message.Metadata)
@@ -800,14 +853,14 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 		pkt.Headers.Set(HeaderCorrelationID, corrID)
 	}
 	pkt.Headers.Set(HeaderFrameKind, KindResponse)
-	if wErr := p.writePacket(ctx, pkt); wErr != nil {
+	if wErr := p.writePacket(writeCtx, pkt); wErr != nil {
 		if errors.CodeOf(wErr) == errors.CodeResourceExhausted {
 			fallback := &message.Envelope{Meta: make(message.Metadata)}
 			if corrID != "" {
 				fallback.Meta.Set(HeaderCorrelationID, corrID)
 			}
 			fbErr := errors.New(errors.CodeResourceExhausted, "peer response exceeds send limit").WithDomain(errors.DomainProtocol)
-			if fbPkt, encErr := p.proto.Codec().EncodeResponse(ctx, fallback, fbErr, spec, reg); encErr == nil && fbPkt != nil && len(fbPkt.Payload) <= maxSend {
+			if fbPkt, encErr := p.proto.Codec().EncodeResponse(encCtx, fallback, fbErr, spec, reg); encErr == nil && fbPkt != nil && len(fbPkt.Payload) <= maxSend {
 				if fbPkt.Headers == nil {
 					fbPkt.Headers = make(message.Metadata)
 				}
@@ -815,7 +868,7 @@ func (p *Peer) sendResponse(ctx context.Context, respEnv *message.Envelope, resp
 					fbPkt.Headers.Set(HeaderCorrelationID, corrID)
 				}
 				fbPkt.Headers.Set(HeaderFrameKind, KindResponse)
-				_ = p.writePacket(ctx, fbPkt)
+				_ = p.writePacket(writeCtx, fbPkt)
 			}
 		} else if p.logger != nil {
 			p.logger.Error("argos: peer response write failed", "code", errors.CodeOf(wErr))
