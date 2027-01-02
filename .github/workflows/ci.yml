@@ -13,13 +13,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go from go.work
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache: true
+          cache-dependency-path: '**/go.sum'
 
       - name: Architecture & Dependency Gates (argos doctor)
         run: go run ./cmd/argos doctor --json
