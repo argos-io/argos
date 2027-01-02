@@ -286,3 +286,31 @@ func TestBidirectionalPeerAndControlIsolation(t *testing.T) {
 	_ = cliPS.Close()
 	wg.Wait()
 }
+
+func TestPeerUnhandle(t *testing.T) {
+	t.Parallel()
+	p := peer.New(nil, &peerTestProto{})
+	if p.Unhandle("svc", "Missing") {
+		t.Fatal("expected false for missing handler")
+	}
+	spec := &contract.OperationSpec{
+		Operation: &contract.Operation{Service: "svc", Name: "Echo", Pattern: contract.PatternUnary},
+	}
+	if err := p.Handle(spec, func(_ context.Context, env *message.Envelope) (*message.Envelope, error) {
+		return env, nil
+	}); err != nil {
+		t.Fatalf("Handle failed: %v", err)
+	}
+	if !p.Unhandle("svc", "Echo") {
+		t.Fatal("expected true for registered handler")
+	}
+	if p.Unhandle("svc", "Echo") {
+		t.Fatal("expected false after already unhandled")
+	}
+	// Re-register succeeds.
+	if err := p.Handle(spec, func(_ context.Context, env *message.Envelope) (*message.Envelope, error) {
+		return env, nil
+	}); err != nil {
+		t.Fatalf("re-Handle failed: %v", err)
+	}
+}

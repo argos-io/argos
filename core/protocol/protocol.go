@@ -42,6 +42,21 @@ type HeadFramerProvider interface {
 	NewFramerForHead(head transport.StreamHead) transport.Framer
 }
 
+// SessionCloser is an optional Protocol extension notified when a session-bearing
+// connection's read loop terminates (including clean io.EOF) so bidirectional
+// protocols can unblock pending outbound requests and release session state.
+type SessionCloser interface {
+	CloseSession(session message.SessionView, err error)
+}
+
+// RequestScopeHook is an optional Protocol extension that wraps each inbound
+// request execution context (for example to support protocol-level request
+// cancellation such as MCP notifications/cancelled) and runs cleanup after
+// response encoding/writing completes.
+type RequestScopeHook interface {
+	StartRequest(ctx context.Context, env *message.Envelope) (context.Context, func())
+}
+
 // Stack bundles a Protocol with optional Server/Client transport endpoints.
 type Stack struct {
 	Name     string

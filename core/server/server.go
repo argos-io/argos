@@ -356,6 +356,27 @@ func (s *Server) RegisterStream(spec *contract.OperationSpec, h pipeline.StreamH
 	return nil
 }
 
+// Unregister removes the handler and contract registration for service/method.
+// It returns true if a handler or contract entry was removed.
+func (s *Server) Unregister(service, method string) bool {
+	if s == nil {
+		return false
+	}
+	key := strings.Trim(strings.TrimSpace(service), "/") + "/" + strings.Trim(strings.TrimSpace(method), "/")
+	s.mu.Lock()
+	_, hasU := s.unaryHandlers[key]
+	if hasU {
+		delete(s.unaryHandlers, key)
+	}
+	_, hasS := s.streamHandlers[key]
+	if hasS {
+		delete(s.streamHandlers, key)
+	}
+	s.mu.Unlock()
+	removedContract := s.contracts.Unregister(service, method)
+	return hasU || hasS || removedContract
+}
+
 // Serve runs all configured ServerTransports until ctx cancels or transports stop.
 // If any transport fails, the remaining transports are cancelled and the first
 // error is returned. When ctx is cancelled or a transport fails, every live
@@ -694,8 +715,23 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 	if s.maxConnConcurrency > 0 {
 		connSem = make(chan struct{}, s.maxConnConcurrency)
 	}
+	var closeSessionOnce sync.Once
+	closeSession := func(err error) {
+		if session == nil {
+			return
+		}
+		if sc, ok := proto.(protocol.SessionCloser); ok {
+			closeSessionOnce.Do(func() {
+				sc.CloseSession(session, err)
+			})
+		}
+	}
+
 	var headWritten bool
+	// LIFO defer order: closeSession runs FIRST to unblock handlers awaiting bidirectional
+	// session calls, then connWg.Wait waits for those handlers to finish.
 	defer connWg.Wait()
+	defer closeSession(nil)
 
 	dispatchError := func(errCtx context.Context, info pipeline.CallInfo, reqEnv *message.Envelope, reqSpec *contract.OperationSpec, rawErr error, cid string, reg *codec.Registry) {
 		term := func(context.Context, *message.Envelope) (*message.Envelope, error) {
@@ -819,8 +855,16 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				dispatchError(callCtx, callInfo, headEnv, headSpec, errDraining(), "", reg)
 				return
 			}
+			streamCtx := callCtx
+			var finishScope func()
+			if rsh, ok := proto.(protocol.RequestScopeHook); ok {
+				streamCtx, finishScope = rsh.StartRequest(callCtx, headEnv)
+				if finishScope != nil {
+					defer finishScope()
+				}
+			}
 			st := &serverPipelineStream{
-				ctx:         callCtx,
+				ctx:         streamCtx,
 				ps:          ps,
 				codec:       proto.Codec(),
 				contracts:   s.contracts,
@@ -836,7 +880,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				st.setContext(hCtx)
 				return streamH(hCtx, sw)
 			})
-			streamErr := s.callStream(callCtx, wrapped, st, callInfo)
+			streamErr := s.callStream(streamCtx, wrapped, st, callInfo)
 			finalizeStream(pipeline.WithCallInfo(ctx, callInfo), streamErr, headEnv, headSpec, reg)
 			s.inFlight.Done()
 			return
@@ -917,6 +961,10 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				return true
 			}
 			streamCtx, cancelDl := applyDeadlineMeta(callCtx, env.Meta)
+			var finishScope func()
+			if rsh, ok := proto.(protocol.RequestScopeHook); ok {
+				streamCtx, finishScope = rsh.StartRequest(streamCtx, env)
+			}
 			st := &serverPipelineStream{
 				ctx:         streamCtx,
 				ps:          ps,
@@ -938,6 +986,9 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			})
 			streamErr := s.callStream(streamCtx, wrapped, st, callInfo)
 			finalizeStream(callCtx, streamErr, env, spec, reg)
+			if finishScope != nil {
+				finishScope()
+			}
 			cancelDl()
 			s.inFlight.Done()
 			return true
@@ -981,6 +1032,14 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 			}()
 			dlCtx, cancelDl := applyDeadlineMeta(reqCtx, reqEnv.Meta)
 			defer cancelDl()
+			handlerCtx := dlCtx
+			if rsh, ok := proto.(protocol.RequestScopeHook); ok {
+				var finish func()
+				handlerCtx, finish = rsh.StartRequest(dlCtx, reqEnv)
+				if finish != nil {
+					defer finish()
+				}
+			}
 			oneWay := reqEnv.Pattern == message.PatternOneWay
 			delivery, _ := reqEnv.Delivery.(*trackedDelivery)
 			var scope *deliveryScope
@@ -988,11 +1047,11 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 				if source, ok := delivery.inner.(message.DeferredDeliverySource); ok {
 					scope = &deliveryScope{trackedDelivery: delivery, source: source, srv: s, conn: ctx}
 					reqEnv.Delivery = scope
-					dlCtx = context.WithValue(dlCtx, deliveryKey{}, scope)
+					handlerCtx = context.WithValue(handlerCtx, deliveryKey{}, scope)
 				}
 			}
 			wrapped := s.filterChain.WrapUnary(info, h)
-			respEnv, respErr := s.callUnary(dlCtx, wrapped, reqEnv, info)
+			respEnv, respErr := s.callUnary(handlerCtx, wrapped, reqEnv, info)
 			if oneWay {
 				if scope != nil {
 					pending = scope.finish(respErr)
@@ -1012,7 +1071,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 					respEnv.Meta.Set(peer.HeaderCorrelationID, cid)
 				}
 			}
-			respPkt := s.encodeUnaryResponse(dlCtx, proto.Codec(), respEnv, s.wireErr(respErr, info), reqSpec, reg, cid)
+			respPkt := s.encodeUnaryResponse(handlerCtx, proto.Codec(), respEnv, s.wireErr(respErr, info), reqSpec, reg, cid)
 			if respPkt != nil {
 				if cid != "" {
 					if respPkt.Headers == nil {
@@ -1036,10 +1095,12 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 
 	for {
 		if s.draining.Load() {
+			closeSession(errDraining())
 			return
 		}
 		pkt, err := ps.ReadPacket(ctx)
 		if err != nil {
+			closeSession(err)
 			if err != io.EOF {
 				cancelHandlers()
 			}
@@ -1066,6 +1127,7 @@ func (s *Server) servePacketStream(ctx context.Context, proto protocol.Protocol,
 		if ch := proto.ControlHandler(); ch != nil {
 			handled, err := ch.HandleControl(ctx, ctrlStream, pkt)
 			if err != nil {
+				closeSession(err)
 				return
 			}
 			if handled {

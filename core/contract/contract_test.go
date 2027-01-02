@@ -68,3 +68,78 @@ func TestRegistryRoutesAndMCPExposureRules(t *testing.T) {
 		t.Fatalf("Streaming with explicit Exposed=true should be exposed")
 	}
 }
+
+func TestRegistryUnregisterAndPrune(t *testing.T) {
+	t.Parallel()
+
+	reg := contract.NewRegistry()
+	if reg.Unregister("acme.v1.Svc", "Missing") {
+		t.Fatal("expected Unregister on missing op to return false")
+	}
+
+	specA := &contract.OperationSpec{
+		Operation: &contract.Operation{
+			Service: "acme.order.v1.OrderService",
+			Name:    "GetOrder",
+			Pattern: contract.PatternUnary,
+			HTTP:    &contract.HTTPBinding{Method: "GET", Path: "/v1/orgs/{org_id}/orders/{id}"},
+		},
+	}
+	specB := &contract.OperationSpec{
+		Operation: &contract.Operation{
+			Service: "acme.order.v1.OrderService",
+			Name:    "GetSpecialOrder",
+			Pattern: contract.PatternUnary,
+			HTTP:    &contract.HTTPBinding{Method: "GET", Path: "/v1/orgs/{org_id}/orders/special"},
+		},
+	}
+	specS := &contract.OperationSpec{
+		Operation: &contract.Operation{
+			Service: "acme.order.v1.OrderService",
+			Name:    "WatchOrders",
+			Pattern: contract.PatternServerStream,
+		},
+	}
+	for _, sp := range []*contract.OperationSpec{specA, specB, specS} {
+		if err := reg.Register(sp); err != nil {
+			t.Fatalf("Register %s failed: %v", sp.Operation.Name, err)
+		}
+	}
+
+	if !reg.Unregister("acme.order.v1.OrderService", "GetOrder") {
+		t.Fatal("expected Unregister(GetOrder) to return true")
+	}
+	if reg.Unregister("acme.order.v1.OrderService", "GetOrder") {
+		t.Fatal("expected second Unregister(GetOrder) to return false")
+	}
+	if _, ok := reg.LookupOperation("acme.order.v1.OrderService", "GetOrder"); ok {
+		t.Fatal("GetOrder must be gone from LookupOperation")
+	}
+	if _, _, ok := reg.MatchHTTPRoute("GET", "/v1/orgs/org-1/orders/ord-99"); ok {
+		t.Fatal("GetOrder HTTP route must no longer match")
+	}
+	// Sibling route sharing prefix must remain intact.
+	if sp, params, ok := reg.MatchHTTPRoute("GET", "/v1/orgs/org-1/orders/special"); !ok || sp.Operation.Name != "GetSpecialOrder" || params["org_id"] != "org-1" {
+		t.Fatalf("sibling route damaged: ok=%v sp=%v params=%v", ok, sp, params)
+	}
+	// Re-registering the same operation and route shape must succeed.
+	if err := reg.Register(&contract.OperationSpec{
+		Operation: &contract.Operation{
+			Service: "acme.order.v1.OrderService",
+			Name:    "GetOrder",
+			Pattern: contract.PatternUnary,
+			HTTP:    &contract.HTTPBinding{Method: "GET", Path: "/v1/orgs/{oid}/orders/{order_id}"},
+		},
+	}); err != nil {
+		t.Fatalf("re-register GetOrder failed: %v", err)
+	}
+	if !reg.Unregister("acme.order.v1.OrderService", "WatchOrders") {
+		t.Fatal("expected Unregister(WatchOrders) to return true")
+	}
+	if !reg.Unregister("acme.order.v1.OrderService", "GetSpecialOrder") || !reg.Unregister("acme.order.v1.OrderService", "GetOrder") {
+		t.Fatal("expected remaining ops to unregister cleanly")
+	}
+	if len(reg.Operations()) != 0 {
+		t.Fatalf("expected empty registry, got %d ops", len(reg.Operations()))
+	}
+}
